@@ -1,0 +1,298 @@
+"""Dhan v2 HTTP transport and advisory order-update WebSocket."""
+
+import asyncio
+import json
+from collections.abc import Callable
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from time import perf_counter_ns
+from typing import Any, Protocol
+
+import httpx
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
+
+from ares.models import IST, Fill, Quote, Side, Snapshot, Ticket
+
+SEGMENT = "NSE_FNO"
+TERMINAL = frozenset({"TRADED", "CANCELLED", "REJECTED", "EXPIRED"})
+PENDING = frozenset({"TRANSIT", "PENDING", "PART_TRADED", "CONFIRM"})
+ABORTED = object()
+
+
+class BrokerError(Exception):
+    """Sanitized transport failure. A mutation can have succeeded."""
+
+
+class LiveBroker(Protocol):
+    async def submit(
+        self, ticket: Ticket, before: Callable[[], bool]
+    ) -> str | None: ...
+    async def snapshot(self, ticket: Ticket, broker_id: str | None) -> Snapshot: ...
+    async def cancel(self, broker_id: str) -> None: ...
+    async def account(self) -> tuple[dict[tuple[str, str], int], set[str]]: ...
+
+
+class Dhan:
+    def __init__(
+        self,
+        client_id: str,
+        token: str,
+        order_rps: float,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
+        self.client_id = client_id
+        self.token = token
+        self.interval = 1 / order_rps
+        self.next_request = 0.0
+        self.http = httpx.AsyncClient(
+            base_url="https://api.dhan.co/v2/",
+            headers={"access-token": token, "client-id": client_id},
+            timeout=4.0,
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=8),
+            transport=transport,
+            trust_env=False,
+        )
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        quote: bool = False,
+        empty: bool = False,
+        before: Callable[[], bool] | None = None,
+    ) -> Any:
+        if not quote:
+            loop = asyncio.get_running_loop()
+            while (delay := self.next_request - loop.time()) > 0:
+                await asyncio.sleep(delay)
+            self.next_request = loop.time() + self.interval
+        if before and not before():
+            return ABORTED
+        try:
+            result = await self.http.request(method, path, json=body)
+            if result.status_code == 204 and empty:
+                return None
+            result.raise_for_status()
+            return result.json()
+        except httpx.HTTPStatusError as exc:
+            raise BrokerError(f"Dhan HTTP {exc.response.status_code}") from None
+        except (httpx.RequestError, ValueError):
+            raise BrokerError("Dhan transport or response failure") from None
+
+    async def submit(self, ticket: Ticket, before: Callable[[], bool]) -> str | None:
+        data = await self.request(
+            "POST",
+            "orders",
+            {
+                "dhanClientId": self.client_id,
+                "correlationId": ticket.correlation,
+                "transactionType": ticket.side,
+                "exchangeSegment": SEGMENT,
+                "productType": ticket.product,
+                "orderType": "LIMIT",
+                "validity": "DAY",
+                "securityId": ticket.security_id,
+                "quantity": ticket.quantity,
+                "disclosedQuantity": 0,
+                "price": float(ticket.price),
+                "triggerPrice": 0,
+                "afterMarketOrder": False,
+            },
+            before=before,
+        )
+        return None if data is ABORTED else order_id(data)
+
+    async def snapshot(self, ticket: Ticket, broker_id: str | None) -> Snapshot:
+        path = (
+            f"orders/{broker_id}"
+            if broker_id
+            else f"orders/external/{ticket.correlation}"
+        )
+        data = await self.request("GET", path)
+        try:
+            remote = order_id(data)
+            status = data["orderStatus"]
+            if (
+                (broker_id and remote != broker_id)
+                or data["correlationId"] != ticket.correlation
+                or str(data["securityId"]) != ticket.security_id
+                or data["transactionType"] != ticket.side
+                or data["exchangeSegment"] != SEGMENT
+                or data["productType"] != ticket.product
+                or int(data["quantity"]) != ticket.quantity
+                or status not in TERMINAL | PENDING
+            ):
+                raise ValueError
+            count_value = data.get("filledQty", data.get("filled_qty"))
+            count = int(count_value) if count_value is not None else None
+            if count == 0 and status not in {"TRADED", "PART_TRADED"}:
+                return Snapshot(remote, status, observed_ns=perf_counter_ns())
+            raw_fills = await self.request("GET", f"trades/{remote}")
+            if not isinstance(raw_fills, list):
+                raise ValueError
+            fills = []
+            for item in raw_fills:
+                if (
+                    str(item["orderId"]) != remote
+                    or str(item["securityId"]) != ticket.security_id
+                    or item["transactionType"] != ticket.side
+                    or item["exchangeSegment"] != SEGMENT
+                    or item["productType"] != ticket.product
+                ):
+                    raise ValueError
+                price = Decimal(str(item["tradedPrice"]))
+                fill = Fill(
+                    str(item["exchangeTradeId"]), int(item["tradedQuantity"]), price
+                )
+                if (
+                    not fill.id
+                    or fill.id == "None"
+                    or fill.quantity <= 0
+                    or not price.is_finite()
+                    or price <= 0
+                    or (ticket.side == Side.BUY and price > ticket.price)
+                    or (ticket.side == Side.SELL and price < ticket.price)
+                ):
+                    raise ValueError
+                fills.append(fill)
+            total = sum(fill.quantity for fill in fills)
+            if (
+                len({fill.id for fill in fills}) != len(fills)
+                or total > ticket.quantity
+                or (count is not None and total != count)
+                or (status == "TRADED" and total != ticket.quantity)
+                or (status == "PART_TRADED" and not 0 < total < ticket.quantity)
+            ):
+                raise ValueError
+            return Snapshot(remote, status, tuple(fills), perf_counter_ns())
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            raise BrokerError(
+                "Dhan order or fills failed ownership validation"
+            ) from None
+
+    async def cancel(self, broker_id: str) -> None:
+        await self.request("DELETE", f"orders/{broker_id}", empty=True)
+
+    async def account(self) -> tuple[dict[tuple[str, str], int], set[str]]:
+        positions = await self.request("GET", "positions")
+        orders = await self.request("GET", "orders")
+        try:
+            if not isinstance(positions, list) or not isinstance(orders, list):
+                raise ValueError
+            net: dict[tuple[str, str], int] = {}
+            for row in positions:
+                if row["exchangeSegment"] == SEGMENT and int(row["netQty"]):
+                    key = str(row["securityId"]), row["productType"]
+                    net[key] = net.get(key, 0) + int(row["netQty"])
+            active = set()
+            for row in orders:
+                if (
+                    row["exchangeSegment"] == SEGMENT
+                    and row["orderStatus"] not in TERMINAL
+                ):
+                    active.add(order_id(row))
+            return net, active
+        except (KeyError, TypeError, ValueError):
+            raise BrokerError("Dhan account snapshot invalid") from None
+
+    async def quotes(
+        self, security_ids: list[str], trade_age: float
+    ) -> dict[str, Quote]:
+        observed = perf_counter_ns()
+        data = await self.request(
+            "POST",
+            "marketfeed/quote",
+            {SEGMENT: [int(key) for key in security_ids]},
+            quote=True,
+        )
+        try:
+            if data["status"] != "success" or not isinstance(
+                data["data"][SEGMENT], dict
+            ):
+                raise ValueError
+            book = data["data"][SEGMENT]
+        except (KeyError, TypeError, ValueError):
+            raise BrokerError("Dhan quote response invalid") from None
+        quotes: dict[str, Quote] = {}
+        now = datetime.now(IST)
+        for key in security_ids:
+            try:
+                entry = book[key]
+                traded = datetime.strptime(
+                    entry["last_trade_time"], "%d/%m/%Y %H:%M:%S"
+                ).replace(tzinfo=IST)
+                if not -1 <= (now - traded).total_seconds() <= trade_age:
+                    continue
+                depth = entry["depth"]
+                bid, ask = depth["buy"][0], depth["sell"][0]
+                quotes[key] = Quote(
+                    Decimal(str(bid["price"])),
+                    Decimal(str(ask["price"])),
+                    int(bid["quantity"]),
+                    int(ask["quantity"]),
+                    observed,
+                )
+            except (KeyError, IndexError, TypeError, ValueError, InvalidOperation):
+                continue
+        return quotes
+
+    async def order_updates(
+        self,
+        notify: Callable[[], None],
+        status: Callable[[str], None],
+    ) -> None:
+        while True:
+            try:
+                async with connect(
+                    "wss://api-order-update.dhan.co", proxy=None
+                ) as socket:
+                    await socket.send(
+                        json.dumps(
+                            {
+                                "LoginReq": {
+                                    "MsgCode": 42,
+                                    "ClientId": self.client_id,
+                                    "Token": self.token,
+                                },
+                                "UserType": "SELF",
+                            }
+                        )
+                    )
+                    status("connected")
+                    async for message in socket:
+                        data = json.loads(message)
+                        if isinstance(data, dict) and data.get("Type") == "order_alert":
+                            notify()
+            except (OSError, TimeoutError, WebSocketException, ValueError):
+                status("disconnected; REST reconciliation continues")
+            await asyncio.sleep(3)
+
+
+def order_id(data: Any) -> str:
+    if not isinstance(data, dict):
+        raise BrokerError("Dhan order acknowledgement invalid")
+    value = str(data.get("orderId", ""))
+    if not value or not value.isascii() or not value.isdigit():
+        raise BrokerError("Dhan order ID missing or invalid")
+    return value
+
+
+class Shadow:
+    """Simulate a single executable depth level with no broker transport."""
+
+    @staticmethod
+    def fill(ticket: Ticket, quote: Quote, lot: int) -> Snapshot:
+        price = quote.ask if ticket.side == Side.BUY else quote.bid
+        size = quote.ask_qty if ticket.side == Side.BUY else quote.bid_qty
+        executable = (
+            price <= ticket.price if ticket.side == Side.BUY else price >= ticket.price
+        )
+        quantity = min(ticket.quantity, size // lot * lot) if executable else 0
+        fills = (Fill(ticket.correlation, quantity, price),) if quantity else ()
+        status = "TRADED" if quantity == ticket.quantity else "CANCELLED"
+        return Snapshot(
+            f"shadow-{ticket.correlation}", status, fills, perf_counter_ns()
+        )

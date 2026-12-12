@@ -1,0 +1,7 @@
++ 🎯 #6606 TRADE UPDATE: EXHAUSTION_REVERSAL (BEARISH)
+
+📍 Spot    : 24151.55
+⚡ Action  : Target 1 Reached! Stop Loss trailed to Entry.
+✅ Entry   : 24180.40
+🛑 New SL  : 24180.40
+📊 Status  : T1_HIT

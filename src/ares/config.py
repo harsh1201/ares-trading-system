@@ -1,0 +1,203 @@
+"""Project-local TOML settings and secret loading."""
+
+import math
+import os
+import tomllib
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from datetime import time as clock
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+from ares.models import IST
+from ares.parsers import PARSERS
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class Policy:
+    lots: int
+    expiry: date | None
+    buffer_ticks: int
+    product: str
+    estimated_fee: Decimal
+    entry: str = "immediate"
+    pricing: str = "marketable_limit"
+    eod: str = "provider_only"
+    confirmed: bool = False
+    session_day: date | None = None
+    session_start: clock | None = None
+    session_end: clock | None = None
+    dedicated_account: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.confirmed) is not bool
+            or type(self.dedicated_account) is not bool
+            or type(self.lots) is not int
+            or self.lots <= 0
+            or type(self.buffer_ticks) is not int
+            or self.buffer_ticks < 0
+            or self.product not in {"INTRADAY", "MARGIN"}
+            or not self.estimated_fee.is_finite()
+            or self.estimated_fee < 0
+            or self.entry != "immediate"
+            or self.pricing != "marketable_limit"
+            or self.eod != "provider_only"
+        ):
+            raise ValueError("invalid execution policy")
+        if self.confirmed and (
+            self.session_day is None
+            or self.session_start is None
+            or self.session_end is None
+            or self.session_start.tzinfo is not None
+            or self.session_end.tzinfo is not None
+            or self.session_start >= self.session_end
+            or not self.dedicated_account
+        ):
+            raise ValueError(
+                "confirmed LIVE needs a dated IST session and dedicated account"
+            )
+
+    def in_session(self, now: datetime) -> bool:
+        local = now.astimezone(IST)
+        return (
+            self.session_day == local.date()
+            and self.session_start is not None
+            and self.session_end is not None
+            and self.session_start <= local.time() < self.session_end
+        )
+
+
+@dataclass(frozen=True)
+class Settings:
+    sources: dict[int, str]
+    shadow: Policy
+    live: Policy | None = None
+    max_age: float = 8.0
+    quote_age: float = 3.0
+    market_trade_age: float = 30.0
+    quote_interval: float = 1.1
+    reconcile_interval: float = 2.0
+    control_interval: float = 0.25
+    order_rps: float = 2.0
+    max_active: int = 24
+    quote_batch: int = 100
+    startup_history: int = 100
+    warm_strikes: tuple[int, ...] = ()
+    trusted_senders: dict[int, frozenset[int]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if any(
+            not math.isfinite(x) or x <= 0
+            for x in (
+                self.max_age,
+                self.quote_age,
+                self.market_trade_age,
+                self.quote_interval,
+                self.reconcile_interval,
+                self.control_interval,
+                self.order_rps,
+            )
+        ):
+            raise ValueError("intervals and rates must be finite and positive")
+        if any(
+            type(n) is not int or n <= 0
+            for n in (self.max_active, self.quote_batch, self.startup_history)
+        ):
+            raise ValueError("invalid capacity")
+        if self.quote_interval >= self.quote_age or self.quote_batch < self.max_active:
+            raise ValueError("quote refresh must fit freshness and active capacity")
+        if any(type(strike) is not int or strike <= 0 for strike in self.warm_strikes):
+            raise ValueError("invalid warm strike")
+        if any(
+            not key or parser not in PARSERS for key, parser in self.sources.items()
+        ):
+            raise ValueError("invalid source or parser")
+        if any(
+            key not in self.sources
+            or any(type(sender) is not int or not sender for sender in senders)
+            for key, senders in self.trusted_senders.items()
+        ):
+            raise ValueError("invalid trusted sender configuration")
+
+
+@dataclass(frozen=True)
+class Secrets:
+    telegram_id: int | None = None
+    telegram_hash: str = field(default="", repr=False)
+    dhan_id: str = field(default="", repr=False)
+    dhan_token: str = field(default="", repr=False)
+    control: str = field(default="", repr=False)
+
+
+def policy_from(raw: dict[str, Any]) -> Policy:
+    values = dict(raw)
+    values.setdefault("expiry", None)
+    values["estimated_fee"] = Decimal(str(values["estimated_fee"]))
+    for name, cls in (
+        ("expiry", date),
+        ("session_day", date),
+        ("session_start", clock),
+        ("session_end", clock),
+    ):
+        value = values.get(name)
+        if value is not None:
+            values[name] = cls.fromisoformat(str(value))
+    return Policy(**values)
+
+
+def load_settings() -> Settings:
+    path = ROOT / "config/local.toml"
+    if not path.is_file():
+        path = ROOT / "config/example.toml"
+    try:
+        with path.open("rb") as stream:
+            raw = tomllib.load(stream)
+        sources: dict[int, str] = {}
+        trusted_senders: dict[int, frozenset[int]] = {}
+        for source in raw.get("sources", []):
+            chat = source["chat_id"]
+            if type(chat) is not int or chat in sources:
+                raise ValueError("chat_id must be an integer and unique")
+            sources[chat] = source["parser"]
+            trusted_senders[chat] = frozenset(source.get("trusted_senders", []))
+        return Settings(
+            sources=sources,
+            trusted_senders=trusted_senders,
+            shadow=policy_from(raw["shadow"]),
+            live=policy_from(raw["live"]) if "live" in raw else None,
+            **raw.get("runtime", {}),
+        )
+    except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+        raise ValueError(f"invalid configuration in {path.name}: {exc}") from None
+
+
+def load_secrets() -> Secrets:
+    values: dict[str, str] = {}
+    path = ROOT / ".env"
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            if line.strip() and not line.lstrip().startswith("#"):
+                key, sep, value = line.partition("=")
+                if not sep:
+                    raise ValueError("invalid .env line")
+                values[key.strip()] = value.strip()
+
+    def get(key: str) -> str:
+        return os.environ.get(key, values.get(key, ""))
+
+    api_id = get("ARES_TELEGRAM_API_ID")
+    try:
+        telegram_id = int(api_id) if api_id else None
+    except ValueError:
+        raise ValueError("invalid Telegram API ID") from None
+    return Secrets(
+        telegram_id,
+        get("ARES_TELEGRAM_API_HASH"),
+        get("ARES_DHAN_CLIENT_ID"),
+        get("ARES_DHAN_ACCESS_TOKEN"),
+        get("ARES_CONTROL_SECRET"),
+    )

@@ -1,0 +1,41 @@
+# Copy to config/local.toml. These values are explicit SHADOW assumptions.
+[shadow]
+lots = 1
+buffer_ticks = 0
+product = "MARGIN"
+estimated_fee = "0"
+# Supply the exact intended expiry if the signal omits it.
+# expiry = YYYY-MM-DD
+
+[runtime]
+max_age = 8.0
+quote_age = 3.0
+market_trade_age = 30.0
+quote_interval = 1.1
+reconcile_interval = 2.0
+control_interval = 0.25
+order_rps = 2.0
+max_active = 24
+quote_batch = 100
+startup_history = 100
+warm_strikes = []
+
+# [[sources]]
+# chat_id = <signed Telegram peer ID>
+# parser = "ares_provisional"
+# trusted_senders = [<signed provider sender ID>]
+
+# [live]
+# confirmed = true
+# dedicated_account = true
+# lots = <confirmed positive number of lots>
+# buffer_ticks = <confirmed limit price buffer>
+# product = "<confirmed Dhan product>"
+# estimated_fee = "<estimated INR per filled order>"
+# entry = "immediate"
+# pricing = "marketable_limit"
+# eod = "provider_only"
+# expiry = YYYY-MM-DD
+# session_day = YYYY-MM-DD
+# session_start = HH:MM:SS
+# session_end = HH:MM:SS

@@ -1,0 +1,9 @@
++ 🚨 🐂 🟢 #0803 SIGNAL DETECTED: EXHAUSTION_REVERSAL (BULLISH)
+
+🕒 Time  : 24-Jun-2026 13:16:11 IST
+✅ Entry : 24031.30 - 24041.30
+🛑 SL    : 24015.35 (Spot Ref)
+🎯 Target: T1=24106.30 | T2=24135.50
+📍 Spot  : 24036.30
+⚡ Trade : 24050 CE
+⭐ Conf. : MEDIUM

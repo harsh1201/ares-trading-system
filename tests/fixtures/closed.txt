@@ -1,0 +1,8 @@
+- 🛑 #0803 TRADE UPDATE: EXHAUSTION_REVERSAL (BULLISH)
+
+🕒 Time    : 24-Jun-2026 15:12:42 IST
+📍 Spot    : 24013.95
+⚡ Action  : Stop Loss Hit. Trade Closed.
+✅ Entry   : 24036.30
+🛑 New SL  : 24015.35
+📊 Status  : CLOSED

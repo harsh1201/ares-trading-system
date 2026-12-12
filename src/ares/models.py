@@ -1,0 +1,110 @@
+"""Domain values shared across execution and adapters."""
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from enum import StrEnum
+from time import perf_counter_ns
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+class Kind(StrEnum):
+    ENTRY = "entry"
+    INFO = "info"
+    STOP = "stop_update"
+    EXIT = "exit"
+    PARTIAL = "partial_exit"
+    IGNORED = "ignored"
+    UNSUPPORTED = "unsupported"
+
+
+class Mode(StrEnum):
+    SHADOW = "SHADOW"
+    LIVE = "LIVE"
+
+
+class Side(StrEnum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+@dataclass(frozen=True)
+class Message:
+    source: int
+    message_id: int
+    revision: str
+    operation: str
+    text: str
+    sent_at: datetime
+    observed_at: datetime
+    received_ns: int
+    historical: bool = False
+    sender: int | None = None
+
+
+@dataclass(frozen=True)
+class Event:
+    kind: Kind
+    reason: str = ""
+    signal: str | None = None
+    strategy: str | None = None
+    bias: str | None = None
+    strike: Decimal | None = None
+    option: str | None = None
+    expiry: date | None = None
+    entry: tuple[Decimal, Decimal] | None = None
+    stop: Decimal | None = None
+    targets: tuple[Decimal, Decimal] | None = None
+    status: str | None = None
+    units: int | None = None
+    provider_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class Contract:
+    security_id: str
+    expiry: date
+    strike: Decimal
+    option: str
+    lot: int
+    tick: Decimal
+
+
+@dataclass(frozen=True)
+class Quote:
+    bid: Decimal
+    ask: Decimal
+    bid_qty: int
+    ask_qty: int
+    received_ns: int
+
+
+@dataclass(frozen=True)
+class Ticket:
+    correlation: str
+    security_id: str
+    side: Side
+    quantity: int
+    price: Decimal
+    product: str
+
+
+@dataclass(frozen=True)
+class Fill:
+    id: str
+    quantity: int
+    price: Decimal
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    order_id: str
+    status: str
+    fills: tuple[Fill, ...] = ()
+    observed_ns: int = 0
+
+
+def elapsed_ms(start: int, end: int | None = None) -> float:
+    return ((perf_counter_ns() if end is None else end) - start) / 1_000_000

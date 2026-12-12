@@ -1,0 +1,13 @@
+.venv/
+.uv-cache/
+.uv-python/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.serena/
+.env
+config/local.toml
+data/*
+logs/
+*.egg-info/

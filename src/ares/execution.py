@@ -1,0 +1,778 @@
+"""Coordinate provider actions against durable per-signal ownership."""
+
+import asyncio
+import hmac
+import json
+import sqlite3
+from datetime import UTC, datetime
+from decimal import Decimal
+from time import perf_counter_ns, time
+
+from ares.broker import TERMINAL, BrokerError, LiveBroker, Shadow
+from ares.config import Settings
+from ares.instruments import Instruments
+from ares.ledger import ACTIVE, PENDING, Ledger, command_proof
+from ares.market_data import Quotes, limit_price
+from ares.models import (
+    IST,
+    Event,
+    Kind,
+    Message,
+    Mode,
+    Side,
+    Snapshot,
+    Ticket,
+    elapsed_ms,
+)
+from ares.parsers import PARSERS
+
+MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL})
+
+
+class Engine:
+    def __init__(
+        self,
+        settings: Settings,
+        ledger: Ledger,
+        instruments: Instruments,
+        quotes: Quotes,
+        broker: LiveBroker | None = None,
+        secret: str = "",
+    ):
+        self.settings = settings
+        self.ledger = ledger
+        self.instruments = instruments
+        self.quotes = quotes
+        self.broker = broker
+        self.secret = secret
+        self.mode = Mode.SHADOW
+        self.paused = ledger.setting("paused") == "true"
+        self.ready_ns = 0
+        self.telegram_ready = False
+        self.wakeup = asyncio.Event()
+        self.reconcile_wakeup = asyncio.Event()
+        self.receipts: dict[str, int] = {}
+        self.intents: dict[str, int] = {}
+        self.sent: dict[str, int] = {}
+        self.acks: dict[str, int] = {}
+        self.exit_receipts: dict[str, int] = {}
+
+    def recover(self) -> None:
+        db = self.ledger
+        with db.db:
+            db.write(
+                "UPDATE orders SET status='SKIPPED', note='restart suppressed unsent entry' "
+                "WHERE side='BUY' AND (status='PREPARED' OR (status='SENDING' "
+                "AND trade IN (SELECT id FROM trades WHERE mode='SHADOW')))"
+            )
+            db.write(
+                "UPDATE orders SET status='PREPARED', note='restart recovered simulated exit' "
+                "WHERE side='SELL' AND status='SENDING' "
+                "AND trade IN (SELECT id FROM trades WHERE mode='SHADOW')"
+            )
+            db.write(
+                "UPDATE orders SET status='UNCERTAIN', note='restart during submission' "
+                "WHERE status='SENDING'"
+            )
+            db.write(
+                "UPDATE commands SET result='expired on restart' WHERE result IS NULL"
+            )
+            for row in db.all(f"SELECT id FROM trades WHERE state IN {ACTIVE}"):
+                db.finalize(row["id"])
+        db.status("mode", self.mode)
+        db.status("paused", str(self.paused).lower())
+        db.status(
+            "reconciliation",
+            "awaiting broker" if self.broker else "broker not configured",
+        )
+        self.wakeup.set()
+
+    def ingest(self, msg: Message) -> str:
+        parser = PARSERS.get(self.settings.sources.get(msg.source, ""))
+        if parser and msg.operation != "delete":
+            event = parser(msg.text)
+        else:
+            event = Event(
+                Kind.IGNORED, "deletion recorded" if parser else "source not configured"
+            )
+        parsed = perf_counter_ns()
+        db = self.ledger
+        order = trade = None
+        validated = parsed
+        with db.db:
+            record = db.message(msg, event)
+            if record is None:
+                return "duplicate revision"
+            if event.kind in {Kind.IGNORED, Kind.UNSUPPORTED}:
+                outcome = event.reason
+            elif msg.historical:
+                outcome = "historical; audit only"
+            elif (
+                event.kind in MUTATIONS
+                and event.provider_at
+                and abs((msg.sent_at - event.provider_at).total_seconds())
+                > self.settings.max_age
+            ):
+                outcome = "provider and Telegram timestamps disagree"
+            elif event.kind in MUTATIONS and db.one(
+                """SELECT 1 FROM messages WHERE source=? AND message=? AND id<>?
+                   AND outcome IN ('entry prepared','partial exit requested','full exit requested')""",
+                (msg.source, msg.message_id, record),
+            ):
+                outcome = "mutation already applied for message"
+            elif event.kind == Kind.ENTRY:
+                outcome, trade, order, validated = self.admit_entry(msg, event)
+            else:
+                outcome, trade = self.apply_update(msg, event)
+            db.write(
+                "UPDATE messages SET outcome=?,trade=? WHERE id=?",
+                (outcome, trade, record),
+            )
+        durable = perf_counter_ns()
+        mode = db.trade(trade)["mode"] if trade else self.mode
+        if order:
+            self.receipts[order] = msg.received_ns
+            self.intents[order] = durable
+        if trade and outcome == "full exit requested":
+            if db.trade(trade)["state"] == "CLOSED":
+                with db.db:
+                    db.latency(
+                        "exit_to_flat_observed",
+                        mode,
+                        elapsed_ms(msg.received_ns, durable),
+                    )
+            else:
+                self.exit_receipts.setdefault(trade, msg.received_ns)
+        with db.db:
+            db.latency("receipt_to_parse", mode, elapsed_ms(msg.received_ns, parsed))
+            if order:
+                db.latency("parse_to_validation", mode, elapsed_ms(parsed, validated))
+                db.latency("validation_to_intent", mode, elapsed_ms(validated, durable))
+            if event.provider_at and msg.operation == "new" and not msg.historical:
+                if (
+                    abs((msg.sent_at - event.provider_at).total_seconds())
+                    <= self.settings.max_age
+                ):
+                    db.latency(
+                        "provider_to_receipt",
+                        mode,
+                        (msg.observed_at - event.provider_at).total_seconds() * 1000,
+                    )
+        self.wakeup.set()
+        if outcome == "full exit requested":
+            self.reconcile_wakeup.set()
+        return outcome
+
+    def admit_entry(
+        self, msg: Message, event: Event
+    ) -> tuple[str, str | None, str | None, int]:
+        db = self.ledger
+        now = datetime.now(UTC)
+        day = msg.sent_at.astimezone(IST).date()
+        policy = (
+            self.settings.shadow if self.mode == Mode.SHADOW else self.settings.live
+        )
+        contract = (
+            self.instruments.resolve(
+                event.expiry or policy.expiry, event.strike, event.option, day
+            )
+            if policy
+            else None
+        )
+        reason = ""
+        age = (msg.observed_at - msg.sent_at).total_seconds()
+        if (
+            msg.operation != "new"
+            or not -1 <= age <= self.settings.max_age
+            or day != now.astimezone(IST).date()
+        ):
+            reason = "edited or stale entry"
+        elif self.paused:
+            reason = "new entries paused"
+        elif self.mode == Mode.LIVE and not self.live_configured(now):
+            reason = "LIVE prerequisites unavailable"
+        elif self.mode == Mode.LIVE and not self.trusted(msg):
+            reason = "unverified LIVE signal sender"
+        elif not policy or not contract:
+            reason = "exact expiry or contract unavailable"
+        elif db.one(
+            "SELECT 1 FROM trades WHERE source=? AND (message=? OR (signal=? AND day=?))",
+            (msg.source, msg.message_id, event.signal, day.isoformat()),
+        ):
+            reason = "duplicate signal lifecycle"
+        elif db.one(
+            f"SELECT id FROM trades WHERE state IN {ACTIVE} LIMIT 1 OFFSET ?",
+            (self.settings.max_active - 1,),
+        ):
+            reason = "active signal capacity reached"
+        if reason or not contract or not policy:
+            return reason, None, None, perf_counter_ns()
+        validated = perf_counter_ns()
+        key = f"{msg.source}/{msg.message_id}"
+        quantity = policy.lots * contract.lot
+        db.write(
+            """INSERT INTO trades(
+                   id,source,message,signal,strategy,bias,day,security,expiry,lot,tick,mode,
+                   product,requested,buffer_ticks,fee,opened_at,last_stop
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                key,
+                msg.source,
+                msg.message_id,
+                event.signal,
+                event.strategy,
+                event.bias,
+                day.isoformat(),
+                contract.security_id,
+                contract.expiry.isoformat(),
+                contract.lot,
+                str(contract.tick),
+                self.mode,
+                policy.product,
+                quantity,
+                policy.buffer_ticks,
+                str(policy.estimated_fee),
+                msg.sent_at.isoformat(),
+                str(event.stop),
+            ),
+        )
+        return "entry prepared", key, db.intent(key, Side.BUY, quantity), validated
+
+    def apply_update(self, msg: Message, event: Event) -> tuple[str, str | None]:
+        db = self.ledger
+        day = msg.sent_at.astimezone(IST).date().isoformat()
+        rows = db.all(
+            f"""SELECT id FROM trades
+                WHERE source=? AND day=? AND strategy=? AND bias=? AND state IN {ACTIVE}
+                AND (? IS NULL OR signal=?) LIMIT 2""",
+            (msg.source, day, event.strategy, event.bias, event.signal, event.signal),
+        )
+        if len(rows) != 1:
+            return "update has no unique active trade", None
+        key = rows[0]["id"]
+        row = db.trade(key)
+        if (
+            row["mode"] == Mode.LIVE
+            and event.kind in MUTATIONS
+            and not self.trusted(msg)
+        ):
+            return "unverified LIVE signal sender", key
+        opened = datetime.fromisoformat(row["opened_at"])
+        if msg.sent_at < opened or (
+            msg.sent_at == opened and msg.message_id <= row["message"]
+        ):
+            return "update precedes entry", key
+        if (
+            event.kind in MUTATIONS
+            and not -1
+            <= (msg.observed_at - msg.sent_at).total_seconds()
+            <= self.settings.max_age
+        ):
+            return "stale mutation update; operator review", key
+        if event.kind == Kind.EXIT:
+            if row["close_all"] and not row["exit_block"]:
+                return "full exit already requested", key
+            self.request_close(key)
+            return "full exit requested", key
+        if event.kind == Kind.PARTIAL:
+            units = event.units or 0
+            reserved = max(row["exit_target"] - row["sold"], 0)
+            previous = db.all(
+                "SELECT event FROM messages WHERE trade=? AND outcome='partial exit requested'",
+                (key,),
+            )
+            if any(json.loads(item["event"])["units"] == units for item in previous):
+                return "repeated partial size requires operator review", key
+            if (
+                row["close_all"]
+                or row["exit_block"]
+                or not units
+                or units % row["lot"]
+                or units > row["remaining"] - reserved
+            ):
+                return (
+                    "partial amount exceeds unreserved owned lots or trade is closing",
+                    key,
+                )
+            db.write(
+                "UPDATE trades SET exit_target=?,state='EXIT' WHERE id=?",
+                (max(row["exit_target"], row["sold"]) + units, key),
+            )
+            return "partial exit requested", key
+        if event.stop and event.stop > 0:
+            db.write("UPDATE trades SET last_stop=? WHERE id=?", (str(event.stop), key))
+        return "provider update recorded", key
+
+    def request_close(self, key: str) -> None:
+        db = self.ledger
+        remaining = db.trade(key)["remaining"]
+        db.write(
+            "UPDATE trades SET close_all=1,exit_block=0,state='EXIT',note='' WHERE id=?",
+            (key,),
+        )
+        row = db.one(
+            """SELECT id FROM orders WHERE trade=? AND status='PREPARED'
+               AND (side='BUY' OR quantity<?)""",
+            (key, remaining),
+        )
+        if row:
+            db.write(
+                "UPDATE orders SET status='SKIPPED',note='full closure superseded unsent order' WHERE id=?",
+                (row["id"],),
+            )
+            self.forget(row["id"])
+        db.finalize(key)
+
+    def emergency(self) -> None:
+        db = self.ledger
+        self.paused = True
+        now = perf_counter_ns()
+        with db.db:
+            db.write(
+                "INSERT INTO status VALUES ('paused','true') ON CONFLICT(key) DO UPDATE SET value='true'"
+            )
+            for row in db.all(f"SELECT id FROM trades WHERE state IN {ACTIVE}"):
+                key = row["id"]
+                self.request_close(key)
+                if db.trade(key)["state"] != "CLOSED":
+                    self.exit_receipts[key] = now
+        self.wakeup.set()
+        self.reconcile_wakeup.set()
+
+    def live_configured(self, now: datetime | None = None) -> bool:
+        policy = self.settings.live
+        return bool(
+            self.broker
+            and self.secret
+            and policy
+            and policy.confirmed
+            and self.telegram_ready
+            and bool(self.settings.sources)
+            and all(
+                self.settings.trusted_senders.get(source)
+                for source in self.settings.sources
+            )
+            and policy.in_session(now or datetime.now(UTC))
+        )
+
+    def live_ready(self, now: datetime | None = None) -> bool:
+        age = self.quotes.age_ms()
+        return bool(
+            self.live_configured(now)
+            and self.account_fresh()
+            and age is not None
+            and age <= self.settings.quote_age * 1000
+        )
+
+    def trusted(self, msg: Message) -> bool:
+        return (
+            msg.sender is not None
+            and msg.sender in self.settings.trusted_senders.get(msg.source, frozenset())
+        )
+
+    def account_fresh(self) -> bool:
+        return bool(
+            self.ready_ns
+            and elapsed_ms(self.ready_ns) <= self.settings.reconcile_interval * 2500
+        )
+
+    def control(self) -> None:
+        db = self.ledger
+        for row in db.all(
+            "SELECT * FROM commands WHERE result IS NULL ORDER BY rowid LIMIT 32"
+        ):
+            key, action, created = row["id"], row["action"], row["created"]
+            verified = bool(self.secret) and hmac.compare_digest(
+                row["proof"], command_proof(key, action, created, self.secret)
+            )
+            result = "applied"
+            if not 0 <= time() - created <= 15:
+                result = "expired"
+            elif action in {"live", "resume", "emergency"} and not verified:
+                result = "invalid control authorization"
+            elif action == "live" and not self.live_ready():
+                result = "LIVE readiness blocked"
+            elif action in {"shadow", "live"}:
+                self.mode = Mode(action.upper())
+                db.status("mode", self.mode)
+            elif action in {"pause", "resume"}:
+                self.paused = action == "pause"
+                db.status("paused", str(self.paused).lower())
+            elif action == "emergency":
+                self.emergency()
+            else:
+                result = "unknown command"
+            with db.db:
+                db.write("UPDATE commands SET result=? WHERE id=?", (result, key))
+        self.wakeup.set()
+
+    def prepare_exits(self) -> None:
+        db = self.ledger
+        created: list[tuple[str, str]] = []
+        with db.db:
+            for candidate in db.all(
+                f"""SELECT id FROM trades t WHERE state='EXIT' AND exit_block=0
+                     AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.trade=t.id AND o.status IN {PENDING})
+                     ORDER BY close_all DESC, opened_at"""
+            ):
+                row = db.trade(candidate["id"])
+                quantity = (
+                    row["remaining"]
+                    if row["close_all"]
+                    else row["exit_target"] - row["sold"]
+                )
+                if quantity > 0:
+                    created.append(
+                        (db.intent(row["id"], Side.SELL, quantity), row["id"])
+                    )
+        for key, trade in created:
+            self.intents[key] = perf_counter_ns()
+            if trade in self.exit_receipts:
+                self.receipts[key] = self.exit_receipts[trade]
+
+    def gate(self, order: sqlite3.Row) -> tuple[Ticket | None, str]:
+        db = self.ledger
+        trade = db.trade(order["trade"])
+        side = Side(order["side"])
+        now = datetime.now(UTC)
+        if side == Side.BUY:
+            age = (now - datetime.fromisoformat(trade["opened_at"])).total_seconds()
+            if (
+                trade["close_all"]
+                or self.paused
+                or trade["mode"] != self.mode
+                or age > self.settings.max_age
+            ):
+                return None, "retire"
+            if self.mode == Mode.LIVE and not self.live_ready(now):
+                return None, "LIVE readiness blocked"
+        elif order["quantity"] > trade["remaining"] or order["quantity"] % trade["lot"]:
+            return None, "sell quantity is not verified"
+        if trade["mode"] == Mode.LIVE:
+            policy = self.settings.live
+            if not self.broker or not policy or not policy.in_session(now):
+                return None, "LIVE session or broker unavailable"
+            if not self.account_fresh():
+                return None, "account reconciliation required"
+            if db.one(
+                """SELECT 1 FROM orders o JOIN trades t ON t.id=o.trade
+                   WHERE t.mode='LIVE' AND o.status IN ('SENDING','UNCERTAIN') LIMIT 1"""
+            ):
+                return None, "LIVE submission requires reconciliation"
+        quote = (
+            self.quotes.for_shadow(trade["security"])
+            if trade["mode"] == Mode.SHADOW
+            else self.quotes.get(trade["security"])
+        )
+        if quote is None:
+            return None, "awaiting fresh executable quote"
+        depth = quote.ask_qty if side == Side.BUY else quote.bid_qty
+        if trade["mode"] == Mode.SHADOW and depth < trade["lot"]:
+            return None, "awaiting sufficient simulated book depth"
+        contract = self.instruments.by_id.get(trade["security"])
+        if (
+            contract is None
+            or contract.expiry.isoformat() != trade["expiry"]
+            or contract.expiry < now.astimezone(IST).date()
+            or contract.lot != trade["lot"]
+            or contract.tick != Decimal(trade["tick"])
+        ):
+            return None, "instrument metadata mismatch or expired"
+        price = limit_price(contract, side, quote, trade["buffer_ticks"])
+        if (
+            price <= 0
+            or (side == Side.BUY and price < quote.ask)
+            or (side == Side.SELL and price > quote.bid)
+        ):
+            return None, "executable limit invalid"
+        return Ticket(
+            order["id"],
+            trade["security"],
+            side,
+            order["quantity"],
+            price,
+            trade["product"],
+        ), ""
+
+    def mark_dispatch(self, order: sqlite3.Row, ticket: Ticket) -> bool:
+        db = self.ledger
+        current = db.one("SELECT status FROM orders WHERE id=?", (ticket.correlation,))
+        if (
+            not current
+            or current["status"] != "PREPARED"
+            or self.gate(order)[0] != ticket
+        ):
+            return False
+        if ticket.side == Side.BUY:
+            self.prepare_exits()
+        if ticket.side == Side.BUY and any(
+            item["side"] == Side.SELL
+            and item["status"] == "PREPARED"
+            and self.gate(item)[0]
+            for item in db.active()
+        ):
+            return False
+        with db.db:
+            db.write(
+                "UPDATE orders SET status='SENDING',price=?,note='' WHERE id=?",
+                (str(ticket.price), ticket.correlation),
+            )
+        sent = perf_counter_ns()
+        key = ticket.correlation
+        self.sent[key] = sent
+        return True
+
+    def record_dispatch(self, order: sqlite3.Row, ticket: Ticket) -> None:
+        db = self.ledger
+        key = ticket.correlation
+        sent = self.sent.get(key)
+        if sent is None:
+            return
+        with db.db:
+            if key in self.intents:
+                db.latency(
+                    "intent_to_dispatch",
+                    order["mode"],
+                    elapsed_ms(self.intents[key], sent),
+                )
+            if key in self.receipts and ticket.side == Side.BUY:
+                db.latency(
+                    "local_receipt_to_dispatch",
+                    order["mode"],
+                    elapsed_ms(self.receipts[key], sent),
+                )
+
+    async def submit(self, order: sqlite3.Row, ticket: Ticket) -> None:
+        db = self.ledger
+        key = ticket.correlation
+        if order["mode"] == Mode.SHADOW:
+            quote = self.quotes.for_shadow(ticket.security_id)
+            if quote and self.mark_dispatch(order, ticket):
+                self.ack(order)
+                self.record_dispatch(order, ticket)
+                snapshot = Shadow.fill(ticket, quote, db.trade(order["trade"])["lot"])
+                self.apply_snapshot(order, snapshot)
+                if snapshot.fills:
+                    self.quotes.simulate_consumption(
+                        ticket.security_id, ticket.side, snapshot.fills[0].quantity
+                    )
+            return
+        if not self.broker:
+            return
+        try:
+            remote = await self.broker.submit(
+                ticket, lambda: self.mark_dispatch(order, ticket)
+            )
+        except BrokerError as exc:
+            with db.db:
+                db.write(
+                    "UPDATE orders SET status='UNCERTAIN',note=? WHERE id=? AND status='SENDING'",
+                    (str(exc), key),
+                )
+            self.ready_ns = 0
+        else:
+            if remote:
+                self.ack(order)
+                # Reconcile again before any further LIVE mutation against the account.
+                self.ready_ns = 0
+                with db.db:
+                    db.write(
+                        "UPDATE orders SET status='OPEN',broker_id=? WHERE id=?",
+                        (remote, key),
+                    )
+        finally:
+            self.record_dispatch(order, ticket)
+            self.reconcile_wakeup.set()
+
+    def ack(self, order: sqlite3.Row) -> None:
+        key = order["id"]
+        if key in self.sent:
+            now = perf_counter_ns()
+            self.acks[key] = now
+            with self.ledger.db:
+                self.ledger.latency(
+                    "dispatch_to_ack", order["mode"], elapsed_ms(self.sent[key], now)
+                )
+
+    def apply_snapshot(self, order: sqlite3.Row, snapshot: Snapshot) -> None:
+        db = self.ledger
+        key, trade, mode = order["id"], order["trade"], order["mode"]
+        incoming = {fill.id: (fill.quantity, fill.price) for fill in snapshot.fills}
+        known = db.all("SELECT * FROM fills WHERE order_id=?", (key,))
+        if any(
+            incoming.get(item["fill_id"]) != (item["quantity"], Decimal(item["price"]))
+            for item in known
+        ):
+            raise BrokerError("Dhan fills missing or changed during reconciliation")
+        now = snapshot.observed_ns or perf_counter_ns()
+        status = snapshot.status if snapshot.status in TERMINAL else "OPEN"
+        with db.db:
+            for fill in snapshot.fills:
+                db.write(
+                    "INSERT INTO fills VALUES (?,?,?,?,?) ON CONFLICT(order_id,fill_id) DO NOTHING",
+                    (
+                        key,
+                        fill.id,
+                        fill.quantity,
+                        str(fill.price),
+                        datetime.now(UTC).isoformat(),
+                    ),
+                )
+            db.write(
+                """UPDATE orders SET status=?,broker_status=?,broker_id=?,
+                   note=CASE WHEN cancel_sent=1 AND ?='OPEN'
+                       THEN 'entry cancel awaiting terminal broker status' ELSE '' END WHERE id=?""",
+                (status, snapshot.status, snapshot.order_id, status, key),
+            )
+            total = sum(fill.quantity for fill in snapshot.fills)
+            if (
+                order["side"] == Side.SELL
+                and status in TERMINAL
+                and total < order["quantity"]
+            ):
+                db.write(
+                    "UPDATE trades SET exit_block=1,note='exit incomplete; operator action required' WHERE id=?",
+                    (trade,),
+                )
+            db.finalize(trade)
+            for phase, reached in (
+                ("first_fill", bool(snapshot.fills and not known)),
+                ("full_fill", status == "TRADED"),
+            ):
+                if reached and key in self.acks:
+                    db.latency(
+                        f"ack_to_{phase}_observed",
+                        mode,
+                        elapsed_ms(self.acks[key], now),
+                    )
+                if reached and key in self.receipts:
+                    db.latency(
+                        f"message_to_{phase}_observed",
+                        mode,
+                        elapsed_ms(self.receipts[key], now),
+                    )
+            if db.trade(trade)["state"] == "CLOSED" and trade in self.exit_receipts:
+                db.latency(
+                    "exit_to_flat_observed",
+                    mode,
+                    elapsed_ms(self.exit_receipts.pop(trade), now),
+                )
+        if status in TERMINAL:
+            self.forget(key)
+
+    def forget(self, key: str) -> None:
+        for timings in (self.acks, self.receipts, self.intents, self.sent):
+            timings.pop(key, None)
+
+    async def dispatch_once(self) -> None:
+        self.prepare_exits()
+        db = self.ledger
+        for order in db.active():
+            if order["status"] != "PREPARED":
+                continue
+            ticket, reason = self.gate(order)
+            if ticket is None:
+                with db.db:
+                    if reason == "retire":
+                        db.write(
+                            "UPDATE orders SET status='SKIPPED',note='entry expired, paused, or mode changed' "
+                            "WHERE id=?",
+                            (order["id"],),
+                        )
+                        db.finalize(order["trade"])
+                        self.forget(order["id"])
+                    else:
+                        db.write(
+                            "UPDATE orders SET note=? WHERE id=? AND note<>?",
+                            (reason, order["id"], reason),
+                        )
+                continue
+            await self.submit(order, ticket)
+            self.wakeup.set()
+            break
+
+    async def reconcile_once(self) -> None:
+        if not self.broker:
+            return
+        db = self.ledger
+        problem = ""
+        for order in db.active():
+            if order["mode"] != Mode.LIVE or order["status"] not in {
+                "OPEN",
+                "UNCERTAIN",
+            }:
+                continue
+            ticket = Ticket(
+                order["id"],
+                order["security"],
+                Side(order["side"]),
+                order["quantity"],
+                Decimal(order["price"]),
+                order["product"],
+            )
+            try:
+                snapshot = await self.broker.snapshot(ticket, order["broker_id"])
+                self.apply_snapshot(order, snapshot)
+                if (
+                    snapshot.status not in TERMINAL
+                    and order["side"] == Side.BUY
+                    and db.trade(order["trade"])["close_all"]
+                    and not order["cancel_sent"]
+                ):
+                    # Cancelling is permitted only after verifying the broker's view of the ID.
+                    with db.db:
+                        db.write(
+                            "UPDATE orders SET cancel_sent=1 WHERE id=?", (order["id"],)
+                        )
+                    self.ready_ns = 0
+                    try:
+                        await self.broker.cancel(snapshot.order_id)
+                    except BrokerError:
+                        with db.db:
+                            db.write(
+                                "UPDATE orders SET note='cancel uncertain; verify order status' WHERE id=?",
+                                (order["id"],),
+                            )
+                    self.reconcile_wakeup.set()
+            except (BrokerError, sqlite3.IntegrityError) as exc:
+                problem = "tracked LIVE order unresolved"
+                with db.db:
+                    db.write(
+                        "UPDATE orders SET status='UNCERTAIN',note=? WHERE id=?",
+                        (
+                            str(exc) if isinstance(exc, BrokerError) else problem,
+                            order["id"],
+                        ),
+                    )
+        try:
+            broker_net, broker_orders = await self.broker.account()
+        except BrokerError:
+            self.ready_ns = 0
+            db.status("broker", "account read failed")
+            db.status("reconciliation", "broker account unavailable")
+        else:
+            db.status("broker", "connected (account read)")
+            own = {
+                (row["security"], row["product"]): row["quantity"]
+                for row in db.all(
+                    """SELECT security,product,sum(remaining) quantity FROM ownership
+                       WHERE mode='LIVE' GROUP BY security,product HAVING sum(remaining)<>0"""
+                )
+            }
+            known_orders = {
+                row["broker_id"]
+                for row in db.all(
+                    """SELECT o.broker_id FROM orders o JOIN trades t ON t.id=o.trade
+                       WHERE t.mode='LIVE' AND o.status='OPEN' AND o.broker_id IS NOT NULL"""
+                )
+            }
+            if broker_net != own or broker_orders != known_orders:
+                problem = "broker exposure or pending orders differ from tracked LIVE ownership"
+            if db.one(
+                """SELECT 1 FROM orders o JOIN trades t ON t.id=o.trade
+                   WHERE t.mode='LIVE' AND o.status IN ('SENDING','UNCERTAIN') LIMIT 1"""
+            ):
+                problem = "tracked LIVE submission unresolved"
+            self.ready_ns = 0 if problem else perf_counter_ns()
+            db.status("reconciliation", problem or "verified")
+        self.wakeup.set()

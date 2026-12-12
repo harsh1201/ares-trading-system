@@ -1,0 +1,220 @@
+"""SQLite ownership, immutable ingress, order intents, and operator commands."""
+
+import hashlib
+import hmac
+import json
+import sqlite3
+from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
+from time import time
+from uuid import uuid4
+
+from ares.models import Event, Message, Side
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY, source INTEGER NOT NULL, message INTEGER NOT NULL,
+    revision TEXT NOT NULL, operation TEXT NOT NULL, sender INTEGER, raw TEXT NOT NULL,
+    sent_at TEXT NOT NULL, observed_at TEXT NOT NULL, event TEXT NOT NULL,
+    outcome TEXT NOT NULL, trade TEXT REFERENCES trades(id),
+    UNIQUE(source, message, revision)
+);
+CREATE TABLE IF NOT EXISTS trades (
+    id TEXT PRIMARY KEY, source INTEGER NOT NULL, message INTEGER NOT NULL,
+    signal TEXT, strategy TEXT NOT NULL, bias TEXT NOT NULL, day TEXT NOT NULL,
+    security TEXT NOT NULL, expiry TEXT NOT NULL, lot INTEGER NOT NULL, tick TEXT NOT NULL,
+    mode TEXT NOT NULL, product TEXT NOT NULL, requested INTEGER NOT NULL,
+    buffer_ticks INTEGER NOT NULL, fee TEXT NOT NULL, opened_at TEXT NOT NULL,
+    close_all INTEGER NOT NULL DEFAULT 0, exit_target INTEGER NOT NULL DEFAULT 0,
+    exit_block INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'ENTRY',
+    note TEXT NOT NULL DEFAULT '', last_stop TEXT,
+    UNIQUE(source, message), UNIQUE(source, signal, day)
+);
+CREATE INDEX IF NOT EXISTS trades_state ON trades(state);
+CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY, trade TEXT NOT NULL REFERENCES trades(id), side TEXT NOT NULL,
+    quantity INTEGER NOT NULL, price TEXT, status TEXT NOT NULL DEFAULT 'PREPARED',
+    broker_id TEXT UNIQUE, broker_status TEXT, cancel_sent INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_pending_order ON orders(trade)
+    WHERE status IN ('PREPARED','SENDING','OPEN','UNCERTAIN');
+CREATE INDEX IF NOT EXISTS orders_trade_side ON orders(trade, side);
+CREATE TABLE IF NOT EXISTS fills (
+    order_id TEXT NOT NULL REFERENCES orders(id), fill_id TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK(quantity > 0), price TEXT NOT NULL, observed_at TEXT NOT NULL,
+    PRIMARY KEY(order_id, fill_id)
+);
+CREATE TABLE IF NOT EXISTS status (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS commands (
+    id TEXT PRIMARY KEY, action TEXT NOT NULL, created REAL NOT NULL,
+    proof TEXT NOT NULL, result TEXT
+);
+CREATE TABLE IF NOT EXISTS latency (
+    id INTEGER PRIMARY KEY, stage TEXT NOT NULL, mode TEXT NOT NULL, ms REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS latency_stage ON latency(stage, mode, id);
+CREATE VIEW IF NOT EXISTS ownership AS
+SELECT t.*,
+    COALESCE(b.qty, 0) AS bought, COALESCE(s.qty, 0) AS sold,
+    COALESCE(b.qty, 0) - COALESCE(s.qty, 0) AS remaining,
+    b.average AS avg_buy, s.average AS avg_sell,
+    COALESCE(b.fees, 0) + COALESCE(s.fees, 0) AS estimated_fees
+FROM trades t
+LEFT JOIN (
+    SELECT o.trade, sum(f.quantity) qty,
+        sum(f.quantity * CAST(f.price AS REAL)) / sum(f.quantity) average,
+        count(DISTINCT o.id) * CAST(t.fee AS REAL) fees
+    FROM orders o JOIN fills f ON f.order_id = o.id JOIN trades t ON t.id = o.trade
+    WHERE o.side = 'BUY' GROUP BY o.trade
+) b ON b.trade = t.id
+LEFT JOIN (
+    SELECT o.trade, sum(f.quantity) qty,
+        sum(f.quantity * CAST(f.price AS REAL)) / sum(f.quantity) average,
+        count(DISTINCT o.id) * CAST(t.fee AS REAL) fees
+    FROM orders o JOIN fills f ON f.order_id = o.id JOIN trades t ON t.id = o.trade
+    WHERE o.side = 'SELL' GROUP BY o.trade
+) s ON s.trade = t.id;
+"""
+
+PENDING = "('PREPARED','SENDING','OPEN','UNCERTAIN')"
+ACTIVE = "('ENTRY','OPEN','EXIT')"
+
+
+def utc() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def connect_db(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+    if read_only:
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path, timeout=0.1)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("PRAGMA foreign_keys=ON")
+    db.row_factory = sqlite3.Row
+    return db
+
+
+class Ledger:
+    def __init__(self, path: Path):
+        self.db = connect_db(path)
+        self.db.executescript(SCHEMA)
+
+    def write(self, statement: str, values: tuple = ()) -> sqlite3.Cursor:
+        return self.db.execute(statement, values)
+
+    def one(self, statement: str, values: tuple = ()) -> sqlite3.Row | None:
+        return self.write(statement, values).fetchone()
+
+    def all(self, statement: str, values: tuple = ()) -> list[sqlite3.Row]:
+        return self.write(statement, values).fetchall()
+
+    def status(self, key: str, value: str) -> None:
+        with self.db:
+            self.write(
+                "INSERT INTO status VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    def setting(self, key: str, default: str = "") -> str:
+        row = self.one("SELECT value FROM status WHERE key=?", (key,))
+        return row["value"] if row else default
+
+    def message(self, msg: Message, parsed: Event) -> int | None:
+        cursor = self.write(
+            """INSERT INTO messages(source,message,revision,operation,sender,raw,sent_at,observed_at,
+                   event,outcome) VALUES (?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(source,message,revision) DO NOTHING""",
+            (
+                msg.source,
+                msg.message_id,
+                msg.revision,
+                msg.operation,
+                msg.sender,
+                msg.text,
+                msg.sent_at.isoformat(),
+                msg.observed_at.isoformat(),
+                json.dumps(asdict(parsed), default=str, ensure_ascii=False),
+                parsed.kind,
+            ),
+        )
+        return cursor.lastrowid if cursor.rowcount else None
+
+    def intent(self, trade: str, side: Side, quantity: int) -> str:
+        key = uuid4().hex[:24]
+        self.write(
+            "INSERT INTO orders(id,trade,side,quantity,created_at) VALUES (?,?,?,?,?)",
+            (key, trade, side, quantity, utc()),
+        )
+        return key
+
+    def latency(self, stage: str, mode: str, ms: float) -> None:
+        if ms >= 0:
+            self.write(
+                "INSERT INTO latency(stage,mode,ms) VALUES (?,?,?)", (stage, mode, ms)
+            )
+
+    def active(self) -> list[sqlite3.Row]:
+        return self.all(
+            f"""SELECT o.*, tr.mode, tr.security, tr.product, tr.close_all
+                FROM orders o JOIN trades tr ON tr.id=o.trade WHERE o.status IN {PENDING}
+                ORDER BY (o.side='BUY' AND tr.close_all=0), o.rowid"""
+        )
+
+    def trade(self, key: str) -> sqlite3.Row:
+        row = self.one(
+            """WITH totals AS (
+                   SELECT o.side, sum(f.quantity) AS qty,
+                          sum(f.quantity * CAST(f.price AS REAL)) / sum(f.quantity) AS average
+                   FROM orders o JOIN fills f ON f.order_id=o.id WHERE o.trade=? GROUP BY o.side
+               )
+               SELECT t.*, COALESCE(b.qty,0) AS bought, COALESCE(s.qty,0) AS sold,
+                      COALESCE(b.qty,0)-COALESCE(s.qty,0) AS remaining,
+                      b.average AS avg_buy, s.average AS avg_sell
+               FROM trades t LEFT JOIN totals b ON b.side='BUY'
+               LEFT JOIN totals s ON s.side='SELL' WHERE t.id=?""",
+            (key, key),
+        )
+        if row is None:
+            raise LookupError("trade missing from ledger")
+        return row
+
+    def finalize(self, key: str) -> None:
+        row = self.trade(key)
+        active = self.one(
+            f"SELECT 1 FROM orders WHERE trade=? AND status IN {PENDING}", (key,)
+        )
+        if active or row["state"] not in {"ENTRY", "OPEN", "EXIT"}:
+            return
+        if row["remaining"]:
+            state = (
+                "EXIT"
+                if row["close_all"] or row["exit_target"] > row["sold"]
+                else "OPEN"
+            )
+        else:
+            state = "CLOSED" if row["bought"] or row["close_all"] else "NO_FILL"
+        self.write("UPDATE trades SET state=? WHERE id=?", (state, key))
+
+
+def command_proof(key: str, action: str, created: float, secret: str) -> str:
+    return hmac.new(
+        secret.encode(), f"{key}|{action}|{created:.6f}".encode(), hashlib.sha256
+    ).hexdigest()
+
+
+def enqueue_command(path: Path, action: str, secret: str = "") -> None:
+    key, created = uuid4().hex, time()
+    db = connect_db(path)
+    try:
+        with db:
+            db.execute(
+                "INSERT INTO commands VALUES (?,?,?,?,NULL)",
+                (key, action, created, command_proof(key, action, created, secret)),
+            )
+    finally:
+        db.close()
