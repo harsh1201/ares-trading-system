@@ -8,6 +8,8 @@ from time import perf_counter_ns
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
+# Conservative local envelope for NIFTY option prices and INR buffers.
+MAX_OPTION_PRICE_INR = Decimal("1000000")
 
 
 class Kind(StrEnum):

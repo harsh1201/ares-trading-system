@@ -1,0 +1,162 @@
+:root {
+  --ares-bg: #111316;
+  --ares-panel: #191c20;
+  --ares-raised: #20242a;
+  --ares-line: #30353b;
+  --ares-text: #edf0f3;
+  --ares-muted: #a3aab3;
+  --ares-green: #8ed2ab;
+  --ares-red: #f19197;
+  --ares-mono: "Cascadia Mono", Consolas, monospace;
+}
+
+[data-testid="stHeader"] { display: none; }
+[data-testid="stMain"] .block-container {
+  max-width: 1540px;
+  padding: 1.15rem clamp(1rem, 2.3vw, 2.1rem) 2.2rem;
+}
+[data-testid="stVerticalBlock"] { gap: .8rem; }
+[data-testid="stTabs"] [data-baseweb="tab-list"] { gap: .4rem; }
+[data-testid="stTabs"] [data-baseweb="tab"] {
+  min-height: 2.6rem;
+  padding: .25rem .69rem;
+  color: var(--ares-muted);
+  white-space: nowrap;
+}
+[data-testid="stTabs"] [aria-selected="true"] {
+  color: var(--ares-text);
+  background: var(--ares-panel);
+  border-radius: .34rem .34rem 0 0;
+}
+[data-testid="stTabs"] [data-baseweb="tab-panel"] { padding-top: .9rem; }
+[data-testid="stMarkdownContainer"] h3 {
+  font-size: 1.04rem;
+  font-weight: 640;
+  padding: 0;
+}
+
+.ares-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1.25rem;
+  padding: .3rem 0 1rem;
+  border-bottom: 1px solid var(--ares-line);
+}
+.ares-header h1 {
+  margin: 0;
+  padding: 0;
+  font-size: clamp(1.53rem, 2.35vw, 2.23rem);
+  font-weight: 670;
+  line-height: 1.1;
+  letter-spacing: -.04em;
+  color: var(--ares-text);
+}
+.ares-context {
+  color: var(--ares-muted);
+  font-size: .66rem;
+  letter-spacing: .115em;
+  font-weight: 650;
+  margin: 0 0 .46rem;
+}
+.ares-header-data { display: flex; gap: clamp(.7rem, 1.65vw, 1.55rem); align-items: center; flex-wrap: wrap; }
+.ares-header-data > div { display: grid; gap: .32rem; grid-template-rows: auto 1.6rem; align-items: center; }
+.ares-header-data > div > span:first-child { color: var(--ares-muted); font-size: .73rem; }
+.ares-header-data b { font-family: var(--ares-mono); font-size: .77rem; color: var(--ares-text); white-space: nowrap; }
+.ares-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .36rem;
+  width: max-content;
+  padding: .12rem .42rem;
+  border: 1px solid var(--ares-line);
+  border-radius: .28rem;
+  background: var(--ares-raised);
+  color: #c6cbd2;
+  white-space: nowrap;
+  font: 600 .7rem/1.35 "Segoe UI", sans-serif;
+}
+.ares-pill i { width: .34rem; height: .34rem; border-radius: 50%; background: currentColor; }
+.ares-pill.connected, .ares-pill.verified { color: var(--ares-green); border-color: #3b5547; background: #202e27; }
+.ares-pill.failed, .ares-pill.blocked, .ares-pill.live { color: var(--ares-red); border-color: #5b4146; background: #302428; }
+.ares-pill.shadow { color: #d6ddd8; border-color: #4a5351; background: #292e2e; }
+.ares-pill.waiting, .ares-pill.stale, .ares-pill.fixture { color: #b3bac4; }
+
+.ares-metrics {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: .58rem;
+  margin-bottom: .85rem;
+}
+.ares-card {
+  min-width: 0;
+  background: var(--ares-panel);
+  border: 1px solid var(--ares-line);
+  border-radius: .43rem;
+  padding: .74rem .83rem;
+}
+.ares-card span { display: block; color: var(--ares-muted); font-size: .77rem; font-weight: 560; }
+.ares-card strong {
+  display: block;
+  color: var(--ares-text);
+  font: 620 clamp(1.13rem, 1.75vw, 1.72rem)/1.16 var(--ares-mono);
+  letter-spacing: -.045em;
+  margin: .41rem 0 .32rem;
+  white-space: nowrap;
+}
+.ares-card small { display: block; color: var(--ares-muted); font-size: .67rem; }
+.ares-card strong.gain, .ares-table td.gain { color: var(--ares-green); }
+.ares-card strong.loss, .ares-table td.loss { color: var(--ares-red); }
+
+.ares-overview { display: grid; grid-template-columns: 1.18fr 1fr; align-items: stretch; gap: .85rem; }
+.ares-panel { min-width: 0; overflow: hidden; background: var(--ares-panel); border: 1px solid var(--ares-line); border-radius: .43rem; }
+.ares-panel h2 {
+  margin: 0;
+  padding: .83rem .88rem .73rem;
+  font-size: .98rem;
+  font-weight: 650;
+  letter-spacing: -.012em;
+  border-bottom: 1px solid var(--ares-line);
+}
+.ares-health-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: .65rem;
+  padding: .53rem .88rem;
+  border-bottom: 1px solid var(--ares-line);
+}
+.ares-health-row:last-child { border-bottom: 0; }
+.ares-health-row b { display: block; font-size: .78rem; color: var(--ares-text); font-weight: 610; }
+.ares-health-row small { display: block; color: var(--ares-muted); font-size: .73rem; margin-top: .11rem; overflow-wrap: anywhere; }
+.ares-panel dl { margin: 0; }
+.ares-panel dl div {
+  display: grid;
+  grid-template-columns: minmax(7rem, .78fr) minmax(0, 1.25fr);
+  gap: .7rem;
+  padding: .52rem .88rem;
+  border-bottom: 1px solid var(--ares-line);
+  font-size: .79rem;
+}
+.ares-panel dl div:last-child { border-bottom: 0; }
+.ares-panel dt { color: var(--ares-muted); }
+.ares-panel dd { margin: 0; color: var(--ares-text); font-weight: 550; overflow-wrap: anywhere; }
+
+.ares-table { overflow-x: auto; border: 1px solid var(--ares-line); background: var(--ares-panel); border-radius: .43rem; }
+.ares-table table { width: 100%; border-collapse: collapse; font-size: .78rem; white-space: nowrap; }
+.ares-table th, .ares-table td { padding: .53rem .68rem; border: 0; border-bottom: 1px solid var(--ares-line); text-align: left; }
+.ares-table th { background: var(--ares-raised); color: #c9cfd6; font-weight: 630; font-size: .71rem; }
+.ares-table td { color: var(--ares-text); }
+.ares-table tr:last-child td { border-bottom: 0; }
+.ares-table tbody tr:hover { background: var(--ares-raised); }
+.ares-table td.num, .ares-table td.mode { font-family: var(--ares-mono); font-variant-numeric: tabular-nums; }
+.ares-table td.mode { color: var(--ares-muted); font-size: .72rem; }
+
+@media (max-width: 1020px) {
+  .ares-header { align-items: flex-start; flex-direction: column; gap: .7rem; }
+  .ares-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 620px) {
+  .ares-overview { grid-template-columns: 1fr; }
+  .ares-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

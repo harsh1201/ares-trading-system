@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from ares.models import IST
+from ares.models import IST, MAX_OPTION_PRICE_INR
 from ares.parsers import PARSERS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,6 +35,13 @@ class Policy:
     entry_buffer_inr: Decimal | None = None
 
     def __post_init__(self) -> None:
+        if self.entry_buffer_inr is not None and (
+            not self.entry_buffer_inr.is_finite()
+            or not 0 <= self.entry_buffer_inr <= MAX_OPTION_PRICE_INR
+        ):
+            raise ValueError(
+                f"entry_buffer_inr must be finite and between 0 and {MAX_OPTION_PRICE_INR} INR"
+            )
         if (
             type(self.confirmed) is not bool
             or type(self.dedicated_account) is not bool
@@ -42,10 +49,6 @@ class Policy:
             or self.lots <= 0
             or type(self.buffer_ticks) is not int
             or self.buffer_ticks < 0
-            or (
-                self.entry_buffer_inr is not None
-                and (not self.entry_buffer_inr.is_finite() or self.entry_buffer_inr < 0)
-            )
             or self.product not in {"INTRADAY", "MARGIN"}
             or not self.estimated_fee.is_finite()
             or self.estimated_fee < 0
@@ -149,7 +152,12 @@ def policy_from(raw: dict[str, Any]) -> Policy:
     values.setdefault("expiry", None)
     values["estimated_fee"] = Decimal(str(values["estimated_fee"]))
     if "entry_buffer_inr" in values:
-        values["entry_buffer_inr"] = Decimal(str(values["entry_buffer_inr"]))
+        try:
+            values["entry_buffer_inr"] = Decimal(str(values["entry_buffer_inr"]))
+        except InvalidOperation:
+            raise ValueError(
+                "entry_buffer_inr must be a decimal amount in INR"
+            ) from None
     for name, cls in (
         ("expiry", date),
         ("session_day", date),

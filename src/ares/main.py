@@ -111,11 +111,14 @@ async def refresh_quotes(engine: Engine, broker: Dhan) -> None:
         active = db.all(f"SELECT DISTINCT security FROM trades WHERE state IN {ACTIVE}")
         keys = list(dict.fromkeys([row["security"] for row in active] + warm))
         if not keys:
+            if db.one("SELECT 1 FROM market_marks LIMIT 1"):
+                db.replace_market_marks({})
             db.status("quotes", "waiting for a contract")
         else:
             try:
                 quotes = await broker.quotes(keys, engine.settings.market_trade_age)
             except BrokerError as exc:
+                db.replace_market_marks({})
                 db.status("quotes", str(exc))
             else:
                 for key in keys:
@@ -123,8 +126,14 @@ async def refresh_quotes(engine: Engine, broker: Dhan) -> None:
                         engine.quotes.put(key, quotes[key])
                     else:
                         engine.quotes.discard(key)
-                count = sum(engine.quotes.get(key) is not None for key in keys)
-                db.status("quotes", f"{count}/{len(keys)} fresh executable books")
+                fresh = {
+                    key: quote
+                    for key in keys
+                    if (quote := engine.quotes.get(key)) is not None
+                }
+                db.replace_market_marks(fresh)
+                db.status("quotes", f"{len(fresh)}/{len(keys)} fresh executable books")
+                db.status("quotes_observed_at", utc())
                 engine.wakeup.set()
         wait = engine.settings.quote_interval - (
             asyncio.get_running_loop().time() - started
@@ -233,6 +242,8 @@ async def run(demo: bool, connected: bool = False) -> None:
     try:
         engine.recover()
         db.status("runtime", "fixture replay" if demo else "running")
+        db.replace_market_marks({})
+        db.status("quotes_observed_at", "")
         db.status("instrument_master", master_status or "fixture")
         db.status(
             "shadow_plan",

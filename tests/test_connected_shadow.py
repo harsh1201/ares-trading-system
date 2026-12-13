@@ -1,6 +1,7 @@
 """Focused checks for the connected SHADOW safety boundary."""
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -31,6 +32,32 @@ from ares.replay import (
 )
 
 
+def test_connected_channel_title_uses_local_verified_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(ingestion, "ROOT", tmp_path)
+    assert ingestion.connected_channel_title() is None
+    directory = tmp_path / "data"
+    directory.mkdir()
+    identity = directory / "channel.json"
+    identity.write_text(
+        json.dumps(
+            {
+                "id": SOURCE,
+                "title": "Private fixture feed",
+                "private_broadcast": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert ingestion.connected_channel_title(SOURCE) == "Private fixture feed"
+    with pytest.raises(ValueError, match="does not match"):
+        ingestion.connected_channel_title(SOURCE - 1)
+    identity.write_text('{"private_broadcast":false}', encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid local Telegram"):
+        ingestion.connected_channel_title(SOURCE)
+
+
 def test_capture_only_records_signals_without_order_intent(tmp_path: Path) -> None:
     engine = demo_engine(tmp_path / "capture.sqlite3")
     engine.capture_only = True
@@ -41,6 +68,38 @@ def test_capture_only_records_signals_without_order_intent(tmp_path: Path) -> No
         )
         assert len(engine.ledger.all("SELECT id FROM messages")) == 2
         assert not engine.ledger.active()
+    finally:
+        engine.ledger.db.close()
+
+
+@pytest.mark.parametrize(
+    "value", ("1e1000000", "1000000.01", "NaN", "Infinity", "-0.01", "broken")
+)
+def test_entry_buffer_rejects_unsupported_values(value: str) -> None:
+    with pytest.raises(ValueError, match="entry_buffer_inr"):
+        policy_from(
+            {
+                "lots": 1,
+                "buffer_ticks": 0,
+                "entry_buffer_inr": value,
+                "product": "MARGIN",
+                "estimated_fee": "0",
+            }
+        )
+
+
+def test_unrepresentable_limit_does_not_stop_dispatch(tmp_path: Path) -> None:
+    engine = demo_engine(tmp_path / "invalid-price.sqlite3")
+    contract = engine.instruments.by_id[SECURITY]
+    engine.instruments = Instruments([replace(contract, tick=Decimal("1e-1000000"))])
+    try:
+        seed_quote(engine)
+        assert engine.ingest(message(1, fixture(ENTRY))) == "entry prepared"
+        asyncio.run(engine.dispatch_once())
+        order = engine.ledger.active()[0]
+        assert order["status"] == "PREPARED"
+        assert order["note"] == "executable limit invalid: unsupported price arithmetic"
+        assert engine.ledger.trade(f"{SOURCE}/1")["bought"] == 0
     finally:
         engine.ledger.db.close()
 

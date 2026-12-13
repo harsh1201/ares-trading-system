@@ -18,7 +18,7 @@ Run `.\scripts\ares.ps1 demo-dashboard` in a second terminal and open [the local
 
 ## Connect real data in SHADOW
 
-For the connected ARES deployment, the operator setup window collects Telegram and optional Dhan credentials without echo. Windows restricts the project-local `data/private/` directory to the launching user. The Telegram session and credentials stay there. Setup resolves the exact private ARES broadcast channel and writes its signed ID into local configuration.
+For the connected ARES deployment, the operator setup window collects Telegram and optional Dhan credentials without echo. Windows restricts the project-local `data/private/` directory to the launching user. The Telegram session and credentials stay there. On first setup, enter the exact provider channel title. Setup verifies the private broadcast channel, saves its identity in `data/channel.json`, and writes its signed ID into local configuration. The collector checks both local values before subscribing.
 
 The connected launcher starts independent collector and loopback dashboard processes, reloads the collector on local credential, channel, config, or master changes, and blocks LIVE in both the dashboard and the execution runtime. Connected SHADOW stays in capture-only until the exact expiry is configured, genuine provider-authorized messages have been validated and marked with `runtime.provider_format_confirmed`, and Dhan credentials are present. The Dhan transport allows the read-only profile and quote endpoints. The probe contract checks access and never supplies an expiry for execution.
 

@@ -5,12 +5,12 @@ import hmac
 import json
 import sqlite3
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import time
 from uuid import uuid4
 
-from ares.models import Event, Message, Side
+from ares.models import Event, Message, Quote, Side, elapsed_ms
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -52,9 +52,13 @@ CREATE TABLE IF NOT EXISTS commands (
     proof TEXT NOT NULL, result TEXT
 );
 CREATE TABLE IF NOT EXISTS latency (
-    id INTEGER PRIMARY KEY, stage TEXT NOT NULL, mode TEXT NOT NULL, ms REAL NOT NULL
+    id INTEGER PRIMARY KEY, stage TEXT NOT NULL, mode TEXT NOT NULL, ms REAL NOT NULL,
+    observed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS latency_stage ON latency(stage, mode, id);
+CREATE TABLE IF NOT EXISTS market_marks (
+    security TEXT PRIMARY KEY, bid TEXT NOT NULL, observed_at TEXT NOT NULL
+);
 CREATE VIEW IF NOT EXISTS ownership AS
 SELECT t.*,
     COALESCE(b.qty, 0) AS bought, COALESCE(s.qty, 0) AS sold,
@@ -111,6 +115,11 @@ class Ledger:
         self.write(
             "CREATE INDEX IF NOT EXISTS message_expiry ON messages(erase_at) WHERE erase_at IS NOT NULL"
         )
+        if "observed_at" not in {
+            row["name"] for row in self.all("PRAGMA table_info(latency)")
+        }:
+            self.write("ALTER TABLE latency ADD COLUMN observed_at TEXT")
+        self.write("CREATE INDEX IF NOT EXISTS latency_session ON latency(observed_at)")
 
     def write(self, statement: str, values: tuple = ()) -> sqlite3.Cursor:
         return self.db.execute(statement, values)
@@ -178,7 +187,29 @@ class Ledger:
     def latency(self, stage: str, mode: str, ms: float) -> None:
         if ms >= 0:
             self.write(
-                "INSERT INTO latency(stage,mode,ms) VALUES (?,?,?)", (stage, mode, ms)
+                "INSERT INTO latency(stage,mode,ms,observed_at) VALUES (?,?,?,?)",
+                (stage, mode, ms, utc()),
+            )
+
+    def replace_market_marks(self, quotes: dict[str, Quote]) -> None:
+        now = datetime.now(UTC)
+        with self.db:
+            self.write("DELETE FROM market_marks")
+            self.db.executemany(
+                "INSERT INTO market_marks(security,bid,observed_at) VALUES (?,?,?)",
+                (
+                    (
+                        security,
+                        str(quote.bid),
+                        (
+                            now
+                            - timedelta(
+                                milliseconds=max(0, elapsed_ms(quote.received_ns))
+                            )
+                        ).isoformat(),
+                    )
+                    for security, quote in quotes.items()
+                ),
             )
 
     def active(self) -> list[sqlite3.Row]:

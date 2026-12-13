@@ -4,7 +4,7 @@ from dataclasses import replace
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from time import perf_counter_ns
 
-from ares.models import Contract, Quote, Side, elapsed_ms
+from ares.models import MAX_OPTION_PRICE_INR, Contract, Quote, Side, elapsed_ms
 
 
 class Quotes:
@@ -22,7 +22,7 @@ class Quotes:
         if (
             quote.bid.is_finite()
             and quote.ask.is_finite()
-            and 0 < quote.bid <= quote.ask
+            and 0 < quote.bid <= quote.ask <= MAX_OPTION_PRICE_INR
             and min(quote.bid_qty, quote.ask_qty) > 0
         ):
             self.discard(security)
@@ -66,15 +66,22 @@ def limit_price(
     entry_buffer_inr: Decimal | None = None,
 ) -> Decimal:
     reference = quote.ask if side == Side.BUY else quote.bid
-    ticks = reference / contract.tick
+    if not reference.is_finite() or not 0 < reference <= MAX_OPTION_PRICE_INR:
+        raise ValueError("option quote outside supported price range")
     # Round toward the observed price so the configured buffer remains a hard cap.
-    if side == Side.BUY:
-        if entry_buffer_inr is not None:
-            capped_ticks = (reference + entry_buffer_inr) / contract.tick
-            return capped_ticks.to_integral_value(rounding=ROUND_FLOOR) * contract.tick
-        return (
-            ticks.to_integral_value(rounding=ROUND_FLOOR) + buffer_ticks
-        ) * contract.tick
-    return (
-        ticks.to_integral_value(rounding=ROUND_CEILING) - buffer_ticks
-    ) * contract.tick
+    if side == Side.BUY and entry_buffer_inr is not None:
+        ticks = (reference + entry_buffer_inr) / contract.tick
+        price = ticks.to_integral_value(rounding=ROUND_FLOOR) * contract.tick
+    else:
+        ticks = reference / contract.tick
+        if side == Side.BUY:
+            price = (
+                ticks.to_integral_value(rounding=ROUND_FLOOR) + buffer_ticks
+            ) * contract.tick
+        else:
+            price = (
+                ticks.to_integral_value(rounding=ROUND_CEILING) - buffer_ticks
+            ) * contract.tick
+    if not price.is_finite() or not 0 < price <= MAX_OPTION_PRICE_INR:
+        raise ValueError("option limit outside supported price range")
+    return price

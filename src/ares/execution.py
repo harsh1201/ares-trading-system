@@ -5,7 +5,7 @@ import hmac
 import json
 import sqlite3
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from time import perf_counter_ns, time
 
 from ares.broker import TERMINAL, BrokerError, LiveBroker, Shadow
@@ -491,18 +491,22 @@ class Engine:
             or contract.expiry.isoformat() != trade["expiry"]
             or contract.expiry < now.astimezone(IST).date()
             or contract.lot != trade["lot"]
-            or contract.tick != Decimal(trade["tick"])
         ):
             return None, "instrument metadata mismatch or expired"
-        price = limit_price(
-            contract,
-            side,
-            quote,
-            trade["buffer_ticks"],
-            entry_buffer_inr=self.settings.shadow.entry_buffer_inr
-            if trade["mode"] == Mode.SHADOW
-            else None,
-        )
+        try:
+            if contract.tick != Decimal(trade["tick"]):
+                return None, "instrument metadata mismatch or expired"
+            price = limit_price(
+                contract,
+                side,
+                quote,
+                trade["buffer_ticks"],
+                entry_buffer_inr=self.settings.shadow.entry_buffer_inr
+                if trade["mode"] == Mode.SHADOW
+                else None,
+            )
+        except (DecimalException, ValueError):
+            return None, "executable limit invalid: unsupported price arithmetic"
         if (
             price <= 0
             or (side == Side.BUY and price < quote.ask)
