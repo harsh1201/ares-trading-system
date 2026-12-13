@@ -227,6 +227,7 @@ async def run(demo: bool, connected: bool = False) -> None:
             None if connected else broker,
             secrets.control,
             capture_only=bool(capture_reason),
+            lock_shadow_expiry=connected,
         )
     db = engine.ledger
     try:

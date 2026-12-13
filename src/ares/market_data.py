@@ -58,12 +58,20 @@ class Quotes:
 
 
 def limit_price(
-    contract: Contract, side: Side, quote: Quote, buffer_ticks: int
+    contract: Contract,
+    side: Side,
+    quote: Quote,
+    buffer_ticks: int,
+    *,
+    entry_buffer_inr: Decimal | None = None,
 ) -> Decimal:
     reference = quote.ask if side == Side.BUY else quote.bid
     ticks = reference / contract.tick
     # Round toward the observed price so the configured buffer remains a hard cap.
     if side == Side.BUY:
+        if entry_buffer_inr is not None:
+            capped_ticks = (reference + entry_buffer_inr) / contract.tick
+            return capped_ticks.to_integral_value(rounding=ROUND_FLOOR) * contract.tick
         return (
             ticks.to_integral_value(rounding=ROUND_FLOOR) + buffer_ticks
         ) * contract.tick

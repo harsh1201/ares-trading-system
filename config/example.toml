@@ -2,9 +2,11 @@
 [shadow]
 lots = 1
 buffer_ticks = 0
+# Optional rupee cap above the ask for SHADOW entries; exits use buffer_ticks.
+# entry_buffer_inr = "0.50"
 product = "MARGIN"
 estimated_fee = "0"
-# Supply the exact intended expiry if the signal omits it.
+# Supply the exact connected SHADOW expiry. A conflicting signal expiry is rejected.
 # expiry = YYYY-MM-DD
 
 [runtime]

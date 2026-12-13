@@ -14,10 +14,21 @@ import pytest
 
 from ares import ingestion
 from ares.broker import BrokerError, Dhan
-from ares.config import Secrets
+from ares.config import Secrets, policy_from
 from ares.ingestion import envelope
+from ares.instruments import Instruments
+from ares.market_data import limit_price
 from ares.models import Side, Ticket
-from ares.replay import ENTRY, SOURCE, demo_engine, fixture, message
+from ares.replay import (
+    ENTRY,
+    EXIT,
+    SECURITY,
+    SOURCE,
+    demo_engine,
+    fixture,
+    message,
+    seed_quote,
+)
 
 
 def test_capture_only_records_signals_without_order_intent(tmp_path: Path) -> None:
@@ -30,6 +41,84 @@ def test_capture_only_records_signals_without_order_intent(tmp_path: Path) -> No
         )
         assert len(engine.ledger.all("SELECT id FROM messages")) == 2
         assert not engine.ledger.active()
+    finally:
+        engine.ledger.db.close()
+
+
+def test_connected_shadow_policy_resolves_lot_and_requires_provider_close(
+    tmp_path: Path,
+) -> None:
+    engine = demo_engine(tmp_path / "monday.sqlite3")
+    current = engine.instruments.by_id[SECURITY]
+    contract = replace(current, lot=65)
+    different = replace(
+        contract, security_id="910002", expiry=contract.expiry + timedelta(days=1)
+    )
+    engine.instruments = Instruments([contract, different])
+    engine.lock_shadow_expiry = True
+    engine.settings = replace(
+        engine.settings,
+        shadow=policy_from(
+            {
+                "expiry": contract.expiry,
+                "lots": 1,
+                "buffer_ticks": 0,
+                "entry_buffer_inr": "0.50",
+                "product": "MARGIN",
+                "estimated_fee": "0",
+                "entry": "immediate",
+                "pricing": "marketable_limit",
+                "eod": "provider_only",
+            }
+        ),
+    )
+    try:
+        entry = fixture(ENTRY)
+        wrong_expiry = entry + f"\nExpiry: {different.expiry.isoformat()}"
+        assert (
+            engine.ingest(message(1, wrong_expiry))
+            == "signal expiry conflicts with the configured SHADOW expiry"
+        )
+        assert engine.ingest(message(2, entry)) == "entry prepared"
+        prepared = engine.ledger.active()[0]
+        assert engine.gate(prepared) == (None, "awaiting fresh executable quote")
+        seed_quote(engine)
+        quote = engine.quotes.get(SECURITY)
+        assert quote is not None
+        engine.quotes.put(
+            SECURITY, replace(quote, received_ns=quote.received_ns - 60_000_000_000)
+        )
+        assert engine.gate(prepared) == (None, "awaiting fresh executable quote")
+        seed_quote(engine)
+        ticket, _ = engine.gate(prepared)
+        assert (
+            ticket is not None
+            and ticket.quantity == 65
+            and ticket.price == Decimal("100.55")
+        )
+        assert limit_price(
+            replace(contract, tick=Decimal("0.20")),
+            Side.BUY,
+            replace(quote, ask=Decimal("100.20")),
+            0,
+            entry_buffer_inr=Decimal("0.50"),
+        ) == Decimal("100.60")
+        asyncio.run(engine.dispatch_once())
+        update = (
+            fixture("t1.txt").replace("#6606", "#0803").replace("BEARISH", "BULLISH")
+        )
+        assert engine.ingest(message(3, update)) == "provider update recorded"
+        assert (
+            engine.ingest(message(4, update.replace("T1_HIT", "T2_HIT")))
+            == "provider update recorded"
+        )
+        assert not engine.ledger.active()
+        assert engine.ledger.trade(f"{SOURCE}/2")["remaining"] == 65
+        assert engine.ingest(message(5, fixture(EXIT))) == "full exit requested"
+        asyncio.run(engine.dispatch_once())
+        sell = engine.ledger.one("SELECT price FROM orders WHERE side='SELL'")
+        assert sell is not None and Decimal(sell["price"]) == Decimal("99.95")
+        assert engine.ledger.trade(f"{SOURCE}/2")["remaining"] == 0
     finally:
         engine.ledger.db.close()
 

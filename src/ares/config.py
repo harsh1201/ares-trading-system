@@ -32,6 +32,7 @@ class Policy:
     session_start: clock | None = None
     session_end: clock | None = None
     dedicated_account: bool = False
+    entry_buffer_inr: Decimal | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -41,6 +42,10 @@ class Policy:
             or self.lots <= 0
             or type(self.buffer_ticks) is not int
             or self.buffer_ticks < 0
+            or (
+                self.entry_buffer_inr is not None
+                and (not self.entry_buffer_inr.is_finite() or self.entry_buffer_inr < 0)
+            )
             or self.product not in {"INTRADAY", "MARGIN"}
             or not self.estimated_fee.is_finite()
             or self.estimated_fee < 0
@@ -94,6 +99,8 @@ class Settings:
     def __post_init__(self) -> None:
         if type(self.provider_format_confirmed) is not bool:
             raise ValueError("provider_format_confirmed must be a TOML boolean")
+        if self.live and self.live.entry_buffer_inr is not None:
+            raise ValueError("entry_buffer_inr is available only in SHADOW")
         if any(
             not math.isfinite(x) or x <= 0
             for x in (
@@ -141,6 +148,8 @@ def policy_from(raw: dict[str, Any]) -> Policy:
     values = dict(raw)
     values.setdefault("expiry", None)
     values["estimated_fee"] = Decimal(str(values["estimated_fee"]))
+    if "entry_buffer_inr" in values:
+        values["entry_buffer_inr"] = Decimal(str(values["entry_buffer_inr"]))
     for name, cls in (
         ("expiry", date),
         ("session_day", date),

@@ -39,6 +39,7 @@ class Engine:
         broker: LiveBroker | None = None,
         secret: str = "",
         capture_only: bool = False,
+        lock_shadow_expiry: bool = False,
     ):
         self.settings = settings
         self.ledger = ledger
@@ -47,6 +48,7 @@ class Engine:
         self.broker = broker
         self.secret = secret
         self.capture_only = capture_only
+        self.lock_shadow_expiry = lock_shadow_expiry
         self.mode = Mode.SHADOW
         self.paused = ledger.setting("paused") == "true"
         self.ready_ns = 0
@@ -199,6 +201,14 @@ class Engine:
             reason = "LIVE prerequisites unavailable"
         elif self.mode == Mode.LIVE and not self.trusted(msg):
             reason = "unverified LIVE signal sender"
+        elif (
+            self.mode == Mode.SHADOW
+            and self.lock_shadow_expiry
+            and policy
+            and event.expiry is not None
+            and event.expiry != policy.expiry
+        ):
+            reason = "signal expiry conflicts with the configured SHADOW expiry"
         elif not policy or not contract:
             reason = "exact expiry or contract unavailable"
         elif db.one(
@@ -484,7 +494,15 @@ class Engine:
             or contract.tick != Decimal(trade["tick"])
         ):
             return None, "instrument metadata mismatch or expired"
-        price = limit_price(contract, side, quote, trade["buffer_ticks"])
+        price = limit_price(
+            contract,
+            side,
+            quote,
+            trade["buffer_ticks"],
+            entry_buffer_inr=self.settings.shadow.entry_buffer_inr
+            if trade["mode"] == Mode.SHADOW
+            else None,
+        )
         if (
             price <= 0
             or (side == Side.BUY and price < quote.ask)
