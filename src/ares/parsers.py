@@ -8,21 +8,37 @@ from decimal import Decimal, InvalidOperation
 from ares.models import IST, Event, Kind
 
 NUMBER = r"[0-9]{1,9}(?:\.[0-9]{1,6})?"
+SETUP_PATTERN = r"(?P<strategy>[A-Z][A-Z0-9_]{0,63})[ \t]+\((?P<bias>BULLISH|BEARISH)\)"
+SETUP = re.compile(SETUP_PATTERN)
 HEADER = re.compile(
-    r"^[\W]*(?:#(?P<id>[0-9]{1,20})[ \t]+)?"
-    r"(?P<type>SIGNAL DETECTED|TRADE UPDATE):[ \t]+"
-    r"(?P<strategy>[A-Z][A-Z0-9_]{0,63})[ \t]+\((?P<bias>BULLISH|BEARISH)\)$"
+    r"^[^\w#]*(?:#(?P<id>[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?)[ \t]+)?"
+    rf"(?P<type>SIGNAL DETECTED|TRADE UPDATE)(?::(?:[ \t]*{SETUP_PATTERN})?)?$"
 )
 FIELD = re.compile(r"^[^\w\r\n]*(?P<name>[A-Za-z][A-Za-z .]*?)\s*:\s*(?P<value>.+)$")
 RANGE = re.compile(rf"({NUMBER})\s*-\s*({NUMBER})")
+PRICE = re.compile(rf"({NUMBER})")
 STOP = re.compile(rf"({NUMBER})(?:\s*\(Spot Ref\))?")
 TARGETS = re.compile(rf"T1=({NUMBER})\s*\|\s*T2=({NUMBER})")
+OPTION_PRICE = re.compile(rf"₹\s*({NUMBER})")
+OPTION_ENTRY = re.compile(rf"₹\s*({NUMBER})(?:\s*\(LTP:\s*₹\s*({NUMBER})\))?")
+OPTION_TARGETS = re.compile(rf"T1=₹\s*({NUMBER})\s*\|\s*T2=₹\s*({NUMBER})")
+ESTIMATED_EXIT = re.compile(rf"₹\s*({NUMBER})(?:\s*\(₹\s*([+-]?{NUMBER})\s*/\s*lot\))?")
+ESTIMATED_PNL = re.compile(
+    rf"₹\s*([+-]?{NUMBER})(?:\s*\(reference accounting:\s*([1-9][0-9]{{0,7}}) lots?\))?\.?"
+)
 TRADE = re.compile(r"([0-9]{1,8})\s+(CE|PE)")
 PARTIAL = re.compile(r"Partial Exit: ([1-9][0-9]{0,7}) units\.?", re.I)
 CLOSED = frozenset(
     {"stop loss hit. trade closed.", "trade closed.", "exit full position."}
 )
 INFO = frozenset({"T1_HIT", "T2_HIT"})
+TARGET_ACTION = re.compile(r"Target ([12]) Reached!", re.I)
+MODEL_BOOKED = re.compile(r"\b([1-9][0-9]{0,2})% model-booked\b", re.I)
+MODEL_RUNNER = re.compile(r"\b([1-9][0-9]{0,2})% Runner active\b", re.I)
+RUNNER_CLOSED = re.compile(
+    r"Option Stop Loss Hit\. Final ([1-9][0-9]{0,2})% Runner Closed(?: \(Score: [0-9]+ retained\))?\.",
+    re.I,
+)
 MONTHS = {
     name: index
     for index, name in enumerate(
@@ -58,20 +74,33 @@ def provisional(text: str) -> Event:
     header = HEADER.fullmatch(lines[0].strip()) if lines else None
     if not header:
         return Event(Kind.IGNORED, "unrecognized header")
+    details = [line.strip() for line in lines[1:] if line.strip()]
+    setup = SETUP.fullmatch(details[0]) if details and not header["strategy"] else None
+    signal = header["id"]
+    strategy = setup["strategy"] if setup else header["strategy"]
+    bias = setup["bias"] if setup else header["bias"]
+    if not signal and not strategy:
+        return Event(Kind.IGNORED, "unrecognized header")
     fields: dict[str, str] = {}
-    for line in lines[1:]:
-        if not line.strip():
+    for line in details[1:] if setup else details:
+        folded = line.casefold()
+        if folded == "stop loss moved to entry." and "Action" in fields:
             continue
-        match = FIELD.fullmatch(line.strip())
+        if (
+            folded.startswith("option figures are model estimates")
+            and "Estimated Option Exit" in fields
+        ):
+            continue
+        match = FIELD.fullmatch(line)
         if not match or match["name"] in fields:
             return Event(Kind.UNSUPPORTED, "invalid or duplicate field")
         fields[match["name"]] = match["value"]
     timestamp = provider_time(fields.get("Time"))
     base = Event(
         Kind.UNSUPPORTED,
-        signal=header["id"],
-        strategy=header["strategy"],
-        bias=header["bias"],
+        signal=signal.upper() if signal else None,
+        strategy=strategy,
+        bias=bias,
         provider_at=timestamp,
     )
     if "Time" in fields and timestamp is None:
@@ -87,23 +116,92 @@ def provisional(text: str) -> Event:
                 "Trade",
                 "Conf.",
                 "Expiry",
+                "Option Entry",
+                "Option SL",
+                "Option Target",
             }:
                 raise ValueError("unexpected entry field")
             return entry(fields, base)
         except (KeyError, ValueError, InvalidOperation):
             return replace(base, reason="invalid entry fields")
-    if fields.keys() - {"Time", "Spot", "Action", "Entry", "New SL", "Status"}:
+    if fields.keys() - {
+        "Time",
+        "Spot",
+        "Action",
+        "Entry",
+        "New SL",
+        "Status",
+        "Trigger Source",
+        "Active Option SL",
+        "Estimated Option Exit",
+        "Estimated Trade PnL",
+    }:
         return replace(base, reason="unexpected update field")
+    try:
+        return update(fields, base)
+    except (ValueError, InvalidOperation):
+        return replace(base, reason="invalid update fields")
+
+
+def update(fields: dict[str, str], base: Event) -> Event:
     status, action = fields.get("Status"), fields.get("Action", "")
     stop_match = STOP.fullmatch(fields.get("New SL", ""))
     stop = Decimal(stop_match[1]) if stop_match else None
-    base = replace(base, status=status, stop=stop)
-    if status == "CLOSED" and action.casefold() in CLOSED:
+    active_stop = optional_price(fields, "Active Option SL", OPTION_PRICE)
+    estimated_exit = ESTIMATED_EXIT.fullmatch(fields.get("Estimated Option Exit", ""))
+    estimated_pnl = ESTIMATED_PNL.fullmatch(fields.get("Estimated Trade PnL", ""))
+    base = replace(
+        base,
+        status=status,
+        provider_status=status,
+        action=action or None,
+        trigger_source=fields.get("Trigger Source"),
+        stop=stop,
+        spot=optional_price(fields, "Spot", PRICE),
+        active_option_stop=active_stop,
+        estimated_option_exit=Decimal(estimated_exit[1]) if estimated_exit else None,
+        estimated_pnl_per_lot=Decimal(estimated_exit[2])
+        if estimated_exit and estimated_exit[2]
+        else None,
+        estimated_trade_pnl=Decimal(estimated_pnl[1]) if estimated_pnl else None,
+        estimated_reference_lots=int(estimated_pnl[2])
+        if estimated_pnl and estimated_pnl[2]
+        else None,
+    )
+    runner = RUNNER_CLOSED.fullmatch(action)
+    if status == "CLOSED" and (
+        action.casefold() in CLOSED or (runner and int(runner[1]) <= 100)
+    ):
         return replace(base, kind=Kind.EXIT)
     partial = PARTIAL.fullmatch(action)
     if status == "PARTIAL_EXIT" and partial:
         return replace(base, kind=Kind.PARTIAL, units=int(partial[1]))
     if status in INFO and action:
+        target = TARGET_ACTION.match(action)
+        if target:
+            booked = MODEL_BOOKED.search(action)
+            running = MODEL_RUNNER.search(action)
+            booked_pct = int(booked[1]) if booked else None
+            runner_pct = int(running[1]) if running else None
+            if (
+                (booked_pct is not None and booked_pct > 100)
+                or (runner_pct is not None and runner_pct > 100)
+                or (
+                    booked_pct is not None
+                    and runner_pct is not None
+                    and booked_pct + runner_pct != 100
+                )
+            ):
+                raise ValueError("invalid model-booking allocation")
+            return replace(
+                base,
+                kind=Kind.INFO,
+                status=f"T{target[1]}_HIT",
+                model_booked_pct=booked_pct,
+                model_runner_pct=runner_pct,
+            )
+        if action.casefold() == "option atr protection activated." and active_stop:
+            return replace(base, kind=Kind.STOP, status="OPTION_SL_UPDATED")
         return replace(base, kind=Kind.INFO)
     if (
         status == "SL_UPDATED"
@@ -122,26 +220,63 @@ def required(pattern: re.Pattern[str], value: str) -> tuple[str, ...]:
     return match.groups()
 
 
+def optional_price(
+    fields: dict[str, str], key: str, pattern: re.Pattern[str]
+) -> Decimal | None:
+    if key not in fields:
+        return None
+    price = Decimal(required(pattern, fields[key])[0])
+    if price <= 0:
+        raise ValueError("price must be positive")
+    return price
+
+
 def entry(fields: dict[str, str], base: Event) -> Event:
     strike, option = required(TRADE, fields["Trade"])
-    low, high = map(Decimal, required(RANGE, fields["Entry"]))
+    spot_entry = fields["Entry"]
+    match = PRICE.fullmatch(spot_entry)
+    low, high = (
+        (Decimal(match[1]), Decimal(match[1]))
+        if match
+        else map(Decimal, required(RANGE, spot_entry))
+    )
     (stop,) = map(Decimal, required(STOP, fields["SL"]))
     t1, t2 = map(Decimal, required(TARGETS, fields["Target"]))
     expiry = date.fromisoformat(fields["Expiry"]) if "Expiry" in fields else None
     if min(low, stop, t1, t2, Decimal(strike)) <= 0 or low > high:
         raise ValueError("nonpositive or inverted price")
-    expected = "CE" if base.bias == "BULLISH" else "PE"
-    if option != expected:
+    bias = "BULLISH" if option == "CE" else "BEARISH"
+    if base.bias is not None and bias != base.bias:
         raise ValueError("option and bias disagree")
+    option_entry = OPTION_ENTRY.fullmatch(fields.get("Option Entry", ""))
+    if "Option Entry" in fields and option_entry is None:
+        raise ValueError("malformed option entry")
+    premium = Decimal(option_entry[1]) if option_entry else None
+    ltp = Decimal(option_entry[2]) if option_entry and option_entry[2] else None
+    option_targets = None
+    if "Option Target" in fields:
+        first, second = map(Decimal, required(OPTION_TARGETS, fields["Option Target"]))
+        option_targets = (first, second)
+    if any(
+        value is not None and value <= 0
+        for value in (premium, ltp, *(option_targets or ()))
+    ):
+        raise ValueError("option price must be positive")
     return replace(
         base,
         kind=Kind.ENTRY,
         strike=Decimal(strike),
         option=option,
+        bias=bias,
         expiry=expiry,
         entry=(low, high),
         stop=stop,
         targets=(t1, t2),
+        spot=optional_price(fields, "Spot", PRICE),
+        option_entry=premium,
+        option_ltp=ltp,
+        option_stop=optional_price(fields, "Option SL", OPTION_PRICE),
+        option_targets=option_targets,
     )
 
 

@@ -113,6 +113,11 @@ class Engine:
                 outcome = event.reason
             elif msg.historical:
                 outcome = "historical; audit only"
+            elif event.signal and event.signal.partition("-")[0] in {
+                "SAMPLE",
+                "REPLAY",
+            }:
+                outcome = "sample or replay signal; audit only"
             elif self.capture_only:
                 outcome = "capture only; SHADOW execution settings incomplete"
             elif (
@@ -216,6 +221,14 @@ class Engine:
             (msg.source, msg.message_id, event.signal, day.isoformat()),
         ):
             reason = "duplicate signal lifecycle"
+        elif event.signal and db.one(
+            """SELECT 1 FROM messages WHERE source=? AND message>?
+               AND date(sent_at,'+05:30')=? AND outcome='update has no unique active trade'
+               AND json_extract(event,'$.signal')=? AND json_extract(event,'$.kind')='exit'
+               LIMIT 1""",
+            (msg.source, msg.message_id, day.isoformat(), event.signal),
+        ):
+            reason = "closure already observed before entry delivery"
         elif db.one(
             f"SELECT id FROM trades WHERE state IN {ACTIVE} LIMIT 1 OFFSET ?",
             (self.settings.max_active - 1,),
@@ -236,8 +249,8 @@ class Engine:
                 msg.source,
                 msg.message_id,
                 event.signal,
-                event.strategy,
-                event.bias,
+                event.strategy or "",
+                event.bias or "",
                 day.isoformat(),
                 contract.security_id,
                 contract.expiry.isoformat(),
@@ -259,10 +272,33 @@ class Engine:
         day = msg.sent_at.astimezone(IST).date().isoformat()
         rows = db.all(
             f"""SELECT id FROM trades
-                WHERE source=? AND day=? AND strategy=? AND bias=? AND state IN {ACTIVE}
-                AND (? IS NULL OR signal=?) LIMIT 2""",
-            (msg.source, day, event.strategy, event.bias, event.signal, event.signal),
+                WHERE source=? AND day=? AND state IN {ACTIVE}
+                AND ((? IS NULL AND strategy=? AND bias=?) OR
+                     (signal=? AND (? IS NULL OR strategy='' OR strategy=?)
+                               AND (? IS NULL OR bias='' OR bias=?)))
+                LIMIT 2""",
+            (
+                msg.source,
+                day,
+                event.signal,
+                event.strategy,
+                event.bias,
+                event.signal,
+                event.strategy,
+                event.strategy,
+                event.bias,
+                event.bias,
+            ),
         )
+        if (
+            event.kind in MUTATIONS
+            and not -1
+            <= (msg.observed_at - msg.sent_at).total_seconds()
+            <= self.settings.max_age
+        ):
+            return "stale mutation update; operator review", rows[0]["id"] if len(
+                rows
+            ) == 1 else None
         if len(rows) != 1:
             return "update has no unique active trade", None
         key = rows[0]["id"]
@@ -278,13 +314,6 @@ class Engine:
             msg.sent_at == opened and msg.message_id <= row["message"]
         ):
             return "update precedes entry", key
-        if (
-            event.kind in MUTATIONS
-            and not -1
-            <= (msg.observed_at - msg.sent_at).total_seconds()
-            <= self.settings.max_age
-        ):
-            return "stale mutation update; operator review", key
         if event.kind == Kind.EXIT:
             if row["close_all"] and not row["exit_block"]:
                 return "full exit already requested", key

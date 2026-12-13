@@ -64,6 +64,21 @@ class Event:
     status: str | None = None
     units: int | None = None
     provider_at: datetime | None = None
+    spot: Decimal | None = None
+    option_entry: Decimal | None = None
+    option_ltp: Decimal | None = None
+    option_stop: Decimal | None = None
+    option_targets: tuple[Decimal, Decimal] | None = None
+    active_option_stop: Decimal | None = None
+    action: str | None = None
+    trigger_source: str | None = None
+    provider_status: str | None = None
+    model_booked_pct: int | None = None
+    model_runner_pct: int | None = None
+    estimated_option_exit: Decimal | None = None
+    estimated_pnl_per_lot: Decimal | None = None
+    estimated_trade_pnl: Decimal | None = None
+    estimated_reference_lots: int | None = None
 
 
 @dataclass(frozen=True)
