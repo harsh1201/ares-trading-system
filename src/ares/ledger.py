@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS trades (
     close_all INTEGER NOT NULL DEFAULT 0, exit_target INTEGER NOT NULL DEFAULT 0,
     exit_block INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'ENTRY',
     note TEXT NOT NULL DEFAULT '', last_stop TEXT,
+    option_sl TEXT, option_t1 TEXT, exit_trigger TEXT,
     UNIQUE(source, message), UNIQUE(source, signal, day)
 );
 CREATE INDEX IF NOT EXISTS trades_state ON trades(state);
@@ -119,6 +120,10 @@ class Ledger:
             row["name"] for row in self.all("PRAGMA table_info(latency)")
         }:
             self.write("ALTER TABLE latency ADD COLUMN observed_at TEXT")
+        trade_columns = {row["name"] for row in self.all("PRAGMA table_info(trades)")}
+        for column in ("option_sl", "option_t1", "exit_trigger"):
+            if column not in trade_columns:
+                self.write(f"ALTER TABLE trades ADD COLUMN {column} TEXT")
         self.write("CREATE INDEX IF NOT EXISTS latency_session ON latency(observed_at)")
 
     def write(self, statement: str, values: tuple = ()) -> sqlite3.Cursor:
@@ -177,7 +182,7 @@ class Ledger:
             )
 
     def intent(self, trade: str, side: Side, quantity: int) -> str:
-        key = uuid4().hex[:24]
+        key = "ares" + uuid4().hex[:20]
         self.write(
             "INSERT INTO orders(id,trade,side,quantity,created_at) VALUES (?,?,?,?,?)",
             (key, trade, side, quantity, utc()),

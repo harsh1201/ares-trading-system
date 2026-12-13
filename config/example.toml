@@ -5,6 +5,10 @@ buffer_ticks = 0
 # Optional rupee cap above the ask for SHADOW entries; exits use buffer_ticks.
 # entry_buffer_inr = "0.50"
 product = "MARGIN"
+# To enable independent SHADOW exits, set product = "INTRADAY" and enable:
+# independent_exit = true
+# entry_cutoff = 15:00:00  # IST
+# square_off = 15:10:00    # IST
 estimated_fee = "0"
 # Supply the exact connected SHADOW expiry. A conflicting signal expiry is rejected.
 # expiry = YYYY-MM-DD

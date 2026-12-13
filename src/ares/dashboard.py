@@ -40,6 +40,11 @@ STAGES = (
         "Receipt → simulated full fill",
     ),
     ("exit_to_flat_observed", "Exit → flat", "Exit → simulated flat"),
+    (
+        "exit_trigger_to_dispatch",
+        "Exit trigger → dispatch",
+        "Exit trigger → simulated dispatch",
+    ),
 )
 SIGNAL_KINDS = ("entry", "info", "stop_update", "exit", "partial_exit")
 
@@ -213,8 +218,18 @@ def health_rows(
             reconcile_state,
             reconciliation or "Waiting for reconciliation status.",
         ),
-        ("Execution readiness", ready, reason),
     ]
+    if recovery := status.get("recovery"):
+        rows.append(
+            (
+                "Recovery",
+                "Verified"
+                if recovery == "SHADOW local management ready"
+                else "Waiting",
+                recovery,
+            )
+        )
+    rows.append(("Execution readiness", ready, reason))
     if not online:
         return [
             (label, "Stale" if state in {"Connected", "Verified"} else state, detail)
@@ -289,11 +304,13 @@ def session_latency(
     }:
         return {}
     stages: dict[str, list[float]] = {}
+    keys = tuple(stage for stage, _, _ in STAGES)
+    placeholders = ",".join("?" for _ in keys)
     for row in db.execute(
-        """SELECT stage,ms FROM latency
+        f"""SELECT stage,ms FROM latency
            WHERE mode=? AND observed_at>=? AND observed_at<?
-               AND stage IN (?,?,?,?,?)""",
-        (mode, *window, *(stage for stage, _, _ in STAGES)),
+               AND stage IN ({placeholders})""",
+        (mode, *window, *keys),
     ):
         stages.setdefault(row["stage"], []).append(row["ms"])
     return {key: distribution(samples) for key, samples in stages.items()}
@@ -376,6 +393,12 @@ def config_rows(
         if settings
         else ""
     )
+    exit_policy = "Provider instructions only" if policy else "—"
+    if policy and policy.independent_exit and policy.entry_cutoff and policy.square_off:
+        exit_policy = (
+            f"Full exit at option T1 or SL · entry cutoff {policy.entry_cutoff:%H:%M}"
+            f" · square-off {policy.square_off:%H:%M} IST"
+        )
     return [
         ("Instrument", "NIFTY options"),
         ("Expiry", expiry.strftime("%d %b %Y") if expiry else "—"),
@@ -383,7 +406,7 @@ def config_rows(
         ("Entry pricing", "Immediate · marketable limit" if policy else "—"),
         ("Entry buffer", buffer),
         ("Signal source", sources or "—"),
-        ("Exit policy", "Provider instructions only" if policy else "—"),
+        ("Exit policy", exit_policy),
     ]
 
 
@@ -512,10 +535,16 @@ def trade_rows(
         if mark_table
         else {}
     )
+    trade_columns = {row[1] for row in db.execute("PRAGMA table_info(trades)")}
+    levels = ",".join(
+        f"t.{name}" if name in trade_columns else f"NULL AS {name}"
+        for name in ("option_sl", "option_t1", "exit_trigger")
+    )
     rows = read(
         db,
-        """SELECT t.id,t.signal,t.source,t.message,t.security,t.expiry,t.requested,t.bought,t.sold,t.lot,
+        f"""SELECT t.id,t.signal,t.source,t.message,t.security,t.expiry,t.requested,t.bought,t.sold,t.lot,
                   t.remaining,t.avg_buy,t.avg_sell,t.mode,t.state,t.estimated_fees,
+                  {levels},
                   MIN(f.observed_at) FILTER (WHERE o.side='BUY') AS first_entry,
                   MAX(f.observed_at) FILTER (WHERE o.side='SELL') AS last_exit
            FROM (SELECT * FROM ownership ORDER BY (remaining>0) DESC,opened_at DESC LIMIT 200) t
@@ -553,11 +582,15 @@ def trade_rows(
                 (instrument, ""),
                 (expiry, ""),
                 (quantity, "num"),
+                (f"{row['remaining']:,}", "num"),
                 (money(avg_buy), "num"),
                 (money(mark), "num"),
+                (money(float(row["option_sl"])) if row["option_sl"] else "—", "num"),
+                (money(float(row["option_t1"])) if row["option_t1"] else "—", "num"),
                 (money(avg_sell), "num"),
                 (money(pnl, signed=True), f"num {pnl_class(pnl)}"),
                 (row["state"].replace("_", " ").title(), ""),
+                ((row["exit_trigger"] or "—").replace("_", " "), ""),
                 (clock(row["first_entry"]), "num"),
                 (clock(row["last_exit"]), "num"),
                 (row["mode"], "mode"),
@@ -758,6 +791,10 @@ def monitor(path: Path) -> None:
             st.caption(
                 "Units shown as filled / requested when different. Current price uses the fresh best bid. P&L includes estimated fees."
             )
+            if settings and settings.shadow.independent_exit:
+                st.caption(
+                    "SHADOW protection uses fresh local option quotes and simulated fills. Broker protection is unavailable on the shared account."
+                )
             table(
                 (
                     "Signal ID",
@@ -765,11 +802,15 @@ def monitor(path: Path) -> None:
                     "Instrument",
                     "Expiry",
                     "Units",
+                    "Owned remaining",
                     "Entry price",
                     "Current option price",
+                    "Option SL",
+                    "Option T1",
                     "Exit price",
                     "P&L",
                     "Status",
+                    "Exit trigger",
                     "Entry (IST)",
                     "Exit (IST)",
                     "Mode",

@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('start', 'monday-start', 'schedule', 'status', 'stop')]
+    [ValidateSet('start', 'recover', 'monday-start', 'schedule', 'schedule-recovery', 'status', 'stop')]
     [string]$Action
 )
 
@@ -9,8 +9,10 @@ $aresRoot = Split-Path -Parent $PSScriptRoot
 $aresData = Join-Path $aresRoot 'data'
 $aresLog = Join-Path $aresRoot 'logs'
 $aresManifest = Join-Path $aresData 'connected-runtime.json'
+$aresStopped = Join-Path $aresData 'connected-stopped.lock'
 $aresPython = Join-Path $aresRoot '.venv/Scripts/python.exe'
 $aresTask = 'ARES Trading System - Connected SHADOW 2026-12-14'
+$aresRecoveryTask = 'ARES Trading System - Connected SHADOW Recovery'
 $env:PYTHONPATH = Join-Path $aresRoot 'src'
 $env:ARES_CONNECTED_SHADOW = '1'
 $env:ARES_DASHBOARD_DEMO = '0'
@@ -46,8 +48,10 @@ function Start-AresProcess([string]$Role, [string]$Arguments) {
     return @{ Id = $process.Id; StartTicks = $process.StartTime.ToUniversalTime().Ticks }
 }
 
-function Get-FreeAresPort {
-    foreach ($candidate in 18741..18760) {
+function Get-FreeAresPort($PreviousPort) {
+    $ports = 18741..18760
+    if ($PreviousPort -in $ports) { $ports = @($PreviousPort) + $ports }
+    foreach ($candidate in $ports) {
         $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $candidate)
         try {
             $listener.Server.ExclusiveAddressUse = $true
@@ -60,27 +64,45 @@ function Get-FreeAresPort {
     throw 'No loopback port is available in the ARES range 18741-18760.'
 }
 
-if ($Action -eq 'schedule') {
+function Save-AresRuntime($State) {
+    $pending = "$aresManifest.new"
+    $State | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $pending -Encoding utf8
+    Move-Item -LiteralPath $pending -Destination $aresManifest -Force
+}
+
+if ($Action -in 'schedule','schedule-recovery') {
+    $recovery = $Action -eq 'schedule-recovery'
     $at = [DateTimeOffset]::Parse('2026-12-14T08:30:00+05:30').LocalDateTime
+    if ($recovery) {
+        $at = $at.AddMinutes(1)
+        $soon = [DateTime]::Now.AddMinutes(1)
+        if ($at -lt $soon) { $at = $soon }
+    }
     $shell = (Get-Process -Id $PID).Path
     $script = Join-Path $PSScriptRoot 'connected.ps1'
-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script + '" -Action monday-start'
+    $startup = if ($recovery) { 'recover' } else { 'monday-start' }
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script + '" -Action ' + $startup
     $taskAction = New-ScheduledTaskAction -Execute $shell -Argument $arguments -WorkingDirectory $aresRoot
-    $trigger = New-ScheduledTaskTrigger -Once -At $at
+    $trigger = if ($recovery) {
+        New-ScheduledTaskTrigger -Once -At $at -RepetitionInterval ([TimeSpan]::FromMinutes(1))
+    } else { New-ScheduledTaskTrigger -Once -At $at }
     $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::FromMinutes(5))
     $registration = @{
-        TaskName = $aresTask
+        TaskName = if ($recovery) { $aresRecoveryTask } else { $aresTask }
+        TaskPath = '\'
         Action = $taskAction
         Trigger = $trigger
         Principal = $principal
         Settings = $settings
-        Description = 'Refresh the Dhan master and ensure the ARES SHADOW collector and loopback dashboard are running.'
+        Description = if ($recovery) {
+            'Restore only the ARES SHADOW collector and loopback dashboard after a crash or Windows sign-in.'
+        } else { 'Refresh the Dhan master and start the ARES SHADOW collector and loopback dashboard.' }
         Force = $true
         ErrorAction = 'Stop'
     }
     Register-ScheduledTask @registration | Out-Null
-    Get-ScheduledTaskInfo -TaskName $aresTask -ErrorAction Stop | Select-Object TaskName,NextRunTime
+    Get-ScheduledTaskInfo -TaskPath '\' -TaskName $registration.TaskName -ErrorAction Stop | Select-Object TaskName,NextRunTime
     return
 }
 
@@ -97,21 +119,24 @@ try {
         }
         finally { Pop-Location }
     }
-    if ($Action -in 'start','monday-start') {
+    if (($Action -eq 'start') -and (Test-Path -LiteralPath $aresStopped)) {
+        Remove-Item -LiteralPath $aresStopped
+    }
+    if ($Action -in 'start','recover','monday-start' -and -not (Test-Path -LiteralPath $aresStopped)) {
         if (-not (Get-AresProcess $state.Collector)) {
             $state.Collector = Start-AresProcess 'collector' '-m ares.main connected-shadow'
+            Save-AresRuntime $state
         }
         if (-not (Get-AresProcess $state.Dashboard)) {
-            $state.Port = Get-FreeAresPort
+            $state.Port = Get-FreeAresPort $state.Port
             $state.Dashboard = Start-AresProcess 'dashboard' (
                 "-m streamlit run src/ares/dashboard.py --server.address 127.0.0.1 --server.port $($state.Port) --server.headless true"
             )
+            Save-AresRuntime $state
         }
-        $pending = "$aresManifest.new"
-        $state | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $pending -Encoding utf8
-        Move-Item -LiteralPath $pending -Destination $aresManifest -Force
     }
     if ($Action -eq 'stop') {
+        [IO.File]::WriteAllText($aresStopped, '')
         foreach ($role in 'Dashboard','Collector') {
             $process = Get-AresProcess $state[$role]
             if ($process) {

@@ -18,6 +18,10 @@ class Quotes:
         self.values.pop(security, None)
         self.simulated.pop(security, None)
 
+    def clear(self) -> None:
+        self.values.clear()
+        self.simulated.clear()
+
     def put(self, security: str, quote: Quote) -> None:
         if (
             quote.bid.is_finite()

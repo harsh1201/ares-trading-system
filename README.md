@@ -24,6 +24,10 @@ The connected launcher starts independent collector and loopback dashboard proce
 
 The connected dashboard shows available Telegram text within the channel retention window. Content-protected posts are represented by metadata. Telegram deletion events and the retention cleanup redact local content. The Monday startup task refreshes and validates the official master before ensuring the two project processes are running. An interactive Windows session is required for that task.
 
+Independent SHADOW management requires `product = "INTRADAY"`, `independent_exit = true`, and explicit IST entry and square-off times. A fresh Dhan Full WebSocket book triggers a full simulated exit when the best bid reaches option T1 or falls to the active option SL. Executable bid and available depth determine the simulated fill. Explicit option-premium stops only tighten. T2, ATR calculations, and model bookings do not place orders. The configured 15:00 IST entry cutoff and 15:10 IST square-off precede Dhan's published derivatives intraday times. An unavailable book can leave an exit pending. The ledger blocks new entries on later days until older managed exposure is resolved.
+
+The project-only Windows recovery task (`scripts/connected.ps1 -Action schedule-recovery`) checks both components every minute after sign-in. It reuses the launcher lock and process identity records. The collector restores the SHADOW ledger and subscriptions before it can fill a new order. An interrupted simulated exit resumes under its original correlation ID. Simulated protection depends on the running collector and fresh data. Dhan's [Super Order terms](https://dhan.co/regulatory-and-other-information-pdf/Dhan_Super_Order_TC.pdf#page=2) allow linked legs to remain active after a manual exit. Shared-account netting leaves their ARES ownership unverified, so this mode disables LIVE and makes no broker order calls.
+
 ### Standalone configuration
 
 1. Copy `.env.example` to `.env` and `config/example.toml` to `config/local.toml`. Enter Telegram API ID and hash, Dhan client ID and token with Data API access, and a strong random dashboard control secret locally.

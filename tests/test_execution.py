@@ -351,6 +351,39 @@ def test_emergency_blocks_unrelated_broker_exposure(
     assert broker.calls[1].security_id == SECURITY
 
 
+def test_same_contract_external_activity_blocks_exit_after_missed_fill(
+    engine: Engine, tmp_path: Path
+) -> None:
+    broker = live(engine)
+    engine.mode = Mode.LIVE
+    broker.timeout = True
+    open_trade(engine, 1)
+    original = engine.ledger.active()[0]["id"]
+    broker.fill(0, 50)
+    broker.net[(SECURITY, "MARGIN")] += 25
+    broker.orders["external"] = Snapshot("external-order", "PENDING")
+    recovered = Engine(
+        engine.settings,
+        Ledger(tmp_path / "ledger.sqlite3"),
+        engine.instruments,
+        engine.quotes,
+        broker,
+        engine.secret,
+    )
+    try:
+        recovered.recover()
+        asyncio.run(recovered.reconcile_once())
+        assert trade(recovered, 1)["remaining"] == 50
+        assert recovered.ledger.one("SELECT id FROM orders WHERE id=?", (original,))
+        close_trade(recovered, 2)
+        asyncio.run(recovered.dispatch_once())
+        assert len(broker.calls) == 1 and not broker.cancelled
+        assert recovered.ledger.active()[0]["note"] == "account reconciliation required"
+        assert broker.orders["external"].status == "PENDING"
+    finally:
+        recovered.ledger.db.close()
+
+
 def test_benchmark_collects_high_resolution_stage_counts(tmp_path: Path) -> None:
     stages = asyncio.run(benchmark(tmp_path / "bench.sqlite3", 8))
     assert stages["local_receipt_to_dispatch"]["samples"] == 8

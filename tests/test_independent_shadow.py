@@ -1,0 +1,290 @@
+import asyncio
+import json
+from collections.abc import Iterator
+from datetime import UTC, date, datetime, time
+from decimal import Decimal
+from pathlib import Path
+from time import perf_counter_ns
+from typing import cast
+
+import pytest
+from test_representative_replay import FIXTURES, replay_message
+
+from ares.broker import Dhan
+from ares.config import Policy, Settings
+from ares.execution import Engine
+from ares.instruments import Instruments
+from ares.ledger import Ledger
+from ares.market_data import Quotes
+from ares.market_stream import (
+    DEPTH,
+    FULL_DEPTH_OFFSET,
+    FULL_SIZE,
+    HEADER,
+    TRADE_TIME,
+    full_book,
+    stream_session,
+)
+from ares.models import IST, Contract, Quote, Snapshot
+from ares.replay import SOURCE
+
+D = Decimal
+NOW = datetime(2026, 12, 14, 10, tzinfo=IST)
+CONTRACT = Contract("990472", date(2026, 12, 15), D(25000), "PE", 65, D("0.05"))
+TRADE = f"{SOURCE}/1"
+
+
+class Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.astimezone(tz)
+
+
+class ExternalAccount:
+    def __getattr__(self, name: str) -> None:
+        raise AssertionError(f"shared-account call attempted: {name}")
+
+
+def make_engine(path: Path, lots: int = 1) -> Engine:
+    policy = Policy(
+        lots,
+        CONTRACT.expiry,
+        0,
+        "INTRADAY",
+        D(0),
+        entry_buffer_inr=D("0.50"),
+        independent_exit=True,
+        entry_cutoff=time(15),
+        square_off=time(15, 10),
+    )
+    target = Engine(
+        Settings({SOURCE: "ares_provisional"}, policy),
+        Ledger(path),
+        Instruments([CONTRACT]),
+        Quotes(3, 8),
+        cast(Dhan, ExternalAccount()),
+    )
+    target.recover()
+    return target
+
+
+@pytest.fixture
+def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
+    monkeypatch.setattr("ares.execution.datetime", Clock)
+    target = make_engine(tmp_path / "independent.sqlite3")
+    try:
+        yield target
+    finally:
+        target.ledger.db.close()
+
+
+def book(engine: Engine, bid: str, ask: str, units: int = 650, *, age: int = 0) -> None:
+    engine.observe_market_quote(
+        CONTRACT.security_id,
+        Quote(D(bid), D(ask), units, units, perf_counter_ns() - age),
+    )
+
+
+def ingest(engine: Engine, text: str, mid: int) -> str:
+    return engine.ingest(replay_message(text, mid, NOW))
+
+
+def entry(engine: Engine, units: int = 650) -> None:
+    engine.market_state(True)
+    book(engine, "95.95", "96.10", units)
+    assert ingest(engine, FIXTURES[0], 1) == "entry prepared"
+    asyncio.run(engine.dispatch_once())
+
+
+@pytest.mark.parametrize(
+    ("bid", "ask", "trigger"),
+    [("119.60", "119.70", "option T1"), ("75.25", "75.30", "option SL")],
+)
+def test_managed_exit_with_telegram_offline_and_late_updates(
+    engine: Engine, bid: str, ask: str, trigger: str
+) -> None:
+    entry(engine)
+    assert engine.broker is None
+    assert engine.ledger.trade(TRADE)["remaining"] == 65
+    assert ingest(engine, FIXTURES[0], 1) == "duplicate revision"
+    assert ingest(engine, FIXTURES[0], 10) == "duplicate signal lifecycle"
+    book(engine, bid, ask)
+    asyncio.run(engine.dispatch_once())
+    assert engine.ledger.trade(TRADE)["exit_trigger"] == trigger
+    assert engine.ledger.trade(TRADE)["remaining"] == 0
+    for mid, text in enumerate(FIXTURES[1:], start=2):
+        ingest(engine, text, mid)
+        asyncio.run(engine.dispatch_once())
+    assert [
+        tuple(row)
+        for row in engine.ledger.all(
+            "SELECT side,quantity,product FROM orders JOIN trades ON trades.id=orders.trade ORDER BY orders.rowid"
+        )
+    ] == [("BUY", 65, "INTRADAY"), ("SELL", 65, "INTRADAY")]
+    assert engine.ledger.one(
+        "SELECT 1 FROM latency WHERE stage='exit_trigger_to_dispatch'"
+    )
+    assert engine.ledger.one(
+        "SELECT 1 FROM latency WHERE stage='exit_to_flat_observed'"
+    )
+
+
+def test_disconnect_clears_mark_and_first_trigger_survives_closure(
+    engine: Engine,
+) -> None:
+    entry(engine)
+    engine.market_state(False)
+    assert engine.quotes.get(CONTRACT.security_id) is None
+    assert "stream unavailable" in ingest(
+        engine, FIXTURES[0].replace("LAB-472", "LAB-474"), 6
+    )
+    book(engine, "119.60", "119.70")
+    engine.market_state(True)
+    book(engine, "119.60", "119.70", age=4_000_000_000)
+    assert engine.ledger.trade(TRADE)["exit_trigger"] is None
+    assert "existing managed exposure" in ingest(
+        engine, FIXTURES[0].replace("LAB-472", "LAB-475"), 7
+    )
+    book(engine, "119.60", "119.70")
+    book(engine, "75.25", "75.30")
+    ingest(engine, FIXTURES[-1], 11)
+    asyncio.run(engine.dispatch_once())
+    assert engine.ledger.trade(TRADE)["exit_trigger"] == "option T1"
+    assert engine.ledger.trade(TRADE)["sold"] == 65
+
+
+def test_exit_recovery_retains_identity_and_owned_quantity(
+    engine: Engine, tmp_path: Path
+) -> None:
+    entry(engine)
+    book(engine, "119.60", "119.70")
+    engine.prepare_exits()
+    order = engine.ledger.active()[0]
+    ticket, reason = engine.gate(order)
+    assert ticket is not None, reason
+    assert engine.mark_dispatch(order, ticket)
+    recovered = make_engine(tmp_path / "independent.sqlite3")
+    try:
+        assert recovered.ledger.trade(TRADE)["remaining"] == 65
+        assert recovered.ledger.active()[0]["id"] == order["id"]
+        asyncio.run(recovered.dispatch_once())
+        assert recovered.ledger.trade(TRADE)["remaining"] == 65
+        recovered.market_state(True)
+        book(recovered, "119.60", "119.70")
+        asyncio.run(recovered.dispatch_once())
+        asyncio.run(recovered.dispatch_once())
+        assert recovered.ledger.trade(TRADE)["sold"] == 65
+        assert len(recovered.ledger.all("SELECT id FROM orders WHERE side='SELL'")) == 1
+    finally:
+        recovered.ledger.db.close()
+
+
+def test_partial_entry_sizes_exit_and_keeps_same_option_trades_separate(
+    engine: Engine, tmp_path: Path
+) -> None:
+    larger = make_engine(tmp_path / "partial.sqlite3", lots=2)
+    try:
+        entry(larger, 65)
+        assert larger.ledger.trade(TRADE)["remaining"] == 65
+        assert (
+            ingest(larger, FIXTURES[0].replace("LAB-472", "LAB-474"), 2)
+            == "entry prepared"
+        )
+        book(larger, "95.95", "96.10", 130)
+        asyncio.run(larger.dispatch_once())
+        assert ingest(larger, FIXTURES[2], 3) == "provider update recorded"
+        asyncio.run(larger.dispatch_once())
+        assert larger.ledger.trade(TRADE)["sold"] == 65
+        assert larger.ledger.trade(f"{SOURCE}/2")["remaining"] == 130
+        assert larger.ledger.trade(f"{SOURCE}/2")["option_sl"] == "75.25"
+    finally:
+        larger.ledger.db.close()
+
+
+def test_cutoff_and_ares_square_off(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry(engine)
+    late = NOW.replace(hour=15)
+    monkeypatch.setattr("test_independent_shadow.NOW", late)
+    assert (
+        ingest(engine, FIXTURES[0].replace("LAB-472", "LAB-474"), 2)
+        == "intraday entry cutoff"
+    )
+    engine.intraday_tick(late.replace(minute=10))
+    asyncio.run(engine.dispatch_once())
+    assert engine.ledger.trade(TRADE)["sold"] == 65
+    assert engine.ledger.trade(TRADE)["exit_trigger"] == "intraday square-off"
+
+
+def test_dhan_full_book() -> None:
+    packet = bytearray(FULL_SIZE)
+    HEADER.pack_into(packet, 0, 8, FULL_SIZE, 2, int(CONTRACT.security_id))
+    TRADE_TIME.pack_into(packet, 14, int(NOW.timestamp()))
+    DEPTH.pack_into(packet, FULL_DEPTH_OFFSET, 65, 130, 1, 2, 119.60, 119.80)
+    decoded = full_book(bytes(packet), 30, NOW.astimezone(UTC))
+    assert decoded is not None
+    security, quote = decoded
+    assert (security, quote.bid, quote.ask, quote.bid_qty) == (
+        CONTRACT.security_id,
+        D("119.60"),
+        D("119.80"),
+        65,
+    )
+    assert full_book(bytes(packet), 30, NOW.replace(minute=1)) is None
+    assert full_book(bytes(packet[:-1]), 30, NOW) is None
+
+
+def test_reconnect_subscribes_to_recovered_contract(engine: Engine) -> None:
+    entry(engine)
+    engine.market_state(False)
+
+    class DroppedSocket:
+        def __init__(self) -> None:
+            self.subscribed = asyncio.Event()
+            self.requests: list[dict] = []
+
+        async def send(self, raw: str) -> None:
+            self.requests.append(json.loads(raw))
+            self.subscribed.set()
+
+        async def recv(self) -> bytes:
+            await self.subscribed.wait()
+            raise ConnectionError("fixture socket closed")
+
+    async def verify() -> None:
+        for _ in range(2):
+            socket = DroppedSocket()
+            with pytest.raises(ConnectionError):
+                await asyncio.wait_for(stream_session(socket, engine), 1)
+            assert socket.requests == [
+                {
+                    "RequestCode": 21,
+                    "InstrumentCount": 1,
+                    "InstrumentList": [
+                        {
+                            "ExchangeSegment": "NSE_FNO",
+                            "SecurityId": CONTRACT.security_id,
+                        }
+                    ],
+                }
+            ]
+            engine.market_state(False)
+
+    asyncio.run(verify())
+
+
+def test_rejected_simulated_exit_preserves_ownership(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry(engine)
+    monkeypatch.setattr(
+        "ares.execution.Shadow.fill", lambda *args: Snapshot("rejected", "REJECTED")
+    )
+    book(engine, "75.25", "75.30")
+    asyncio.run(engine.dispatch_once())
+    asyncio.run(engine.dispatch_once())
+    row = engine.ledger.trade(TRADE)
+    assert row["exit_block"] and row["remaining"] == 65
+    assert len(engine.ledger.all("SELECT id FROM orders WHERE side='SELL'")) == 1
+    assert not engine.live_ready()

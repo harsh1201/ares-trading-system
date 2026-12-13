@@ -4,7 +4,7 @@ import asyncio
 import hmac
 import json
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, DecimalException
 from time import perf_counter_ns, time
 
@@ -15,10 +15,12 @@ from ares.ledger import ACTIVE, PENDING, Ledger, command_proof
 from ares.market_data import Quotes, limit_price
 from ares.models import (
     IST,
+    MAX_OPTION_PRICE_INR,
     Event,
     Kind,
     Message,
     Mode,
+    Quote,
     Side,
     Snapshot,
     Ticket,
@@ -45,7 +47,7 @@ class Engine:
         self.ledger = ledger
         self.instruments = instruments
         self.quotes = quotes
-        self.broker = broker
+        self.broker = None if settings.shadow.independent_exit else broker
         self.secret = secret
         self.capture_only = capture_only
         self.lock_shadow_expiry = lock_shadow_expiry
@@ -53,6 +55,9 @@ class Engine:
         self.paused = ledger.setting("paused") == "true"
         self.ready_ns = 0
         self.telegram_ready = False
+        self.market_connected = False
+        self.market_version = 0
+        self.subscriptions_changed = asyncio.Event()
         self.wakeup = asyncio.Event()
         self.reconcile_wakeup = asyncio.Event()
         self.receipts: dict[str, int] = {}
@@ -89,6 +94,9 @@ class Engine:
             "reconciliation",
             "awaiting broker" if self.broker else "broker not configured",
         )
+        if self.settings.shadow.independent_exit:
+            db.status("recovery", "SHADOW ledger restored; waiting for market data")
+        self.subscriptions_changed.set()
         self.wakeup.set()
 
     def ingest(self, msg: Message) -> str:
@@ -146,6 +154,13 @@ class Engine:
         if order:
             self.receipts[order] = msg.received_ns
             self.intents[order] = durable
+            self.subscriptions_changed.set()
+        if (
+            trade
+            and event.active_option_stop is not None
+            and outcome == "provider update recorded"
+        ):
+            self.check_option_exit(db.trade(trade)["security"], msg.received_ns)
         if trade and outcome == "full exit requested":
             if db.trade(trade)["state"] == "CLOSED":
                 with db.db:
@@ -202,7 +217,30 @@ class Engine:
             reason = "edited or stale entry"
         elif self.paused:
             reason = "new entries paused"
-        elif self.mode == Mode.LIVE and not self.live_configured(now):
+        elif policy and policy.independent_exit:
+            reason = self.managed_entry_block()
+            if not reason and (
+                policy.entry_cutoff is not None
+                and now.astimezone(IST).time() >= policy.entry_cutoff
+            ):
+                reason = "intraday entry cutoff"
+            elif not reason and not (
+                event.option_stop
+                and event.option_targets
+                and 0
+                < event.option_stop
+                < event.option_targets[0]
+                <= MAX_OPTION_PRICE_INR
+            ):
+                reason = "valid option SL and T1 required"
+            elif not reason and db.one(
+                f"SELECT 1 FROM trades WHERE option_sl IS NOT NULL AND day<? AND state IN {ACTIVE} LIMIT 1",
+                (day.isoformat(),),
+            ):
+                reason = "unresolved prior intraday position"
+        if reason:
+            return reason, None, None, perf_counter_ns()
+        if self.mode == Mode.LIVE and not self.live_configured(now):
             reason = "LIVE prerequisites unavailable"
         elif self.mode == Mode.LIVE and not self.trusted(msg):
             reason = "unverified LIVE signal sender"
@@ -265,6 +303,12 @@ class Engine:
                 str(event.stop),
             ),
         )
+        if policy.independent_exit:
+            assert event.option_stop is not None and event.option_targets is not None
+            db.write(
+                "UPDATE trades SET option_sl=?,option_t1=? WHERE id=?",
+                (str(event.option_stop), str(event.option_targets[0]), key),
+            )
         return "entry prepared", key, db.intent(key, Side.BUY, quantity), validated
 
     def apply_update(self, msg: Message, event: Event) -> tuple[str, str | None]:
@@ -317,9 +361,14 @@ class Engine:
         if event.kind == Kind.EXIT:
             if row["close_all"] and not row["exit_block"]:
                 return "full exit already requested", key
-            self.request_close(key)
+            self.request_close(key, "telegram")
             return "full exit requested", key
         if event.kind == Kind.PARTIAL:
+            if row["option_sl"] is not None:
+                return (
+                    "partial instructions do not change independently managed positions",
+                    key,
+                )
             units = event.units or 0
             reserved = max(row["exit_target"] - row["sold"], 0)
             previous = db.all(
@@ -346,14 +395,40 @@ class Engine:
             return "partial exit requested", key
         if event.stop and event.stop > 0:
             db.write("UPDATE trades SET last_stop=? WHERE id=?", (str(event.stop), key))
+        if (
+            row["option_sl"] is not None
+            and event.active_option_stop is not None
+            and not row["close_all"]
+            and Decimal(row["option_sl"])
+            < event.active_option_stop
+            <= MAX_OPTION_PRICE_INR
+        ):
+            db.write(
+                "UPDATE trades SET option_sl=? WHERE id=?",
+                (str(event.active_option_stop), key),
+            )
         return "provider update recorded", key
 
-    def request_close(self, key: str) -> None:
+    def managed_entry_block(self) -> str:
+        if not self.market_connected:
+            return "market stream unavailable; entry blocked"
+        for row in self.ledger.all(
+            """SELECT security,exit_block FROM ownership
+               WHERE mode='SHADOW' AND option_sl IS NOT NULL AND remaining>0"""
+        ):
+            if row["exit_block"]:
+                return "managed exit needs operator review"
+            if self.quotes.get(row["security"]) is None:
+                return "waiting for fresh book on existing managed exposure"
+        return ""
+
+    def request_close(self, key: str, trigger: str = "operator") -> None:
         db = self.ledger
         remaining = db.trade(key)["remaining"]
         db.write(
-            "UPDATE trades SET close_all=1,exit_block=0,state='EXIT',note='' WHERE id=?",
-            (key,),
+            "UPDATE trades SET close_all=1,exit_block=0,state='EXIT',note='', "
+            "exit_trigger=COALESCE(exit_trigger,?) WHERE id=?",
+            (trigger, key),
         )
         row = db.one(
             """SELECT id FROM orders WHERE trade=? AND status='PREPARED'
@@ -367,6 +442,78 @@ class Engine:
             )
             self.forget(row["id"])
         db.finalize(key)
+        self.subscriptions_changed.set()
+
+    def market_state(self, connected: bool) -> None:
+        self.market_connected = connected
+        self.market_version += 1
+        if not connected:
+            self.quotes.clear()
+            self.ledger.replace_market_marks({})
+        self.ledger.status(
+            "quotes",
+            "stream connected; waiting for a fresh quote"
+            if connected
+            else "stream disconnected",
+        )
+        self.ledger.status(
+            "recovery",
+            "SHADOW subscriptions resuming"
+            if connected
+            else "SHADOW waiting for market stream",
+        )
+        self.wakeup.set()
+
+    def observe_market_quote(self, security: str, quote: Quote) -> None:
+        if not self.market_connected:
+            return
+        self.quotes.put(security, quote)
+        self.market_version += 1
+        self.check_option_exit(security, quote.received_ns)
+        self.wakeup.set()
+
+    def check_option_exit(self, security: str, received: int) -> None:
+        quote = self.quotes.get(security)
+        if not self.market_connected or quote is None:
+            return
+        db = self.ledger
+        candidates = db.all(
+            """SELECT id,option_sl,option_t1 FROM trades
+               WHERE security=? AND mode='SHADOW' AND product='INTRADAY'
+               AND state='OPEN' AND option_sl IS NOT NULL AND close_all=0""",
+            (security,),
+        )
+        for row in candidates:
+            if quote.bid <= Decimal(row["option_sl"]):
+                trigger = "option SL"
+            elif quote.bid >= Decimal(row["option_t1"]):
+                trigger = "option T1"
+            else:
+                continue
+            with db.db:
+                self.request_close(row["id"], trigger)
+            self.exit_receipts[row["id"]] = received
+            self.wakeup.set()
+
+    def intraday_tick(self, now: datetime) -> None:
+        cutoff = self.settings.shadow.square_off
+        if cutoff is None:
+            return
+        local = now.astimezone(IST)
+        db = self.ledger
+        for row in db.all(
+            f"""SELECT id FROM trades WHERE option_sl IS NOT NULL AND mode='SHADOW'
+                AND state IN {ACTIVE} AND close_all=0 AND day<=?""",
+            (
+                local.date().isoformat()
+                if local.time() >= cutoff
+                else (local.date() - timedelta(days=1)).isoformat(),
+            ),
+        ):
+            with db.db:
+                self.request_close(row["id"], "intraday square-off")
+            self.exit_receipts[row["id"]] = perf_counter_ns()
+            self.wakeup.set()
 
     def emergency(self) -> None:
         db = self.ledger
@@ -489,6 +636,12 @@ class Engine:
                 or age > self.settings.max_age
             ):
                 return None, "retire"
+            if trade["option_sl"] is not None:
+                cutoff = self.settings.shadow.entry_cutoff
+                if cutoff is None or now.astimezone(IST).time() >= cutoff:
+                    return None, "retire"
+                if blocked := self.managed_entry_block():
+                    return None, blocked
             if self.mode == Mode.LIVE and not self.live_ready(now):
                 return None, "LIVE readiness blocked"
         elif order["quantity"] > trade["remaining"] or order["quantity"] % trade["lot"]:
@@ -598,6 +751,12 @@ class Engine:
                     order["mode"],
                     elapsed_ms(self.receipts[key], sent),
                 )
+            if ticket.side == Side.SELL and order["trade"] in self.exit_receipts:
+                db.latency(
+                    "exit_trigger_to_dispatch",
+                    order["mode"],
+                    elapsed_ms(self.exit_receipts[order["trade"]], sent),
+                )
 
     async def submit(self, order: sqlite3.Row, ticket: Ticket) -> None:
         db = self.ledger
@@ -613,6 +772,8 @@ class Engine:
                     self.quotes.simulate_consumption(
                         ticket.security_id, ticket.side, snapshot.fills[0].quantity
                     )
+                    if ticket.side == Side.BUY:
+                        self.check_option_exit(ticket.security_id, perf_counter_ns())
             return
         if not self.broker:
             return
@@ -686,6 +847,12 @@ class Engine:
                 order["side"] == Side.SELL
                 and status in TERMINAL
                 and total < order["quantity"]
+                and not (
+                    self.settings.shadow.independent_exit
+                    and mode == "SHADOW"
+                    and status == "CANCELLED"
+                    and total
+                )
             ):
                 db.write(
                     "UPDATE trades SET exit_block=1,note='exit incomplete; operator action required' WHERE id=?",
@@ -716,6 +883,7 @@ class Engine:
                 )
         if status in TERMINAL:
             self.forget(key)
+            self.subscriptions_changed.set()
 
     def forget(self, key: str) -> None:
         for timings in (self.acks, self.receipts, self.intents, self.sent):
@@ -738,6 +906,7 @@ class Engine:
                         )
                         db.finalize(order["trade"])
                         self.forget(order["id"])
+                        self.subscriptions_changed.set()
                     else:
                         db.write(
                             "UPDATE orders SET note=? WHERE id=? AND note<>?",

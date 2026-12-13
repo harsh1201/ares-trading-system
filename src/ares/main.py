@@ -20,6 +20,7 @@ from ares.ingestion import client_for, run_telegram
 from ares.instruments import Instruments
 from ares.ledger import ACTIVE, Ledger, utc
 from ares.market_data import Quotes
+from ares.market_stream import market_stream
 from ares.models import IST
 from ares.replay import benchmark, demo_engine, replay_demo, seed_quote
 
@@ -72,6 +73,8 @@ async def reconcile(engine: Engine) -> None:
 
 async def controls(engine: Engine, demo: bool, connected: bool = False) -> None:
     next_purge = 0.0
+    next_market = 0.0
+    market_version = -1
     while True:
         db = engine.ledger
         engine.control()
@@ -87,6 +90,35 @@ async def controls(engine: Engine, demo: bool, connected: bool = False) -> None:
         if demo:
             seed_quote(engine)
             db.status("quotes", "fresh fixture depth")
+        clock = asyncio.get_running_loop().time()
+        if engine.settings.shadow.independent_exit and clock >= next_market:
+            engine.intraday_tick(datetime.now(IST))
+            if engine.market_connected:
+                fresh = {
+                    key: quote
+                    for key in engine.quotes.values
+                    if (quote := engine.quotes.get(key)) is not None
+                }
+                if engine.market_version != market_version:
+                    db.replace_market_marks(fresh)
+                    market_version = engine.market_version
+                if fresh:
+                    db.status(
+                        "quotes",
+                        f"{len(fresh)}/{len(engine.quotes.values)} fresh executable books",
+                    )
+                    db.status("quotes_observed_at", utc())
+                    db.status("data_access", "Dhan NIFTY F&O WebSocket quotes verified")
+                    db.status("recovery", "SHADOW local management ready")
+                else:
+                    state = (
+                        "0/1 fresh executable books"
+                        if engine.quotes.values
+                        else "stream connected; waiting for a fresh quote"
+                    )
+                    db.status("quotes", state)
+                    db.status("recovery", "SHADOW waiting for fresh market data")
+            next_market = clock + 1
         if connected and (now := asyncio.get_running_loop().time()) >= next_purge:
             db.redact_expired()
             next_purge = now + 10
@@ -178,6 +210,19 @@ async def connected_market_data(engine: Engine, broker: Dhan) -> None:
         await asyncio.sleep(60)
 
 
+async def independent_market_data(engine: Engine, broker: Dhan) -> None:
+    while True:
+        try:
+            await broker.verify_profile()
+        except BrokerError as exc:
+            engine.ledger.status("broker", f"read-only profile check failed: {exc}")
+            engine.ledger.status("data_access", "awaiting verified profile")
+            await asyncio.sleep(60)
+        else:
+            engine.ledger.status("broker", "authenticated (read-only profile)")
+            await market_stream(engine, broker.client_id, broker.token)
+
+
 async def run(demo: bool, connected: bool = False) -> None:
     path = ROOT / ("data/demo.sqlite3" if demo else "data/ares.sqlite3")
     secrets = load_secrets()
@@ -201,19 +246,26 @@ async def run(demo: bool, connected: bool = False) -> None:
             instruments = Instruments([])
             master_status = f"unavailable ({type(exc).__name__})"
         ledger = Ledger(path)
+        changed_shadow_account = False
         if secrets.dhan_id and secrets.dhan_token:
+            account = hashlib.sha256(secrets.dhan_id.encode()).hexdigest()
             if not connected:
-                account = hashlib.sha256(secrets.dhan_id.encode()).hexdigest()
                 existing = ledger.setting("dhan_account")
                 if existing and existing != account:
                     raise ValueError("configured Dhan account differs from this ledger")
                 ledger.status("dhan_account", account)
-            broker = Dhan(
-                secrets.dhan_id,
-                secrets.dhan_token,
-                settings.order_rps,
-                read_only=connected,
-            )
+            if connected and settings.shadow.independent_exit:
+                recorded = ledger.setting("dhan_account")
+                changed_shadow_account = bool(recorded and recorded != account)
+                if not changed_shadow_account:
+                    ledger.status("dhan_account", account)
+            if not changed_shadow_account:
+                broker = Dhan(
+                    secrets.dhan_id,
+                    secrets.dhan_token,
+                    settings.order_rps,
+                    read_only=connected or settings.shadow.independent_exit,
+                )
         if connected:
             expiry = settings.shadow.expiry
             reasons = []
@@ -225,7 +277,9 @@ async def run(demo: bool, connected: bool = False) -> None:
                 reasons.append("SHADOW expiry unavailable in the current master")
             if not settings.provider_format_confirmed:
                 reasons.append("genuine provider format unconfirmed")
-            if not broker:
+            if changed_shadow_account:
+                reasons.append("configured market data account differs from the ledger")
+            elif not broker:
                 reasons.append("Dhan market data credentials missing")
             capture_reason = "; ".join(reasons)
         engine = Engine(
@@ -252,7 +306,10 @@ async def run(demo: bool, connected: bool = False) -> None:
             else "execution configured",
         )
         if connected:
-            db.status("reconciliation", "LIVE disabled in connected SHADOW")
+            db.status(
+                "reconciliation",
+                "LIVE disabled in connected SHADOW; shared-account ownership unverified",
+            )
             db.status(
                 "data_access",
                 "awaiting credentials" if not broker else "awaiting read-only probe",
@@ -262,7 +319,14 @@ async def run(demo: bool, connected: bool = False) -> None:
         db.status(
             "quotes", "starting" if broker or demo else "no market data credentials"
         )
-        db.status("order_stream", "starting" if broker else "not configured")
+        db.status(
+            "order_stream",
+            "disabled in read-only SHADOW"
+            if connected or engine.settings.shadow.independent_exit
+            else "starting"
+            if broker
+            else "not configured",
+        )
         if demo:
             await replay_demo(engine)
         async with asyncio.TaskGroup() as group:
@@ -270,7 +334,9 @@ async def run(demo: bool, connected: bool = False) -> None:
             group.create_task(controls(engine, demo, connected))
             if not demo:
                 group.create_task(run_telegram(engine, secrets, connected=connected))
-            if broker and connected:
+            if broker and engine.settings.shadow.independent_exit:
+                group.create_task(independent_market_data(engine, broker))
+            elif broker and connected:
                 group.create_task(connected_market_data(engine, broker))
             elif broker:
                 group.create_task(reconcile(engine))

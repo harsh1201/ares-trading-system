@@ -33,8 +33,24 @@ class Policy:
     session_end: clock | None = None
     dedicated_account: bool = False
     entry_buffer_inr: Decimal | None = None
+    independent_exit: bool = False
+    entry_cutoff: clock | None = None
+    square_off: clock | None = None
 
     def __post_init__(self) -> None:
+        if type(self.independent_exit) is not bool:
+            raise ValueError("independent_exit must be a TOML boolean")
+        if self.independent_exit and (
+            self.product != "INTRADAY"
+            or self.entry_cutoff is None
+            or self.square_off is None
+            or self.entry_cutoff.tzinfo is not None
+            or self.square_off.tzinfo is not None
+            or not self.entry_cutoff < self.square_off < clock(15, 18)
+        ):
+            raise ValueError(
+                "independent exits require INTRADAY and IST cutoff < square_off < 15:18"
+            )
         if self.entry_buffer_inr is not None and (
             not self.entry_buffer_inr.is_finite()
             or not 0 <= self.entry_buffer_inr <= MAX_OPTION_PRICE_INR
@@ -104,6 +120,10 @@ class Settings:
             raise ValueError("provider_format_confirmed must be a TOML boolean")
         if self.live and self.live.entry_buffer_inr is not None:
             raise ValueError("entry_buffer_inr is available only in SHADOW")
+        if self.live and (self.live.independent_exit or self.shadow.independent_exit):
+            raise ValueError(
+                "independent exits are SHADOW-only while shared-account protection is unverified"
+            )
         if any(
             not math.isfinite(x) or x <= 0
             for x in (
@@ -163,6 +183,8 @@ def policy_from(raw: dict[str, Any]) -> Policy:
         ("session_day", date),
         ("session_start", clock),
         ("session_end", clock),
+        ("entry_cutoff", clock),
+        ("square_off", clock),
     ):
         value = values.get(name)
         if value is not None:
