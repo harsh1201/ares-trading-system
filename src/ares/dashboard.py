@@ -13,6 +13,7 @@ from ares.models import IST
 from ares.statistics import distribution
 
 DEMO = os.environ.get("ARES_DASHBOARD_DEMO") == "1"
+CONNECTED = os.environ.get("ARES_CONNECTED_SHADOW") == "1"
 PATH = ROOT / ("data/demo.sqlite3" if DEMO else "data/ares.sqlite3")
 st.set_page_config(page_title="ARES", layout="wide")
 st.title("ARES Trading System")
@@ -27,6 +28,9 @@ def read(db: sqlite3.Connection, sql: str, params: tuple = ()) -> list[dict]:
 
 
 def controls() -> None:
+    if CONNECTED:
+        st.sidebar.caption("LIVE is disabled in this runtime.")
+        return
     secret = load_secrets().control
     entered = st.sidebar.text_input("Control secret", type="password")
     authorized = bool(secret) and hmac.compare_digest(entered, secret)
@@ -68,10 +72,19 @@ def monitor() -> None:
         columns = st.columns(4)
         columns[0].metric("New entry mode", status.get("mode", "SHADOW"))
         columns[1].metric(
-            "New entries", "Paused" if status.get("paused") == "true" else "Enabled"
+            "New entries",
+            "Capture only"
+            if status.get("shadow_plan", "").startswith("capture only")
+            else "Paused"
+            if status.get("paused") == "true"
+            else "Enabled",
         )
         columns[2].metric("LIVE readiness", status.get("live_ready", "blocked"))
         columns[3].metric("Runtime", status.get("runtime", "unknown"))
+        signals = ("channel", "capture_permissions", "history") if CONNECTED else ()
+        for field in signals:
+            if status.get(field):
+                st.caption(status[field])
         st.dataframe(
             [
                 {"Connection": key, "Status": status.get(key, "unknown")}
@@ -81,6 +94,11 @@ def monitor() -> None:
                     "order_stream",
                     "quotes",
                     "reconciliation",
+                    *(
+                        ("instrument_master", "data_access", "shadow_plan")
+                        if CONNECTED
+                        else ()
+                    ),
                 )
             ],
             hide_index=True,

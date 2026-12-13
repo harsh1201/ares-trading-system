@@ -42,6 +42,8 @@ class Message:
     received_ns: int
     historical: bool = False
     sender: int | None = None
+    erase_at: datetime | None = None
+    content_protected: bool = False
 
 
 @dataclass(frozen=True)

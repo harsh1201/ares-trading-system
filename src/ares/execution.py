@@ -38,6 +38,7 @@ class Engine:
         quotes: Quotes,
         broker: LiveBroker | None = None,
         secret: str = "",
+        capture_only: bool = False,
     ):
         self.settings = settings
         self.ledger = ledger
@@ -45,6 +46,7 @@ class Engine:
         self.quotes = quotes
         self.broker = broker
         self.secret = secret
+        self.capture_only = capture_only
         self.mode = Mode.SHADOW
         self.paused = ledger.setting("paused") == "true"
         self.ready_ns = 0
@@ -89,7 +91,9 @@ class Engine:
 
     def ingest(self, msg: Message) -> str:
         parser = PARSERS.get(self.settings.sources.get(msg.source, ""))
-        if parser and msg.operation != "delete":
+        if msg.content_protected:
+            event = Event(Kind.IGNORED, "Telegram content protection; metadata only")
+        elif parser and msg.operation != "delete":
             event = parser(msg.text)
         else:
             event = Event(
@@ -107,6 +111,8 @@ class Engine:
                 outcome = event.reason
             elif msg.historical:
                 outcome = "historical; audit only"
+            elif self.capture_only:
+                outcome = "capture only; SHADOW execution settings incomplete"
             elif (
                 event.kind in MUTATIONS
                 and event.provider_at

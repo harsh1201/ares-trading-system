@@ -18,6 +18,14 @@ Run `.\scripts\ares.ps1 demo-dashboard` in a second terminal and open [the local
 
 ## Connect real data in SHADOW
 
+For the connected ARES deployment, the operator setup window collects Telegram and optional Dhan credentials without echo. Windows restricts the project-local `data/private/` directory to the launching user. The Telegram session and credentials stay there. Setup resolves the exact private ARES broadcast channel and writes its signed ID into local configuration.
+
+The connected launcher starts independent collector and loopback dashboard processes, reloads the collector on local credential, channel, config, or master changes, and blocks LIVE in both the dashboard and the execution runtime. Connected SHADOW stays in capture-only until the exact expiry is configured, genuine provider-authorized messages have been validated and marked with `runtime.provider_format_confirmed`, and Dhan credentials are present. The Dhan transport allows the read-only profile and quote endpoints. The probe contract checks access and never supplies an expiry for execution.
+
+The connected dashboard shows available Telegram text within the channel retention window. Content-protected posts are represented by metadata. Telegram deletion events and the retention cleanup redact local content. The Monday startup task refreshes and validates the official master before ensuring the two project processes are running. An interactive Windows session is required for that task.
+
+### Standalone configuration
+
 1. Copy `.env.example` to `.env` and `config/example.toml` to `config/local.toml`. Enter Telegram API ID and hash, Dhan client ID and token with Data API access, and a strong random dashboard control secret locally.
 2. Run `.\scripts\ares.ps1 telegram-login` to create an ARES-only session and find the signed Telegram chat IDs. Add each source and parser to local TOML. Configure the signed provider sender IDs in `trusted_senders` for any source that will be used in LIVE.
 3. Save the current Dhan detailed scrip master as `data/instruments.csv` while the engine is stopped. Refresh it before the trading session. The engine indexes the file at startup. [Dhan detailed instrument master](https://images.dhan.co/api-data/api-scrip-master-detailed.csv)

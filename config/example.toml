@@ -8,6 +8,8 @@ estimated_fee = "0"
 # expiry = YYYY-MM-DD
 
 [runtime]
+# For connected SHADOW, change only after validating provider-authorized examples.
+provider_format_confirmed = false
 max_age = 8.0
 quote_age = 3.0
 market_trade_age = 30.0

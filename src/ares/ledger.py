@@ -95,6 +95,7 @@ def connect_db(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=FULL")
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA secure_delete=ON")
     db.row_factory = sqlite3.Row
     return db
 
@@ -103,6 +104,13 @@ class Ledger:
     def __init__(self, path: Path):
         self.db = connect_db(path)
         self.db.executescript(SCHEMA)
+        if "erase_at" not in {
+            row["name"] for row in self.all("PRAGMA table_info(messages)")
+        }:
+            self.write("ALTER TABLE messages ADD COLUMN erase_at TEXT")
+        self.write(
+            "CREATE INDEX IF NOT EXISTS message_expiry ON messages(erase_at) WHERE erase_at IS NOT NULL"
+        )
 
     def write(self, statement: str, values: tuple = ()) -> sqlite3.Cursor:
         return self.db.execute(statement, values)
@@ -127,7 +135,7 @@ class Ledger:
     def message(self, msg: Message, parsed: Event) -> int | None:
         cursor = self.write(
             """INSERT INTO messages(source,message,revision,operation,sender,raw,sent_at,observed_at,
-                   event,outcome) VALUES (?,?,?,?,?,?,?,?,?,?)
+                   event,outcome,erase_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(source,message,revision) DO NOTHING""",
             (
                 msg.source,
@@ -135,14 +143,29 @@ class Ledger:
                 msg.revision,
                 msg.operation,
                 msg.sender,
-                msg.text,
+                "" if msg.content_protected else msg.text,
                 msg.sent_at.isoformat(),
                 msg.observed_at.isoformat(),
                 json.dumps(asdict(parsed), default=str, ensure_ascii=False),
                 parsed.kind,
+                msg.erase_at.isoformat() if msg.erase_at else None,
             ),
         )
         return cursor.lastrowid if cursor.rowcount else None
+
+    def redact_message(self, source: int, message: int) -> None:
+        with self.db:
+            self.write(
+                "UPDATE messages SET raw='',event='{}',erase_at=NULL WHERE source=? AND message=?",
+                (source, message),
+            )
+
+    def redact_expired(self) -> None:
+        with self.db:
+            self.write(
+                "UPDATE messages SET raw='',event='{}',erase_at=NULL WHERE erase_at<=?",
+                (utc(),),
+            )
 
     def intent(self, trade: str, side: Side, quantity: int) -> str:
         key = uuid4().hex[:24]

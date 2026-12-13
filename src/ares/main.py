@@ -9,15 +9,18 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime
+from decimal import InvalidOperation
 from pathlib import Path
 
 from ares.broker import BrokerError, Dhan
-from ares.config import ROOT, load_secrets, load_settings
+from ares.config import PRIVATE, ROOT, load_secrets, load_settings
 from ares.execution import Engine
 from ares.ingestion import client_for, run_telegram
 from ares.instruments import Instruments
 from ares.ledger import ACTIVE, Ledger, utc
 from ares.market_data import Quotes
+from ares.models import IST
 from ares.replay import benchmark, demo_engine, replay_demo, seed_quote
 
 
@@ -67,7 +70,8 @@ async def reconcile(engine: Engine) -> None:
             pass
 
 
-async def controls(engine: Engine, demo: bool) -> None:
+async def controls(engine: Engine, demo: bool, connected: bool = False) -> None:
+    next_purge = 0.0
     while True:
         db = engine.ledger
         engine.control()
@@ -83,6 +87,9 @@ async def controls(engine: Engine, demo: bool) -> None:
         if demo:
             seed_quote(engine)
             db.status("quotes", "fresh fixture depth")
+        if connected and (now := asyncio.get_running_loop().time()) >= next_purge:
+            db.redact_expired()
+            next_purge = now + 10
         await asyncio.sleep(engine.settings.control_interval)
 
 
@@ -125,39 +132,119 @@ async def refresh_quotes(engine: Engine, broker: Dhan) -> None:
         await asyncio.sleep(max(0, wait))
 
 
-async def run(demo: bool) -> None:
+async def connected_market_data(engine: Engine, broker: Dhan) -> None:
+    db = engine.ledger
+    today = datetime.now(IST).date()
+    probe = next(
+        (
+            row.security_id
+            for row in engine.instruments.by_id.values()
+            if row.expiry >= today
+        ),
+        None,
+    )
+    while True:
+        try:
+            await broker.verify_profile()
+        except BrokerError as exc:
+            db.status("broker", f"read-only profile check failed: {exc}")
+            db.status("data_access", "awaiting verified profile")
+        else:
+            db.status("broker", "authenticated (read-only profile)")
+            if probe is None:
+                db.status("data_access", "waiting for a verified instrument master")
+            else:
+                try:
+                    book = await broker.quote_book([probe])
+                    if not isinstance(book.get(probe), dict):
+                        raise BrokerError(
+                            "quote response did not contain the probe contract"
+                        )
+                except BrokerError as exc:
+                    db.status("data_access", f"market data check failed: {exc}")
+                else:
+                    db.status("data_access", "Dhan NIFTY F&O quote endpoint verified")
+                    await asyncio.sleep(engine.settings.quote_interval)
+                    await refresh_quotes(engine, broker)
+        await asyncio.sleep(60)
+
+
+async def run(demo: bool, connected: bool = False) -> None:
     path = ROOT / ("data/demo.sqlite3" if demo else "data/ares.sqlite3")
     secrets = load_secrets()
     broker: Dhan | None = None
+    capture_reason = ""
+    master_status = ""
     if demo:
         engine = demo_engine(path)
         engine.secret = secrets.control
     else:
         settings = load_settings()
         master = ROOT / "data/instruments.csv"
-        if not master.is_file():
+        if not master.is_file() and not connected:
             raise ValueError("data/instruments.csv is missing; see the README")
-        instruments = Instruments.load(master)
+        try:
+            instruments = Instruments.load(master)
+            master_status = f"{len(instruments.by_id):,} NIFTY options indexed"
+        except (OSError, ValueError, InvalidOperation) as exc:
+            if not connected:
+                raise
+            instruments = Instruments([])
+            master_status = f"unavailable ({type(exc).__name__})"
         ledger = Ledger(path)
         if secrets.dhan_id and secrets.dhan_token:
-            account = hashlib.sha256(secrets.dhan_id.encode()).hexdigest()
-            existing = ledger.setting("dhan_account")
-            if existing and existing != account:
-                raise ValueError("configured Dhan account differs from this ledger")
-            ledger.status("dhan_account", account)
-            broker = Dhan(secrets.dhan_id, secrets.dhan_token, settings.order_rps)
+            if not connected:
+                account = hashlib.sha256(secrets.dhan_id.encode()).hexdigest()
+                existing = ledger.setting("dhan_account")
+                if existing and existing != account:
+                    raise ValueError("configured Dhan account differs from this ledger")
+                ledger.status("dhan_account", account)
+            broker = Dhan(
+                secrets.dhan_id,
+                secrets.dhan_token,
+                settings.order_rps,
+                read_only=connected,
+            )
+        if connected:
+            expiry = settings.shadow.expiry
+            reasons = []
+            if expiry is None:
+                reasons.append("explicit SHADOW expiry pending")
+            elif expiry < datetime.now(IST).date() or not any(
+                row.expiry == expiry for row in instruments.by_id.values()
+            ):
+                reasons.append("SHADOW expiry unavailable in the current master")
+            if not settings.provider_format_confirmed:
+                reasons.append("genuine provider format unconfirmed")
+            if not broker:
+                reasons.append("Dhan market data credentials missing")
+            capture_reason = "; ".join(reasons)
         engine = Engine(
             settings,
             ledger,
             instruments,
             Quotes(settings.quote_age, settings.quote_batch),
-            broker,
+            None if connected else broker,
             secrets.control,
+            capture_only=bool(capture_reason),
         )
     db = engine.ledger
     try:
         engine.recover()
         db.status("runtime", "fixture replay" if demo else "running")
+        db.status("instrument_master", master_status or "fixture")
+        db.status(
+            "shadow_plan",
+            f"capture only: {capture_reason}"
+            if capture_reason
+            else "execution configured",
+        )
+        if connected:
+            db.status("reconciliation", "LIVE disabled in connected SHADOW")
+            db.status(
+                "data_access",
+                "awaiting credentials" if not broker else "awaiting read-only probe",
+            )
         db.status("telegram", "fixture replay" if demo else "starting")
         db.status("broker", "awaiting read" if broker else "not configured")
         db.status(
@@ -168,10 +255,12 @@ async def run(demo: bool) -> None:
             await replay_demo(engine)
         async with asyncio.TaskGroup() as group:
             group.create_task(dispatcher(engine))
-            group.create_task(controls(engine, demo))
+            group.create_task(controls(engine, demo, connected))
             if not demo:
-                group.create_task(run_telegram(engine, secrets))
-            if broker:
+                group.create_task(run_telegram(engine, secrets, connected=connected))
+            if broker and connected:
+                group.create_task(connected_market_data(engine, broker))
+            elif broker:
                 group.create_task(reconcile(engine))
                 group.create_task(refresh_quotes(engine, broker))
                 group.create_task(
@@ -187,6 +276,35 @@ async def run(demo: bool) -> None:
         db.db.close()
 
 
+async def connected_runtime() -> None:
+    paths = (
+        ROOT / ".env",
+        PRIVATE / ".env",
+        ROOT / "config/local.toml",
+        ROOT / "data/instruments.csv",
+        ROOT / "data/channel.json",
+    )
+
+    def fingerprint() -> tuple[int | None, ...]:
+        return tuple(
+            path.stat().st_mtime_ns if path.is_file() else None for path in paths
+        )
+
+    while True:
+        initial = fingerprint()
+        current = asyncio.create_task(run(False, connected=True))
+        try:
+            while fingerprint() == initial:
+                done, _ = await asyncio.wait((current,), timeout=2)
+                if done:
+                    await current
+                    return
+        finally:
+            if not current.done():
+                current.cancel()
+                await asyncio.gather(current, return_exceptions=True)
+
+
 async def login() -> None:
     client = client_for(load_secrets())
     try:
@@ -200,7 +318,8 @@ async def login() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=["run", "demo", "benchmark", "telegram-login"]
+        "action",
+        choices=["run", "connected-shadow", "demo", "benchmark", "telegram-login"],
     )
     parser.add_argument("--samples", type=int, default=200)
     args = parser.parse_args()
@@ -221,6 +340,8 @@ def main() -> None:
             with exclusive(ROOT / "data" / lock):
                 if args.action == "telegram-login":
                     asyncio.run(login())
+                elif args.action == "connected-shadow":
+                    asyncio.run(connected_runtime())
                 else:
                     asyncio.run(run(args.action == "demo"))
     except KeyboardInterrupt:

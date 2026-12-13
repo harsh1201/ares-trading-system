@@ -40,9 +40,12 @@ class Dhan:
         token: str,
         order_rps: float,
         transport: httpx.AsyncBaseTransport | None = None,
+        *,
+        read_only: bool = False,
     ):
         self.client_id = client_id
         self.token = token
+        self.read_only = read_only
         self.interval = 1 / order_rps
         self.next_request = 0.0
         self.http = httpx.AsyncClient(
@@ -64,6 +67,12 @@ class Dhan:
         empty: bool = False,
         before: Callable[[], bool] | None = None,
     ) -> Any:
+        if self.read_only and (
+            (method, path) not in {("GET", "profile"), ("POST", "marketfeed/quote")}
+        ):
+            raise BrokerError(
+                "connected SHADOW transport allows read-only endpoints only"
+            )
         if not quote:
             loop = asyncio.get_running_loop()
             while (delay := self.next_request - loop.time()) > 0:
@@ -198,10 +207,7 @@ class Dhan:
         except (KeyError, TypeError, ValueError):
             raise BrokerError("Dhan account snapshot invalid") from None
 
-    async def quotes(
-        self, security_ids: list[str], trade_age: float
-    ) -> dict[str, Quote]:
-        observed = perf_counter_ns()
+    async def quote_book(self, security_ids: list[str]) -> dict[str, Any]:
         data = await self.request(
             "POST",
             "marketfeed/quote",
@@ -213,9 +219,23 @@ class Dhan:
                 data["data"][SEGMENT], dict
             ):
                 raise ValueError
-            book = data["data"][SEGMENT]
+            return data["data"][SEGMENT]
         except (KeyError, TypeError, ValueError):
             raise BrokerError("Dhan quote response invalid") from None
+
+    async def verify_profile(self) -> None:
+        profile = await self.request("GET", "profile")
+        if (
+            not isinstance(profile, dict)
+            or str(profile.get("dhanClientId")) != self.client_id
+        ):
+            raise BrokerError("Dhan profile identity could not be verified")
+
+    async def quotes(
+        self, security_ids: list[str], trade_age: float
+    ) -> dict[str, Quote]:
+        observed = perf_counter_ns()
+        book = await self.quote_book(security_ids)
         quotes: dict[str, Quote] = {}
         now = datetime.now(IST)
         for key in security_ids:

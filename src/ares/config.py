@@ -14,6 +14,7 @@ from ares.models import IST
 from ares.parsers import PARSERS
 
 ROOT = Path(__file__).resolve().parents[2]
+PRIVATE = ROOT / "data/private"
 
 
 @dataclass(frozen=True)
@@ -88,8 +89,11 @@ class Settings:
     startup_history: int = 100
     warm_strikes: tuple[int, ...] = ()
     trusted_senders: dict[int, frozenset[int]] = field(default_factory=dict)
+    provider_format_confirmed: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.provider_format_confirmed) is not bool:
+            raise ValueError("provider_format_confirmed must be a TOML boolean")
         if any(
             not math.isfinite(x) or x <= 0
             for x in (
@@ -177,8 +181,9 @@ def load_settings() -> Settings:
 
 def load_secrets() -> Secrets:
     values: dict[str, str] = {}
-    path = ROOT / ".env"
-    if path.is_file():
+    for path in (ROOT / ".env", PRIVATE / ".env"):
+        if not path.is_file():
+            continue
         for line in path.read_text(encoding="utf-8-sig").splitlines():
             if line.strip() and not line.lstrip().startswith("#"):
                 key, sep, value = line.partition("=")

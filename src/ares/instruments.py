@@ -34,7 +34,22 @@ class Instruments:
     def load(cls, path: Path) -> "Instruments":
         contracts = []
         with path.open(encoding="utf-8-sig", newline="") as stream:
-            for row in csv.DictReader(stream):
+            rows = csv.DictReader(stream)
+            required = {
+                "EXCH_ID",
+                "SEGMENT",
+                "INSTRUMENT",
+                "UNDERLYING_SYMBOL",
+                "SM_EXPIRY_DATE",
+                "SECURITY_ID",
+                "STRIKE_PRICE",
+                "OPTION_TYPE",
+                "LOT_SIZE",
+                "TICK_SIZE",
+            }
+            if not required.issubset(rows.fieldnames or []):
+                raise ValueError("Dhan detailed instrument master columns are missing")
+            for row in rows:
                 if (
                     row["EXCH_ID"],
                     row["SEGMENT"],
@@ -43,13 +58,16 @@ class Instruments:
                 ) != ("NSE", "D", "OPTIDX", "NIFTY"):
                     continue
                 raw_expiry = row["SM_EXPIRY_DATE"].split()[0].split("T")[0]
+                lot = Decimal(row["LOT_SIZE"])
+                if not lot.is_finite() or lot != lot.to_integral_value() or lot <= 0:
+                    raise ValueError("invalid NIFTY lot size")
                 contracts.append(
                     Contract(
                         row["SECURITY_ID"],
                         date.fromisoformat(raw_expiry),
                         Decimal(row["STRIKE_PRICE"]),
                         row["OPTION_TYPE"],
-                        int(row["LOT_SIZE"]),
+                        int(lot),
                         Decimal(row["TICK_SIZE"]) / 100,  # Dhan quotes ticks in paise.
                     )
                 )

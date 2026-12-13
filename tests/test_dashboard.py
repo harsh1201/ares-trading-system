@@ -16,6 +16,7 @@ def test_dashboard_render_and_pause(tmp_path: Path, monkeypatch) -> None:
     asyncio.run(replay_demo(engine))
     try:
         monkeypatch.setattr(config, "ROOT", tmp_path)
+        monkeypatch.setattr(config, "PRIVATE", tmp_path / "data/private")
         monkeypatch.setenv("ARES_DASHBOARD_DEMO", "1")
         app = AppTest.from_file(str(script)).run()
         assert not app.exception
