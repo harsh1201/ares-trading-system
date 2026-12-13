@@ -46,6 +46,10 @@ MONTHS = {
     )
 }
 PROVIDER_TIME = re.compile(r"(\d{2})-([A-Za-z]{3})-(\d{4}) (\d{2}):(\d{2}):(\d{2}) IST")
+PACKED_ENTRY_TIME = re.compile(
+    rf"(?P<time>{PROVIDER_TIME.pattern})[ \t]+📍[ \t]+Spot:[ \t]+(?P<spot>{NUMBER})"
+    r"[ \t]+⚡[ \t]+Trade:[ \t]+(?P<trade>[0-9]{1,8} (?:CE|PE))"
+)
 
 
 def provider_time(value: str | None) -> datetime | None:
@@ -94,6 +98,14 @@ def provisional(text: str) -> Event:
         match = FIELD.fullmatch(line)
         if not match or match["name"] in fields:
             return Event(Kind.UNSUPPORTED, "invalid or duplicate field")
+        if header["type"] == "SIGNAL DETECTED" and match["name"] == "Time":
+            if packed := PACKED_ENTRY_TIME.fullmatch(match["value"]):
+                if "Spot" in fields or "Trade" in fields:
+                    return Event(Kind.UNSUPPORTED, "invalid or duplicate field")
+                fields.update(
+                    Time=packed["time"], Spot=packed["spot"], Trade=packed["trade"]
+                )
+                continue
         fields[match["name"]] = match["value"]
     timestamp = provider_time(fields.get("Time"))
     base = Event(

@@ -271,6 +271,15 @@ def test_representative_fields_do_not_turn_model_booking_into_orders() -> None:
     )
 
 
+def test_entry_parses_packed_time_spot_and_trade() -> None:
+    ordinary = FIXTURES[0]
+    packed = ordinary.replace("\nSpot: ", " 📍 Spot: ").replace(
+        "\nTrade: ", " ⚡ Trade: "
+    )
+    assert provisional(packed) == provisional(ordinary)
+    assert provisional(packed + "\nTrade: 25050 CE").kind == Kind.UNSUPPORTED
+
+
 @pytest.mark.parametrize("lots", (1, 10))
 def test_shadow_lifecycle(tmp_path: Path, contract: Contract, lots: int) -> None:
     results, fills, timing = replay(

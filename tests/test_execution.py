@@ -173,20 +173,31 @@ def test_source_scoping_and_idless_ambiguity(engine: Engine) -> None:
     asyncio.run(engine.dispatch_once())
     assert (
         engine.ingest(message(2, fixture(EXIT).replace("#0803 ", "")))
-        == "full exit requested"
+        == "update missing explicit signal ID; informational only"
     )
     asyncio.run(engine.dispatch_once())
+    assert trade(engine, 1)["remaining"] == 25
     assert engine.ledger.trade(f"{second}/1")["remaining"] == 25
-    for index in (3, 4):
-        assert (
-            engine.ingest(message(index, fixture(ENTRY).replace("#0803 ", "")))
-            == "entry prepared"
-        )
-        asyncio.run(engine.dispatch_once())
+    open_trade(engine, 3, "8180")
     assert (
         engine.ingest(message(5, fixture(EXIT).replace("#0803 ", "")))
-        == "update has no unique active trade"
+        == "update missing explicit signal ID; informational only"
     )
+    assert close_trade(engine, 6, "unknown") == "update has no unique active trade"
+    opposite_bias = fixture(EXIT).replace("BULLISH", "BEARISH")
+    assert opposite_bias != fixture(EXIT)
+    assert (
+        engine.ingest(message(7, opposite_bias)) == "update has no unique active trade"
+    )
+    changed_id = replace(message(6, fixture(EXIT)), revision="edit", operation="edit")
+    assert engine.ingest(changed_id) == "update changed signal ID; informational only"
+    asyncio.run(engine.dispatch_once())
+    assert not engine.ledger.one("SELECT id FROM orders WHERE side='SELL'")
+    assert close_trade(engine, 8) == "full exit requested"
+    asyncio.run(engine.dispatch_once())
+    assert trade(engine, 1)["remaining"] == 0
+    assert trade(engine, 3)["remaining"] == 25
+    assert engine.ledger.trade(f"{second}/1")["remaining"] == 25
 
 
 def test_entry_expiry_required_and_stale_quote_never_fills(engine: Engine) -> None:

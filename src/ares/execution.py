@@ -28,7 +28,7 @@ from ares.models import (
 )
 from ares.parsers import PARSERS
 
-MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL})
+MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL, Kind.STOP})
 
 
 class Engine:
@@ -160,7 +160,7 @@ class Engine:
             and event.active_option_stop is not None
             and outcome == "provider update recorded"
         ):
-            self.check_option_exit(db.trade(trade)["security"], msg.received_ns)
+            self.check_option_exit(db.trade(trade)["security"], msg.received_ns, trade)
         if trade and outcome == "full exit requested":
             if db.trade(trade)["state"] == "CLOSED":
                 with db.db:
@@ -312,21 +312,26 @@ class Engine:
         return "entry prepared", key, db.intent(key, Side.BUY, quantity), validated
 
     def apply_update(self, msg: Message, event: Event) -> tuple[str, str | None]:
+        if not event.signal:
+            return "update missing explicit signal ID; informational only", None
         db = self.ledger
+        if db.one(
+            """SELECT 1 FROM messages WHERE source=? AND message=? AND revision<>?
+               AND json_type(event,'$.signal') IS NOT NULL
+               AND json_extract(event,'$.signal') IS NOT ? LIMIT 1""",
+            (msg.source, msg.message_id, msg.revision, event.signal),
+        ):
+            return "update changed signal ID; informational only", None
         day = msg.sent_at.astimezone(IST).date().isoformat()
         rows = db.all(
             f"""SELECT id FROM trades
-                WHERE source=? AND day=? AND state IN {ACTIVE}
-                AND ((? IS NULL AND strategy=? AND bias=?) OR
-                     (signal=? AND (? IS NULL OR strategy='' OR strategy=?)
-                               AND (? IS NULL OR bias='' OR bias=?)))
+                WHERE source=? AND day=? AND signal=? AND state IN {ACTIVE}
+                AND (? IS NULL OR strategy='' OR strategy=?)
+                AND (? IS NULL OR bias='' OR bias=?)
                 LIMIT 2""",
             (
                 msg.source,
                 day,
-                event.signal,
-                event.strategy,
-                event.bias,
                 event.signal,
                 event.strategy,
                 event.strategy,
@@ -472,7 +477,9 @@ class Engine:
         self.check_option_exit(security, quote.received_ns)
         self.wakeup.set()
 
-    def check_option_exit(self, security: str, received: int) -> None:
+    def check_option_exit(
+        self, security: str, received: int, trade: str | None = None
+    ) -> None:
         quote = self.quotes.get(security)
         if not self.market_connected or quote is None:
             return
@@ -480,8 +487,9 @@ class Engine:
         candidates = db.all(
             """SELECT id,option_sl,option_t1 FROM trades
                WHERE security=? AND mode='SHADOW' AND product='INTRADAY'
-               AND state='OPEN' AND option_sl IS NOT NULL AND close_all=0""",
-            (security,),
+               AND state='OPEN' AND option_sl IS NOT NULL AND close_all=0
+               AND (? IS NULL OR id=?)""",
+            (security, trade, trade),
         )
         for row in candidates:
             if quote.bid <= Decimal(row["option_sl"]):

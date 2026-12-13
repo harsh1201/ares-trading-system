@@ -288,3 +288,40 @@ def test_rejected_simulated_exit_preserves_ownership(
     assert row["exit_block"] and row["remaining"] == 65
     assert len(engine.ledger.all("SELECT id FROM orders WHERE side='SELL'")) == 1
     assert not engine.live_ready()
+
+
+def test_idless_updates_cannot_tighten_or_close_same_strategy_positions(
+    engine: Engine,
+) -> None:
+    signal = FIXTURES[0].replace(
+        "SIGNAL DETECTED\n", "SIGNAL DETECTED:\nMOMENTUM_TEST (BEARISH)\n"
+    )
+    engine.market_state(True)
+    book(engine, "95.95", "96.10")
+    assert ingest(engine, signal, 1) == "entry prepared"
+    asyncio.run(engine.dispatch_once())
+    ambiguous = "update missing explicit signal ID; informational only"
+    assert ingest(engine, FIXTURES[2].replace("#LAB-472 ", ""), 2) == ambiguous
+    assert engine.ledger.trade(TRADE)["option_sl"] == "75.25"
+
+    assert ingest(engine, signal.replace("LAB-472", "LAB-473"), 3) == "entry prepared"
+    asyncio.run(engine.dispatch_once())
+    second = f"{SOURCE}/3"
+    assert ingest(engine, FIXTURES[2].replace("#LAB-472 ", ""), 4) == ambiguous
+    assert ingest(engine, FIXTURES[-1].replace("#LAB-472 ", ""), 5) == ambiguous
+    for key in (TRADE, second):
+        row = engine.ledger.trade(key)
+        assert (row["option_sl"], row["remaining"], row["exit_trigger"]) == (
+            "75.25",
+            65,
+            None,
+        )
+    assert not engine.ledger.one("SELECT id FROM orders WHERE side='SELL'")
+
+    assert ingest(engine, FIXTURES[2], 6) == "provider update recorded"
+    asyncio.run(engine.dispatch_once())
+    assert engine.ledger.trade(TRADE)["exit_trigger"] == "option SL"
+    assert engine.ledger.trade(second)["remaining"] == 65
+    book(engine, "119.60", "119.70")
+    asyncio.run(engine.dispatch_once())
+    assert engine.ledger.trade(second)["exit_trigger"] == "option T1"
