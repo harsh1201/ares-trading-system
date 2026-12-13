@@ -280,6 +280,53 @@ def test_entry_parses_packed_time_spot_and_trade() -> None:
     assert provisional(packed + "\nTrade: 25050 CE").kind == Kind.UNSUPPORTED
 
 
+@pytest.mark.parametrize(
+    ("action", "kind"),
+    [
+        ("Initial option-premium SL hit. Trade Closed (Score: 6).", Kind.EXIT),
+        (
+            "Trailing Stop Loss Hit at Entry. Remaining 35% Closed (Score: 6 retained).",
+            Kind.EXIT,
+        ),
+        (
+            "Trailing Stop Loss Hit at Entry. Remaining 120% Closed (Score: 6 retained).",
+            Kind.UNSUPPORTED,
+        ),
+    ],
+)
+def test_observed_closure_formats_keep_estimates_as_metadata(
+    action: str, kind: Kind
+) -> None:
+    raw = re.sub(r"(?m)^Action: .+$", f"Action: {action}", FIXTURES[-1])
+    raw = re.sub(
+        r"(?m)^Estimated Trade PnL: .+$",
+        "Estimated Trade PnL: ₹-765.25 (reference accounting; 9 lots). "
+        "Spot break-even does not guarantee option break-even.",
+        raw,
+    )
+    event = provisional(raw)
+    assert (event.kind, event.signal, event.units) == (kind, "LAB-472", None)
+    assert (event.estimated_trade_pnl, event.estimated_reference_lots) == (
+        D("-765.25"),
+        9,
+    )
+
+
+def test_t2_reached_status_remains_informational() -> None:
+    raw = FIXTURES[3].replace("Status: T1_HIT", "Status: T2_REACHED")
+    event = provisional(raw)
+    assert (event.kind, event.status, event.provider_status) == (
+        Kind.INFO,
+        "T2_HIT",
+        "T2_REACHED",
+    )
+    assert event.units is None
+    assert (
+        provisional(raw.replace("Target 2 Reached!", "Target 1 Reached!")).kind
+        == Kind.UNSUPPORTED
+    )
+
+
 @pytest.mark.parametrize("lots", (1, 10))
 def test_shadow_lifecycle(tmp_path: Path, contract: Contract, lots: int) -> None:
     results, fills, timing = replay(

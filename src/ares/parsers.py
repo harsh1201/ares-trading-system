@@ -24,7 +24,8 @@ OPTION_ENTRY = re.compile(rf"₹\s*({NUMBER})(?:\s*\(LTP:\s*₹\s*({NUMBER})\))?
 OPTION_TARGETS = re.compile(rf"T1=₹\s*({NUMBER})\s*\|\s*T2=₹\s*({NUMBER})")
 ESTIMATED_EXIT = re.compile(rf"₹\s*({NUMBER})(?:\s*\(₹\s*([+-]?{NUMBER})\s*/\s*lot\))?")
 ESTIMATED_PNL = re.compile(
-    rf"₹\s*([+-]?{NUMBER})(?:\s*\(reference accounting:\s*([1-9][0-9]{{0,7}}) lots?\))?\.?"
+    rf"₹\s*([+-]?{NUMBER})(?:\s*\(reference accounting[:;]\s*([1-9][0-9]{{0,7}}) lots?\))?"
+    r"(?:\.(?: Spot break-even does not guarantee option break-even\.)?)?"
 )
 TRADE = re.compile(r"([0-9]{1,8})\s+(CE|PE)")
 PARTIAL = re.compile(r"Partial Exit: ([1-9][0-9]{0,7}) units\.?", re.I)
@@ -37,6 +38,14 @@ MODEL_BOOKED = re.compile(r"\b([1-9][0-9]{0,2})% model-booked\b", re.I)
 MODEL_RUNNER = re.compile(r"\b([1-9][0-9]{0,2})% Runner active\b", re.I)
 RUNNER_CLOSED = re.compile(
     r"Option Stop Loss Hit\. Final ([1-9][0-9]{0,2})% Runner Closed(?: \(Score: [0-9]+ retained\))?\.",
+    re.I,
+)
+INITIAL_OPTION_STOP_CLOSED = re.compile(
+    r"Initial option-premium SL hit\. Trade Closed \(Score: [0-9]+\)\.", re.I
+)
+TRAILING_AT_ENTRY_CLOSED = re.compile(
+    r"Trailing Stop Loss Hit at Entry\. Remaining ([1-9][0-9]{0,2})% Closed"
+    r" \(Score: [0-9]+ retained\)\.",
     re.I,
 )
 MONTHS = {
@@ -180,16 +189,22 @@ def update(fields: dict[str, str], base: Event) -> Event:
         if estimated_pnl and estimated_pnl[2]
         else None,
     )
-    runner = RUNNER_CLOSED.fullmatch(action)
+    runner = RUNNER_CLOSED.fullmatch(action) or TRAILING_AT_ENTRY_CLOSED.fullmatch(
+        action
+    )
     if status == "CLOSED" and (
-        action.casefold() in CLOSED or (runner and int(runner[1]) <= 100)
+        action.casefold() in CLOSED
+        or INITIAL_OPTION_STOP_CLOSED.fullmatch(action)
+        or (runner and int(runner[1]) <= 100)
     ):
         return replace(base, kind=Kind.EXIT)
     partial = PARTIAL.fullmatch(action)
     if status == "PARTIAL_EXIT" and partial:
         return replace(base, kind=Kind.PARTIAL, units=int(partial[1]))
-    if status in INFO and action:
-        target = TARGET_ACTION.match(action)
+    target = TARGET_ACTION.match(action)
+    if (status in INFO and action) or (
+        status == "T2_REACHED" and target and target[1] == "2"
+    ):
         if target:
             booked = MODEL_BOOKED.search(action)
             running = MODEL_RUNNER.search(action)
