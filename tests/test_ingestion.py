@@ -94,7 +94,37 @@ def test_recovered_authenticated_close_survives_prior_audit_and_pause(
         assert engine.ledger.trade(TRADE)["remaining"] > 0
         engine.paused = True
         engine.capture_only = True
-        close = replay_message(FIXTURES[-1], 10, NOW, historical=True)
+        observed = NOW + timedelta(seconds=engine.settings.max_age + 120)
+        sent = NOW + timedelta(seconds=2)
+        stale_push = replay_message(FIXTURES[-1], 6, sent, observed=observed)
+        assert engine.ingest(stale_push) == "stale mutation update; operator review"
+        too_early = replay_message(
+            FIXTURES[-1],
+            7,
+            NOW - timedelta(seconds=1),
+            observed=observed,
+            historical=True,
+        )
+        assert (
+            engine.ingest(replace(too_early, recovered=True)) == "update precedes entry"
+        )
+        future = replay_message(
+            FIXTURES[-1],
+            8,
+            observed + timedelta(seconds=2),
+            observed=observed,
+            historical=True,
+        )
+        assert (
+            engine.ingest(replace(future, recovered=True))
+            == "stale mutation update; operator review"
+        )
+        close = replay_message(
+            FIXTURES[-1], 10, sent, observed=observed, historical=True
+        )
+        assert engine.ingest(
+            replace(close, message_id=9, recovered=True, sender=97)
+        ) == ("historical; audit only")
         assert engine.ingest(close) == "historical; audit only"
         recovered = replace(close, recovered=True)
         assert engine.ingest(recovered) == "full exit requested"

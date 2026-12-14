@@ -52,6 +52,7 @@ ENTRY_LIMIT_AT_TARGET = "entry limit reaches or exceeds option T1"
 CANCEL_RETRY_SECONDS = 10
 MAX_CANCEL_ATTEMPTS = 3
 MAX_EXIT_RETRIES = 2
+MAX_T1_ATTEMPTS = 3
 NATIVE_EXIT_BLOCKED = (
     "Native exit requested. Protected early exit is not verified. "
     "Existing protective legs remain in place; review the owned Super Order in Dhan."
@@ -184,12 +185,7 @@ class Engine:
             elif self.native and self.native_authorized:
                 provider_age = self.settings.native_provider_max_age
         with db.db:
-            recovered_close = (
-                msg.recovered
-                and event.kind == Kind.EXIT
-                and event.signal is not None
-                and self.trusted(msg)
-            )
+            recovered_close = self.authenticated_recovered_close(msg, event)
             record = db.message(msg, event)
             if record is None and recovered_close:
                 prior = db.one(
@@ -514,11 +510,13 @@ class Engine:
                 event.bias,
             ),
         )
-        if (
-            event.kind in MUTATIONS
-            and not -1
-            <= (msg.observed_at - msg.sent_at).total_seconds()
-            <= self.settings.max_age
+        age = (msg.observed_at - msg.sent_at).total_seconds()
+        if event.kind in MUTATIONS and (
+            age < -1
+            or (
+                age > self.settings.max_age
+                and not self.authenticated_recovered_close(msg, event)
+            )
         ):
             return "stale mutation update; operator review", rows[0]["id"] if len(
                 rows
@@ -687,8 +685,11 @@ class Engine:
                 continue
             with db.db:
                 if trigger == "option T1" and row["t1_quantity"] is not None:
+                    if row["t1_attempts"] >= MAX_T1_ATTEMPTS:
+                        continue
                     db.write(
-                        "UPDATE trades SET exit_target=?,state='EXIT' WHERE id=?",
+                        """UPDATE trades SET exit_target=?,state='EXIT',
+                           t1_attempts=t1_attempts+1 WHERE id=?""",
                         (row["t1_quantity"], row["id"]),
                     )
                 else:
@@ -823,6 +824,14 @@ class Engine:
         return (
             msg.sender is not None
             and msg.sender in self.settings.trusted_senders.get(msg.source, frozenset())
+        )
+
+    def authenticated_recovered_close(self, msg: Message, event: Event) -> bool:
+        return (
+            msg.recovered
+            and event.kind == Kind.EXIT
+            and event.signal is not None
+            and self.trusted(msg)
         )
 
     def account_fresh(self) -> bool:
@@ -1390,14 +1399,13 @@ class Engine:
                         ) * tick
                         runner_stop = str(stop)
                     db.write(
-                        """UPDATE trades SET exit_target=0,runner_stop=?,exit_block=?,
+                        """UPDATE trades SET exit_target=0,runner_stop=?,exit_block=?,t1_attempts=?,
                            note=? WHERE id=?""",
                         (
                             runner_stop,
                             int(status == "REJECTED"),
-                            ""
-                            if total
-                            else "T1 unfilled; restoring protection before another eligible target",
+                            0 if total else row["t1_attempts"],
+                            "" if total else "T1 unfilled; restoring protection",
                             trade,
                         ),
                     )
@@ -1532,7 +1540,7 @@ class Engine:
                         SELECT 1 FROM orders o WHERE o.trade=t.id
                         AND o.id=(SELECT x.id FROM orders x WHERE x.trade=t.id ORDER BY x.rowid DESC LIMIT 1)
                         AND o.trigger_price IS NOT NULL
-                        AND NOT (o.status='CANCELLED' AND o.cancel_sent=1 AND t.exit_block=0))""",
+                        AND NOT (o.status='CANCELLED' AND o.cancel_sent>0 AND t.exit_block=0))""",
                 (datetime.now(IST).date().isoformat(),),
             )
             for row in rows:
@@ -1600,8 +1608,8 @@ class Engine:
                             self.wakeup.set()
                         if reason == "T1 book lost before tranche dispatch":
                             db.write(
-                                "UPDATE trades SET exit_target=0 WHERE id=?",
-                                (order["trade"],),
+                                "UPDATE trades SET exit_target=0,note=? WHERE id=?",
+                                (reason, order["trade"]),
                             )
                             self.exit_receipts.pop(order["trade"], None)
                             self.wakeup.set()

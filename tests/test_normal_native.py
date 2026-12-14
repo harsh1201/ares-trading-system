@@ -69,6 +69,8 @@ class OrderBook:
                 ) or (self.scenario == "partial_t1" and identifier == "3"):
                     self.fill(identifier, 20 if self.scenario == "partial_t1" else 65)
                     self.orders[identifier]["orderStatus"] = "CANCELLED"
+                elif self.scenario == "t1_zero_fill":
+                    self.orders[identifier]["orderStatus"] = "CANCELLED"
                 else:
                     self.fill(identifier, row["quantity"])
             if self.scenario == "stop_ack" and row["orderType"] == "STOP_LOSS":
@@ -78,10 +80,12 @@ class OrderBook:
             identifier = endpoint.removeprefix("orders/")
             row = self.orders[identifier]
             self.mutations.append(("DELETE", identifier))
-            if (
-                self.scenario == "cancel_lost"
-                and self.mutations.count(("DELETE", identifier)) == 1
-            ):
+            failed_cancels = {
+                "cancel_lost": 1,
+                "t1_book_lost_retry_2": 1,
+                "t1_book_lost_retry_3": 2,
+            }.get(self.scenario, 0)
+            if self.mutations.count(("DELETE", identifier)) <= failed_cancels:
                 raise httpx.ConnectTimeout(
                     "cancel never reached broker", request=request
                 )
@@ -188,6 +192,10 @@ class OrderBook:
         ("partial_entry_t1", 3),
         ("supersede_t1", 2),
         ("t1_book_lost", 2),
+        ("t1_book_lost_retry_2", 2),
+        ("t1_book_lost_retry_3", 2),
+        ("t1_oscillating_book", 2),
+        ("t1_zero_fill", 2),
         ("cancel_lost", 2),
         ("ioc_retry", 2),
         ("entry_restart", 2),
@@ -363,12 +371,52 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 assert engine.ledger.active()[0]["status"] == "OPEN"
                 assert remote.mutations == [("POST", "1"), ("POST", "2")]
 
+            if scenario in {"t1_oscillating_book", "t1_zero_fill"}:
+                for attempt in range(1, 4):
+                    stop_id = str(len(remote.orders))
+                    book(engine, "119.60", "119.70")
+                    await engine.reconcile_once()
+                    assert remote.mutations[-1] == ("DELETE", stop_id)
+                    await engine.reconcile_once()
+                    if scenario == "t1_oscillating_book":
+                        book(engine, "118.80", "118.90")
+                    await engine.dispatch_once()
+                    await engine.reconcile_once()
+                    await engine.dispatch_once()
+                    replacement = remote.orders[str(len(remote.orders))]
+                    assert replacement["orderType"] == "STOP_LOSS"
+                    assert replacement["triggerPrice"] == 75.25
+                    assert replacement["quantity"] == units
+                    assert engine.ledger.trade(TRADE)["t1_attempts"] == attempt
+                    assert engine.ledger.trade(TRADE)["sold"] == 0
+                    await engine.reconcile_once()
+
+                engine.ledger.db.close()
+                engine = open_engine()
+                await engine.reconcile_once()
+                mutations = remote.mutations.copy()
+                for bid, ask in [("119.60", "119.70"), ("118.80", "118.90")] * 2:
+                    book(engine, bid, ask)
+                    await engine.reconcile_once()
+                    await engine.dispatch_once()
+                assert remote.mutations == mutations
+                remote.scenario = "emergency"
+                engine.emergency()
+                await engine.reconcile_once()
+                await engine.reconcile_once()
+                await engine.dispatch_once()
+                await engine.reconcile_once()
+                assert engine.ledger.trade(TRADE)["remaining"] == 0
+                return
+
             if scenario in {
                 "ladder",
                 "partial_entry_t1",
                 "partial_t1",
                 "supersede_t1",
                 "t1_book_lost",
+                "t1_book_lost_retry_2",
+                "t1_book_lost_retry_3",
             }:
                 trade = engine.ledger.trade(TRADE)
                 first = (
@@ -381,6 +429,13 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 book(engine, "119.60", "119.70")
                 await engine.reconcile_once()
                 assert remote.mutations[-1] == ("DELETE", "2")
+                if scenario.startswith("t1_book_lost_retry"):
+                    attempts = int(scenario[-1])
+                    for _ in range(attempts - 1):
+                        assert remote.orders["2"]["orderStatus"] == "PENDING"
+                        SessionClock.current += timedelta(seconds=11)
+                        await engine.reconcile_once()
+                    assert remote.mutations.count(("DELETE", "2")) == attempts
                 await engine.dispatch_once()
                 assert (
                     "3" not in remote.orders
@@ -388,10 +443,23 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 await engine.reconcile_once()
                 if scenario == "supersede_t1":
                     engine.emergency()
-                if scenario == "t1_book_lost":
+                if scenario.startswith("t1_book_lost"):
                     book(engine, "118.80", "118.90")
-                    await engine.dispatch_once()
-                    assert "3" not in remote.orders
+                    if scenario == "t1_book_lost":
+                        await engine.dispatch_once()
+                        assert "3" not in remote.orders
+                    else:
+                        stop = engine.ledger.one(
+                            "SELECT status,cancel_sent FROM orders WHERE broker_id='2'"
+                        )
+                        assert stop is not None
+                        assert tuple(stop) == ("CANCELLED", int(scenario[-1]))
+                        # Recover a withdrawn T1 reservation with no sell intent.
+                        with engine.ledger.db:
+                            engine.ledger.write(
+                                "UPDATE trades SET exit_target=0 WHERE id=?", (TRADE,)
+                            )
+                            engine.ledger.finalize(TRADE)
                     await engine.dispatch_once()
                     assert remote.orders["3"]["orderType"] == "STOP_LOSS"
                     assert remote.orders["3"]["triggerPrice"] == 75.25

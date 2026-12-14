@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS trades (
     normal_order INTEGER NOT NULL DEFAULT 0,
     option_t2 TEXT, t1_quantity INTEGER, runner_stop TEXT,
     exit_retry_at TEXT, exit_retries INTEGER NOT NULL DEFAULT 0, unprotected_since TEXT,
+    t1_attempts INTEGER NOT NULL DEFAULT 0,
     UNIQUE(source, message), UNIQUE(source, signal, day)
 );
 CREATE INDEX IF NOT EXISTS trades_state ON trades(state);
@@ -155,6 +156,10 @@ class Ledger:
         if "exit_retries" not in trade_columns:
             self.write(
                 "ALTER TABLE trades ADD COLUMN exit_retries INTEGER NOT NULL DEFAULT 0"
+            )
+        if "t1_attempts" not in trade_columns:
+            self.write(
+                "ALTER TABLE trades ADD COLUMN t1_attempts INTEGER NOT NULL DEFAULT 0"
             )
         order_columns = {row["name"] for row in self.all("PRAGMA table_info(orders)")}
         if "cancel_requested_at" not in order_columns:
