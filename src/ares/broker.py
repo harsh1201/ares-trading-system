@@ -260,11 +260,16 @@ class Dhan:
                 "Dhan has not confirmed API orders are allowed from this source"
             )
         try:
-            source = ip_address(result["detectedIP"])
+            detected = result["detectedIP"]
+            if not isinstance(detected, str):
+                raise ValueError
+            source = ip_address(detected.strip())
             registered = {
-                ip_address(value)
+                ip_address(value.strip())
                 for key in ("primaryIP", "secondaryIP")
-                if isinstance(value := result.get(key), str) and value
+                if isinstance(value := result.get(key), str)
+                and value.strip()
+                and not (key == "secondaryIP" and value.strip().casefold() == "na")
             }
         except (KeyError, TypeError, ValueError):
             raise BrokerError(

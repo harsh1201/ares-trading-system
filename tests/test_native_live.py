@@ -362,16 +362,19 @@ def test_read_only_and_mismatched_account_cannot_mutate() -> None:
 
 
 @pytest.mark.parametrize(
-    ("allowed", "detected", "passes"),
+    ("allowed", "detected", "secondary", "passes"),
     [
-        (True, "2001:db8::1", True),
-        (True, "2001:db8::2", False),
-        (False, "2001:db8::1", False),
-        (None, "2001:db8::1", False),
+        (True, "2001:db8::1", None, True),
+        (True, "2001:db8::1", "NA", True),
+        (True, "2001:db8::2", "2001:db8::2", True),
+        (True, "2001:db8::2", "NA", False),
+        (True, "2001:db8::1", "invalid-ip", False),
+        (False, "2001:db8::1", "NA", False),
+        (None, "2001:db8::1", "NA", False),
     ],
 )
 def test_order_access_requires_broker_verdict_and_ip_match(
-    allowed: bool | None, detected: str, passes: bool
+    allowed: bool | None, detected: str, secondary: str | None, passes: bool
 ) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET" and request.url.path == "/v2/ip/getIP"
@@ -380,6 +383,7 @@ def test_order_access_requires_broker_verdict_and_ip_match(
             json={
                 "detectedIP": detected,
                 "primaryIP": "2001:0db8::1",
+                "secondaryIP": secondary,
                 "ordersAllowed": allowed,
             },
         )
