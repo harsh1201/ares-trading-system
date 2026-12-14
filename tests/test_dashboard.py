@@ -118,7 +118,7 @@ def test_account_mode_pending_entry_and_exit_evidence(
         assert "No active runtime configuration." in body
         assert "Staged LIVE configuration" in [item.value for item in app.subheader]
         assert "No native Super Orders recorded." in [item.value for item in app.info]
-        assert "Dhan Super Order" in body
+        assert "Dhan normal orders" in body
         assert "Terminal" not in body
         assert "Collector offline" in body and "Runtime mode · LIVE" not in body
         assert "Startup request · LIVE at 08:30 IST weekdays" in body
@@ -131,7 +131,10 @@ def test_account_mode_pending_entry_and_exit_evidence(
             if not item.proto.body.startswith("<style>")
         )
         captions = " ".join(item.value for item in app.caption)
-        assert "Verify protected early exit and 15:10 IST square-off" in captions
+        assert (
+            "Verify normal-order SL-LIMIT, early exit and 15:10 IST square-off"
+            in captions
+        )
         assert "source IP" not in captions
         app.selectbox[0].set_value("Original SHADOW").run()
         assert not app.exception
@@ -162,7 +165,7 @@ def test_account_mode_pending_entry_and_exit_evidence(
         assert not app.exception
         body = " ".join(item.proto.body for item in app.get("html"))
         assert "0/1 required contracts have fresh quotes." in body
-        assert "Simulated orders" in body and "Dhan Super Order" in body
+        assert "Simulated orders" in body and "Dhan normal orders" in body
         assert "Active configuration · SHADOW" in [item.value for item in app.subheader]
         assert "Queued" in body and "Flat confirmed" not in body
         captions = " ".join(item.value for item in app.caption)

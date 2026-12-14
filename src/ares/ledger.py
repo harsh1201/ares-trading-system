@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS trades (
     exit_block INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'ENTRY',
     note TEXT NOT NULL DEFAULT '', last_stop TEXT,
     option_sl TEXT, option_t1 TEXT, exit_trigger TEXT,
+    normal_order INTEGER NOT NULL DEFAULT 0,
     UNIQUE(source, message), UNIQUE(source, signal, day)
 );
 CREATE INDEX IF NOT EXISTS trades_state ON trades(state);
@@ -37,7 +38,7 @@ CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY, trade TEXT NOT NULL REFERENCES trades(id), side TEXT NOT NULL,
     quantity INTEGER NOT NULL, price TEXT, status TEXT NOT NULL DEFAULT 'PREPARED',
     broker_id TEXT UNIQUE, broker_status TEXT, cancel_sent INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT ''
+    created_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', trigger_price TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_pending_order ON orders(trade)
     WHERE status IN ('PREPARED','SENDING','OPEN','UNCERTAIN');
@@ -134,6 +135,14 @@ class Ledger:
         for column in ("option_sl", "option_t1", "exit_trigger"):
             if column not in trade_columns:
                 self.write(f"ALTER TABLE trades ADD COLUMN {column} TEXT")
+        if "normal_order" not in trade_columns:
+            self.write(
+                "ALTER TABLE trades ADD COLUMN normal_order INTEGER NOT NULL DEFAULT 0"
+            )
+        if "trigger_price" not in {
+            row["name"] for row in self.all("PRAGMA table_info(orders)")
+        }:
+            self.write("ALTER TABLE orders ADD COLUMN trigger_price TEXT")
         self.write("CREATE INDEX IF NOT EXISTS latency_session ON latency(observed_at)")
 
     def write(self, statement: str, values: tuple = ()) -> sqlite3.Cursor:
@@ -191,11 +200,13 @@ class Ledger:
                 (utc(),),
             )
 
-    def intent(self, trade: str, side: Side, quantity: int) -> str:
+    def intent(
+        self, trade: str, side: Side, quantity: int, trigger: str | None = None
+    ) -> str:
         key = "ares" + uuid4().hex[:20]
         self.write(
-            "INSERT INTO orders(id,trade,side,quantity,created_at) VALUES (?,?,?,?,?)",
-            (key, trade, side, quantity, utc()),
+            "INSERT INTO orders(id,trade,side,quantity,created_at,trigger_price) VALUES (?,?,?,?,?,?)",
+            (key, trade, side, quantity, utc(), trigger),
         )
         return key
 
@@ -229,7 +240,7 @@ class Ledger:
 
     def active(self) -> list[sqlite3.Row]:
         return self.all(
-            f"""SELECT o.*, tr.mode, tr.security, tr.product, tr.close_all
+            f"""SELECT o.*, tr.mode, tr.security, tr.product, tr.close_all, tr.normal_order
                 FROM orders o JOIN trades tr ON tr.id=o.trade WHERE o.status IN {PENDING}
                 ORDER BY (o.side='BUY' AND tr.close_all=0), o.rowid"""
         )

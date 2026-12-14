@@ -524,7 +524,7 @@ def config_rows(
         (
             "Order mechanism",
             (
-                "Dhan Super Order"
+                "Dhan normal orders · broker SL-LIMIT"
                 if mode == "LIVE" and policy.independent_exit
                 else "Dhan order"
                 if mode == "LIVE"
@@ -1660,8 +1660,8 @@ def monitor() -> None:
             if native_view:
                 if settings is None or settings.live is None:
                     live_blocker = "LIVE locked · MOM LIVE configuration unavailable."
-                elif not settings.native_live_verified:
-                    live_blocker = "LIVE locked · Verify protected early exit and 15:10 IST square-off."
+                elif not settings.normal_live_verified:
+                    live_blocker = "LIVE locked · Verify normal-order SL-LIMIT, early exit and 15:10 IST square-off."
                 elif not online:
                     live_blocker = (
                         "LIVE readiness pending · Runtime checks run at startup."

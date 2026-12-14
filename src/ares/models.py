@@ -108,6 +108,8 @@ class Ticket:
     quantity: int
     price: Decimal
     product: str
+    trigger: Decimal | None = None
+    ioc: bool = False
 
 
 @dataclass(frozen=True)

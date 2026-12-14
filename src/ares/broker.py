@@ -109,13 +109,15 @@ class Dhan:
                 "transactionType": ticket.side,
                 "exchangeSegment": SEGMENT,
                 "productType": ticket.product,
-                "orderType": "LIMIT",
-                "validity": "DAY",
+                "orderType": "STOP_LOSS" if ticket.trigger is not None else "LIMIT",
+                "validity": "IOC" if ticket.ioc else "DAY",
                 "securityId": ticket.security_id,
                 "quantity": ticket.quantity,
                 "disclosedQuantity": 0,
                 "price": float(ticket.price),
-                "triggerPrice": 0,
+                "triggerPrice": float(ticket.trigger)
+                if ticket.trigger is not None
+                else 0,
                 "afterMarketOrder": False,
             },
             before=before,
@@ -140,6 +142,14 @@ class Dhan:
                 or data["exchangeSegment"] != SEGMENT
                 or data["productType"] != ticket.product
                 or int(data["quantity"]) != ticket.quantity
+                or (
+                    ticket.trigger is not None
+                    and (
+                        data["orderType"] != "STOP_LOSS"
+                        or Decimal(str(data["triggerPrice"])) != ticket.trigger
+                        or Decimal(str(data["price"])) != ticket.price
+                    )
+                )
                 or status not in TERMINAL | PENDING
             ):
                 raise ValueError

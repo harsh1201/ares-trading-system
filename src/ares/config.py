@@ -127,6 +127,7 @@ class Settings:
     shadow_provider_max_age: int | None = None
     native_live_account: str = ""
     native_live_verified: bool = False
+    normal_live_verified: bool = False
     native_startup_live: bool = False
     native_provider_max_age: int | None = None
 
@@ -145,6 +146,7 @@ class Settings:
             raise ValueError("entry_buffer_inr is available only in SHADOW")
         if (
             type(self.native_live_verified) is not bool
+            or type(self.normal_live_verified) is not bool
             or type(self.native_startup_live) is not bool
             or not isinstance(self.native_live_account, str)
             or (self.native_live_account and not self.native_live_account.isascii())
@@ -165,9 +167,13 @@ class Settings:
             )
         ):
             raise ValueError(
-                "managed LIVE requires a scoped native Super Order account and a dated policy"
+                "managed LIVE requires a scoped native Dhan account and a dated policy"
             )
-        if (self.native_live_verified or self.native_startup_live) and not (
+        if (
+            self.native_live_verified
+            or self.normal_live_verified
+            or self.native_startup_live
+        ) and not (
             self.native_live_account and self.live and self.live.independent_exit
         ):
             raise ValueError(

@@ -259,7 +259,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
         settings = load_settings(native=native_live)
         if native_live and not (
             connected
-            and settings.native_live_verified
+            and settings.normal_live_verified
             and settings.live
             and settings.live.independent_exit
             and secrets.control
@@ -362,6 +362,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
             capture_only=bool(capture_reason),
             lock_shadow_expiry=connected,
             native=native,
+            normal_native=native_live,
         )
     db = engine.ledger
     try:

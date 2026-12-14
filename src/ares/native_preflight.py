@@ -16,8 +16,10 @@ async def preflight() -> list[str]:
     secrets = load_secrets(native=True)
     policy = settings.live
     blockers: list[str] = []
-    if not policy or not settings.native_live_verified:
-        blockers.append("Protected native LIVE deployment has not been verified.")
+    if not policy or not settings.normal_live_verified:
+        blockers.append(
+            "Normal-order LIVE deployment and its protection lifecycle have not been verified."
+        )
     if not settings.native_startup_live:
         blockers.append(
             "LIVE startup has not been explicitly requested in the native profile."
