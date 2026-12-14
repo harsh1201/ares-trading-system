@@ -16,9 +16,9 @@ async def preflight() -> list[str]:
     secrets = load_secrets(native=True)
     policy = settings.live
     blockers: list[str] = []
-    if not policy or not settings.normal_live_verified:
+    if not policy or not settings.normal_live_authorized:
         blockers.append(
-            "Normal-order LIVE deployment and its protection lifecycle have not been verified."
+            "Normal-order LIVE requires explicit authorization for the configured session."
         )
     if not settings.native_startup_live:
         blockers.append(

@@ -134,8 +134,8 @@ function New-AresTaskAction([string]$Startup, [string]$Shell, [bool]$UseNative, 
 }
 
 function Assert-NativeProfile {
-    Invoke-AresTool (Get-AresGuiPython) @('-c', "from ares.config import load_secrets,load_settings; s=load_settings(native=True); c=load_secrets(native=True); raise SystemExit(0 if s.normal_live_verified and s.native_live_account and s.native_live_account == c.dhan_id and c.dhan_token and c.control else 1)")
-    if ($LASTEXITCODE) { throw 'Native ARES profile has no verified account configuration.' }
+    Invoke-AresTool (Get-AresGuiPython) @('-c', "from ares.config import load_secrets,load_settings; s=load_settings(native=True); c=load_secrets(native=True); raise SystemExit(0 if s.normal_live_authorized and s.native_live_account and s.native_live_account == c.dhan_id and c.dhan_token and c.control else 1)")
+    if ($LASTEXITCODE) { throw 'Native ARES profile is not authorized or its account configuration is incomplete.' }
 }
 
 function Stop-AresCollector($State) {

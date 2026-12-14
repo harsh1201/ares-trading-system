@@ -259,7 +259,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
         settings = load_settings(native=native_live)
         if native_live and not (
             connected
-            and settings.normal_live_verified
+            and settings.normal_live_authorized
             and settings.live
             and settings.live.independent_exit
             and secrets.control
@@ -267,7 +267,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
             and secrets.dhan_id == settings.native_live_account
         ):
             raise ValueError(
-                "native LIVE requires explicit verification of its scoped Dhan account"
+                "native LIVE requires authorization and its configured scoped Dhan account"
             )
         shadow_ledger = ROOT / "data/ares.sqlite3"
         if native_live and shadow_ledger.is_file():

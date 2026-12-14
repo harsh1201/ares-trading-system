@@ -125,6 +125,7 @@ class Snapshot:
     status: str
     fills: tuple[Fill, ...] = ()
     observed_ns: int = 0
+    note: str = ""
 
 
 def elapsed_ms(start: int, end: int | None = None) -> float:

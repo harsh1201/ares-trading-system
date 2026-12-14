@@ -128,6 +128,7 @@ class Settings:
     native_live_account: str = ""
     native_live_verified: bool = False
     normal_live_verified: bool = False
+    normal_live_validation_day: date | None = None
     native_startup_live: bool = False
     native_provider_max_age: int | None = None
 
@@ -172,12 +173,21 @@ class Settings:
         if (
             self.native_live_verified
             or self.normal_live_verified
+            or self.normal_live_validation_day is not None
             or self.native_startup_live
         ) and not (
             self.native_live_account and self.live and self.live.independent_exit
         ):
             raise ValueError(
                 "native LIVE verification or startup intent requires a managed native account policy"
+            )
+        if self.normal_live_validation_day is not None and (
+            type(self.normal_live_validation_day) is not date
+            or self.live is None
+            or self.normal_live_validation_day != self.live.session_day
+        ):
+            raise ValueError(
+                "normal LIVE validation requires the exact configured session date"
             )
         if self.native_provider_max_age is not None and not (
             type(self.native_provider_max_age) is int
@@ -221,6 +231,10 @@ class Settings:
             for key, senders in self.trusted_senders.items()
         ):
             raise ValueError("invalid trusted sender configuration")
+
+    @property
+    def normal_live_authorized(self) -> bool:
+        return self.normal_live_verified or self.normal_live_validation_day is not None
 
 
 @dataclass(frozen=True)

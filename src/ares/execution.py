@@ -105,9 +105,9 @@ class Engine:
         self.exit_receipts: dict[str, int] = {}
 
     @property
-    def native_verified(self) -> bool:
+    def native_authorized(self) -> bool:
         return (
-            self.settings.normal_live_verified
+            self.settings.normal_live_authorized
             if self.normal_native
             else self.settings.native_live_verified
         )
@@ -175,7 +175,7 @@ class Engine:
         if event.kind == Kind.ENTRY:
             if self.mode == Mode.SHADOW:
                 provider_age = self.settings.shadow_provider_max_age
-            elif self.native and self.native_verified:
+            elif self.native and self.native_authorized:
                 provider_age = self.settings.native_provider_max_age
         with db.db:
             record = db.message(msg, event)
@@ -287,7 +287,10 @@ class Engine:
         elif self.paused:
             reason = "new entries paused"
         elif self.startup_live_pending:
+            blocker = self.live_entry_block(now)
             reason = "LIVE startup requested; waiting for runtime safety checks"
+            if self.normal_native and blocker:
+                reason = f"LIVE startup pending: {blocker}"
         elif policy and policy.independent_exit:
             reason = self.managed_entry_block()
             if (
@@ -358,6 +361,18 @@ class Engine:
             ),
         ):
             reason = "closure already observed before entry delivery"
+        elif self.normal_native and self.mode == Mode.LIVE:
+            # Existing contracts share a subscription and have no per-trade cap.
+            subscriptions = db.one(
+                f"""SELECT count(DISTINCT security) AS active FROM trades
+                    WHERE state IN {ACTIVE} AND mode IN ('SHADOW','LIVE') AND security<>?""",
+                (contract.security_id,),
+            )
+            if (
+                subscriptions is not None
+                and subscriptions["active"] >= self.settings.quote_batch
+            ):
+                reason = "market-data subscription capacity reached for a new contract"
         elif db.one(
             f"SELECT id FROM trades WHERE state IN {ACTIVE} LIMIT 1 OFFSET ?",
             (self.settings.max_active - 1,),
@@ -518,6 +533,8 @@ class Engine:
     def managed_entry_block(self) -> str:
         if not self.market_connected:
             return "market stream unavailable; entry blocked"
+        if self.normal_native and self.mode == Mode.LIVE:
+            return ""
         for row in self.ledger.all(
             """SELECT security,exit_block FROM ownership
                WHERE mode='SHADOW' AND option_sl IS NOT NULL AND remaining>0"""
@@ -663,7 +680,7 @@ class Engine:
                 not policy.independent_exit
                 or (
                     self.native is not None
-                    and self.native_verified
+                    and self.native_authorized
                     and self.native_order_access
                     and self.native_expiry_available
                     and self.native.approved_account
@@ -680,35 +697,51 @@ class Engine:
             and policy.in_session(now or datetime.now(UTC))
         )
 
-    def live_ready(self, now: datetime | None = None) -> bool:
+    def live_entry_block(self, now: datetime | None = None) -> str:
         now = now or datetime.now(UTC)
+        policy = self.settings.live
+        if not policy or not policy.in_session(now):
+            return "outside the configured LIVE entry session"
+        if self.native and not self.native_order_access:
+            return "Dhan order access or source IP is not verified"
+        if not self.telegram_ready:
+            return "Telegram subscription is not ready"
+        if not self.live_configured(now):
+            return "LIVE authorization, account scope, or instrument prerequisites unavailable"
+        if not self.account_fresh():
+            status = self.ledger.setting("reconciliation")
+            return (
+                status
+                if status and status != "verified"
+                else "account reconciliation required"
+            )
+        if self.native and self.ledger.one(
+            f"""SELECT 1 FROM trades WHERE mode='LIVE' AND state IN {ACTIVE}
+                AND (day<? OR (close_all=1 AND state IN ('ENTRY','EXIT'))) LIMIT 1""",
+            (now.astimezone(IST).date().isoformat(),),
+        ):
+            return "prior-session exposure or a pending LIVE exit must be reconciled"
+        if self.normal_native:
+            if self.ledger.one(
+                f"""SELECT 1 FROM ownership t WHERE t.normal_order=1 AND t.state IN {ACTIVE}
+                    AND (t.remaining>0 OR EXISTS (SELECT 1 FROM orders e
+                                                 WHERE e.trade=t.id AND e.status IN ('SENDING','OPEN','UNCERTAIN')))
+                    AND NOT EXISTS (
+                    SELECT 1 FROM orders o WHERE o.trade=t.id AND o.trigger_price IS NOT NULL
+                      AND o.status='OPEN' AND o.broker_status='PENDING' AND o.cancel_sent=0
+                      AND o.quantity=t.remaining) LIMIT 1"""
+            ):
+                return "existing LIVE order or protection must be reconciled"
+            return "" if self.market_connected else "market stream unavailable"
         age = self.quotes.age_ms()
-        return bool(
-            self.live_configured(now)
-            and self.account_fresh()
-            and (
-                not self.native
-                or not self.ledger.one(
-                    f"""SELECT 1 FROM trades WHERE mode='LIVE' AND state IN {ACTIVE}
-                        AND (day<? OR (close_all=1 AND state IN ('ENTRY','EXIT'))) LIMIT 1""",
-                    (now.astimezone(IST).date().isoformat(),),
-                )
-            )
-            and (
-                not self.normal_native
-                or not self.ledger.one(
-                    f"""SELECT 1 FROM ownership t WHERE t.normal_order=1 AND t.state IN {ACTIVE}
-                        AND (t.remaining>0 OR EXISTS (SELECT 1 FROM orders e
-                                                     WHERE e.trade=t.id AND e.status IN ('SENDING','OPEN','UNCERTAIN')))
-                        AND NOT EXISTS (
-                        SELECT 1 FROM orders o WHERE o.trade=t.id AND o.trigger_price IS NOT NULL
-                          AND o.status='OPEN' AND o.broker_status='PENDING' AND o.cancel_sent=0
-                          AND o.quantity=t.remaining) LIMIT 1"""
-                )
-            )
-            and age is not None
-            and age <= self.settings.quote_age * 1000
+        return (
+            ""
+            if age is not None and age <= self.settings.quote_age * 1000
+            else "awaiting fresh market quotes"
         )
+
+    def live_ready(self, now: datetime | None = None) -> bool:
+        return not self.live_entry_block(now)
 
     def trusted(self, msg: Message) -> bool:
         return (
@@ -847,13 +880,15 @@ class Engine:
         now = datetime.now(UTC)
         if side == Side.BUY:
             age = (now - datetime.fromisoformat(trade["opened_at"])).total_seconds()
-            if (
-                trade["close_all"]
-                or self.paused
-                or trade["mode"] != self.mode
-                or age > self.settings.max_age
-            ):
-                return None, "retire"
+            if trade["close_all"]:
+                return None, "entry retired: closure already requested"
+            if self.paused:
+                return None, "entry retired: new entries paused"
+            if trade["mode"] != self.mode:
+                return None, "entry retired: execution mode changed"
+            if age > self.settings.max_age:
+                prior = f"; last blocker: {order['note']}" if order["note"] else ""
+                return None, f"entry retired: Telegram freshness window elapsed{prior}"
             if trade["option_sl"] is not None:
                 policy = (
                     self.settings.live
@@ -862,11 +897,14 @@ class Engine:
                 )
                 cutoff = policy.entry_cutoff if policy else None
                 if cutoff is None or now.astimezone(IST).time() >= cutoff:
-                    return None, "retire"
+                    return (
+                        None,
+                        "entry retired: intraday entry cutoff or missing cutoff",
+                    )
                 if blocked := self.managed_entry_block():
                     return None, blocked
-            if self.mode == Mode.LIVE and not self.live_ready(now):
-                return None, "LIVE readiness blocked"
+            if self.mode == Mode.LIVE and (blocker := self.live_entry_block(now)):
+                return None, blocker
         elif order["quantity"] > trade["remaining"] or (
             not trade["normal_order"] and order["quantity"] % trade["lot"]
         ):
@@ -906,7 +944,7 @@ class Engine:
             ):
                 return None, "native exit outside market order window"
             if trade["normal_order"] and not (
-                self.native_verified
+                self.native_authorized
                 and self.native_order_access
                 and trade["product"] == "INTRADAY"
             ):
@@ -950,11 +988,10 @@ class Engine:
             and trade["mode"] == Mode.LIVE
             and trade["option_sl"] is not None
         )
-        if (
-            trade["mode"] == Mode.SHADOW
-            or managed_buy
-            or (managed_sell and not trade["normal_order"])
-        ) and depth < (
+        if trade["normal_order"]:
+            if depth <= 0:
+                return None, "awaiting nonzero executable book depth"
+        elif (trade["mode"] == Mode.SHADOW or managed_buy or managed_sell) and depth < (
             order["quantity"] if managed_buy or managed_sell else trade["lot"]
         ):
             return None, "awaiting sufficient simulated book depth"
@@ -1196,8 +1233,21 @@ class Engine:
             db.write(
                 """UPDATE orders SET status=?,broker_status=?,broker_id=?,
                    note=CASE WHEN cancel_sent=1 AND ?='OPEN'
-                       THEN 'entry cancel awaiting terminal broker status' ELSE '' END WHERE id=?""",
-                (status, snapshot.status, snapshot.order_id, status, key),
+                       THEN 'order cancel awaiting terminal broker status'
+                       WHEN ?<>'' THEN ?
+                       WHEN ? IN ('CANCELLED','EXPIRED') AND ?=0 THEN 'broker ended order without a fill'
+                       ELSE '' END WHERE id=?""",
+                (
+                    status,
+                    snapshot.status,
+                    snapshot.order_id,
+                    status,
+                    snapshot.note,
+                    snapshot.note,
+                    status,
+                    len(snapshot.fills),
+                    key,
+                ),
             )
             total = sum(fill.quantity for fill in snapshot.fills)
             if order["trigger_price"] is not None and total:
@@ -1286,8 +1336,7 @@ class Engine:
             ticket, reason = self.gate(order)
             if ticket is None:
                 with db.db:
-                    if reason in {
-                        "retire",
+                    if reason.startswith("entry retired:") or reason in {
                         "stop breached before protection was sent",
                         OUTSIDE_ENTRY_BRACKET,
                         ENTRY_LIMIT_AT_TARGET,
@@ -1296,12 +1345,7 @@ class Engine:
                     }:
                         db.write(
                             "UPDATE orders SET status='SKIPPED',note=? WHERE id=?",
-                            (
-                                "entry expired, paused, or mode changed"
-                                if reason == "retire"
-                                else reason,
-                                order["id"],
-                            ),
+                            (reason, order["id"]),
                         )
                         if reason == "stop breached before protection was sent":
                             self.request_close(order["trade"], "option SL")
@@ -1667,7 +1711,7 @@ class Engine:
             if (
                 not problem
                 and normal_cancels
-                and self.native_verified
+                and self.native_authorized
                 and self.native_order_access
             ):
                 ticket, remote = normal_cancels[0]

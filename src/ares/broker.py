@@ -155,8 +155,18 @@ class Dhan:
                 raise ValueError
             count_value = data.get("filledQty", data.get("filled_qty"))
             count = int(count_value) if count_value is not None else None
+            note = ""
+            if status == "REJECTED":
+                detail = data.get("omsErrorDescription")
+                note = (
+                    " ".join(detail.split())[:240]
+                    if isinstance(detail, str) and detail.strip()
+                    else "Dhan rejected the order without a reason"
+                )
             if count == 0 and status not in {"TRADED", "PART_TRADED"}:
-                return Snapshot(remote, status, observed_ns=perf_counter_ns())
+                return Snapshot(
+                    remote, status, observed_ns=perf_counter_ns(), note=note
+                )
             raw_fills = await self.request("GET", f"trades/{remote}")
             if not isinstance(raw_fills, list):
                 raise ValueError
@@ -194,7 +204,7 @@ class Dhan:
                 or (status == "PART_TRADED" and not 0 < total < ticket.quantity)
             ):
                 raise ValueError
-            return Snapshot(remote, status, tuple(fills), perf_counter_ns())
+            return Snapshot(remote, status, tuple(fills), perf_counter_ns(), note)
         except (KeyError, TypeError, ValueError, InvalidOperation):
             raise BrokerError(
                 "Dhan order or fills failed ownership validation"

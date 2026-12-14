@@ -3,7 +3,7 @@
 import asyncio
 import json
 from dataclasses import replace
-from datetime import time
+from datetime import time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,10 @@ class OrderBook:
             self.mutations.append(("POST", identifier))
             if row["transactionType"] == "BUY":
                 assert row["orderType"] == "LIMIT" and row["price"] == 96.6
+                if self.scenario == "funds":
+                    self.orders[identifier].update(
+                        orderStatus="REJECTED", omsErrorDescription="Insufficient funds"
+                    )
             elif row["orderType"] == "STOP_LOSS":
                 assert (row["triggerPrice"], row["price"], row["validity"]) == (
                     75.25,
@@ -156,7 +160,18 @@ class OrderBook:
 
 @pytest.mark.parametrize(
     "scenario",
-    ["t1", "partial", "race", "restart", "reject", "partial_exit", "stop_ack"],
+    [
+        "t1",
+        "partial",
+        "race",
+        "restart",
+        "reject",
+        "partial_exit",
+        "stop_ack",
+        "validation",
+        "funds",
+        "expired_without_quote",
+    ],
 )
 def test_normal_orders_reconcile_owned_stops_and_residual(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
@@ -170,7 +185,8 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
 
     monkeypatch.setattr("ares.execution.datetime", SessionClock)
     path = tmp_path / "normal.sqlite3"
-    fixture = make_engine(path, lots=2)
+    lots = 1 if scenario in {"validation", "funds", "expired_without_quote"} else 2
+    fixture = make_engine(path, lots=lots)
     fixture.ledger.db.close()
     settings = replace(
         fixture.settings,
@@ -184,7 +200,10 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
             entry_buffer_inr=None,
         ),
         native_live_account="9901",
-        normal_live_verified=True,
+        normal_live_verified=False,
+        normal_live_validation_day=NOW.date(),
+        native_startup_live=True,
+        max_active=1,
         trusted_senders={SOURCE: frozenset({SOURCE})},
     )
 
@@ -209,23 +228,50 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
             engine.native_order_access = True
             engine.telegram_ready = True
             engine.market_state(True)
-            book(engine, "95.95", "96.10")
             return engine
 
         engine = open_engine()
         try:
             await engine.reconcile_once()
-            assert engine.live_ready()
-            engine.mode = Mode.LIVE
+            assert engine.live_ready() and engine.startup_live_pending
+            assert not settings.normal_live_verified
+            assert not engine.live_configured(NOW + timedelta(days=1))
+            engine.control()
+            assert engine.mode == Mode.LIVE
             assert (
                 engine.ingest(replay_message(FIXTURES[0], 1, NOW)) == "entry prepared"
             )
             await engine.dispatch_once()
+            assert not remote.mutations
+            prepared = engine.ledger.active()[0]
+            assert prepared["note"] == "awaiting fresh executable quote"
+            if scenario == "expired_without_quote":
+                SessionClock.current = NOW + timedelta(seconds=settings.max_age + 1)
+                await engine.dispatch_once()
+                expired = engine.ledger.one("SELECT status,note FROM orders")
+                assert expired is not None and expired["status"] == "SKIPPED"
+                assert expired["note"] == (
+                    "entry retired: Telegram freshness window elapsed; "
+                    "last blocker: awaiting fresh executable quote"
+                )
+                assert not remote.mutations
+                return
+            book(engine, "95.95", "96.10", units=65 if scenario == "partial" else 650)
+            await engine.dispatch_once()
             assert (
                 remote.mutations == [("POST", "1")]
-                and remote.orders["1"]["quantity"] == 130
+                and remote.orders["1"]["quantity"] == lots * CONTRACT.lot
             )
-            units = 65 if scenario == "partial" else 130
+            if scenario == "funds":
+                await engine.reconcile_once()
+                rejected = engine.ledger.one("SELECT status,note FROM orders")
+                assert rejected is not None and tuple(rejected) == (
+                    "REJECTED",
+                    "Insufficient funds",
+                )
+                assert engine.ledger.trade(TRADE)["remaining"] == 0
+                return
+            units = CONTRACT.lot if scenario == "partial" else lots * CONTRACT.lot
             remote.fill("1", units)
             await engine.reconcile_once()
             assert not engine.live_ready()
@@ -244,6 +290,14 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 assert engine.ledger.active()[0]["status"] == "OPEN"
                 assert remote.mutations == [("POST", "1"), ("POST", "2")]
 
+            if scenario == "validation":
+                assert engine.live_ready()
+                another = replay_message(
+                    FIXTURES[0].replace("LAB-472", "LAB-473"), 2, NOW
+                )
+                assert engine.ingest(another) == "entry prepared"
+                assert engine.ingest(another) == "duplicate revision"
+                return
             if scenario == "partial":
                 engine.emergency()
             elif scenario == "restart":
@@ -267,6 +321,7 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 if scenario == "restart":
                     engine.ledger.db.close()
                     engine = open_engine()
+                    book(engine, "95.95", "96.10")
                 await engine.reconcile_once()
 
             await engine.dispatch_once()
