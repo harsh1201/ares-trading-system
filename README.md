@@ -28,6 +28,10 @@ Independent SHADOW management requires `product = "INTRADAY"`, `independent_exit
 
 The project-only Windows recovery task (`scripts/connected.ps1 -Action schedule-recovery`) checks both components every minute after sign-in. It reuses the launcher lock and process identity records. The collector restores the SHADOW ledger and subscriptions before it can fill a new order. An interrupted simulated exit resumes under its original correlation ID. Simulated protection depends on the running collector and fresh data. Dhan's [Super Order terms](https://dhan.co/regulatory-and-other-information-pdf/Dhan_Super_Order_TC.pdf#page=2) allow linked legs to remain active after a manual exit. Shared-account netting leaves their ARES ownership unverified, so this mode disables LIVE and makes no broker order calls.
 
+`scripts/connected.ps1 -Action schedule-market` registers the ARES-only weekday 08:30 IST master refresh and SHADOW startup beginning the next weekday. The existing minute recovery task still requires an interactive Windows session. Use a fresh Dhan token and an explicit current expiry for each session.
+
+The Super Order validation path reuses managed SHADOW entry tickets and an isolated instance of the ARES ledger. It validates one-lot Dhan payloads and journals mocked parent and leg evidence. It has no broker mutation route. Broker-confirmed leg identities, fill reconciliation, and broker-enforced ownership isolation are prerequisites for connecting it to LIVE. An early exit requires terminal entry and linked-leg evidence before a separate sell can even be reserved.
+
 ### Standalone configuration
 
 1. Copy `.env.example` to `.env` and `config/example.toml` to `config/local.toml`. Enter Telegram API ID and hash, Dhan client ID and token with Data API access, and a strong random dashboard control secret locally.

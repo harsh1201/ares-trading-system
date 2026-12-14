@@ -274,6 +274,12 @@ def test_live_activation_and_remaining_live_exit_after_mode_switch(
     enqueue_command(path, "shadow")
     engine.control()
     assert engine.mode == Mode.SHADOW
+    assert engine.settings.live
+    engine.settings = replace(
+        engine.settings,
+        live=replace(engine.settings.live, session_end=datetime.now(IST).time()),
+    )
+    assert not engine.settings.live.in_session(datetime.now(IST))
     assert close_trade(engine, 4, "8180") == "full exit requested"
     asyncio.run(engine.dispatch_once())
     assert broker.calls[1].side == Side.SELL and broker.calls[1].quantity == 50

@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('start', 'recover', 'monday-start', 'schedule', 'schedule-recovery', 'status', 'stop')]
+    [ValidateSet('start', 'recover', 'monday-start', 'market-start', 'schedule', 'schedule-market', 'schedule-recovery', 'status', 'stop')]
     [string]$Action
 )
 
@@ -12,6 +12,7 @@ $aresManifest = Join-Path $aresData 'connected-runtime.json'
 $aresStopped = Join-Path $aresData 'connected-stopped.lock'
 $aresPython = Join-Path $aresRoot '.venv/Scripts/python.exe'
 $aresTask = 'ARES Trading System - Connected SHADOW 2026-12-14'
+$aresMarketTask = 'ARES Trading System - Connected SHADOW Weekday Startup'
 $aresRecoveryTask = 'ARES Trading System - Connected SHADOW Recovery'
 $env:PYTHONPATH = Join-Path $aresRoot 'src'
 $env:ARES_CONNECTED_SHADOW = '1'
@@ -70,9 +71,14 @@ function Save-AresRuntime($State) {
     Move-Item -LiteralPath $pending -Destination $aresManifest -Force
 }
 
-if ($Action -in 'schedule','schedule-recovery') {
+if ($Action -in 'schedule','schedule-market','schedule-recovery') {
     $recovery = $Action -eq 'schedule-recovery'
+    $weekdays = $Action -eq 'schedule-market'
     $at = [DateTimeOffset]::Parse('2026-12-14T08:30:00+05:30').LocalDateTime
+    if ($weekdays) {
+        $at = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromMinutes(330)).Date.AddDays(1).AddHours(8.5)
+        $at = [DateTimeOffset]::new($at, [TimeSpan]::FromMinutes(330)).LocalDateTime
+    }
     if ($recovery) {
         $at = $at.AddMinutes(1)
         $soon = [DateTime]::Now.AddMinutes(1)
@@ -80,16 +86,18 @@ if ($Action -in 'schedule','schedule-recovery') {
     }
     $shell = (Get-Process -Id $PID).Path
     $script = Join-Path $PSScriptRoot 'connected.ps1'
-    $startup = if ($recovery) { 'recover' } else { 'monday-start' }
+    $startup = if ($recovery) { 'recover' } elseif ($weekdays) { 'market-start' } else { 'monday-start' }
     $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script + '" -Action ' + $startup
     $taskAction = New-ScheduledTaskAction -Execute $shell -Argument $arguments -WorkingDirectory $aresRoot
     $trigger = if ($recovery) {
         New-ScheduledTaskTrigger -Once -At $at -RepetitionInterval ([TimeSpan]::FromMinutes(1))
+    } elseif ($weekdays) {
+        New-ScheduledTaskTrigger -Weekly -At $at -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday
     } else { New-ScheduledTaskTrigger -Once -At $at }
     $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::FromMinutes(5))
     $registration = @{
-        TaskName = if ($recovery) { $aresRecoveryTask } else { $aresTask }
+        TaskName = if ($recovery) { $aresRecoveryTask } elseif ($weekdays) { $aresMarketTask } else { $aresTask }
         TaskPath = '\'
         Action = $taskAction
         Trigger = $trigger
@@ -111,10 +119,11 @@ try {
     $state = if (Test-Path -LiteralPath $aresManifest) {
         Get-Content -LiteralPath $aresManifest -Raw | ConvertFrom-Json -AsHashtable
     } else { @{} }
-    if ($Action -eq 'monday-start') {
+    if ($Action -in 'monday-start','market-start') {
         Push-Location $aresRoot
         try {
-            & $aresPython -m ares.master > (Join-Path $aresLog 'monday-master.log') 2>&1
+            $masterLog = if ($Action -eq 'market-start') { 'market-master.log' } else { 'monday-master.log' }
+            & $aresPython -m ares.master > (Join-Path $aresLog $masterLog) 2>&1
             if ($LASTEXITCODE) { Write-Warning 'Dhan master refresh failed; using the last verified file if available.' }
         }
         finally { Pop-Location }
@@ -122,7 +131,7 @@ try {
     if (($Action -eq 'start') -and (Test-Path -LiteralPath $aresStopped)) {
         Remove-Item -LiteralPath $aresStopped
     }
-    if ($Action -in 'start','recover','monday-start' -and -not (Test-Path -LiteralPath $aresStopped)) {
+    if ($Action -in 'start','recover','monday-start','market-start' -and -not (Test-Path -LiteralPath $aresStopped)) {
         if (-not (Get-AresProcess $state.Collector)) {
             $state.Collector = Start-AresProcess 'collector' '-m ares.main connected-shadow'
             Save-AresRuntime $state

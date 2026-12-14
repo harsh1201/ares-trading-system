@@ -677,8 +677,13 @@ class Engine:
             return None, "sell quantity is not verified"
         if trade["mode"] == Mode.LIVE:
             policy = self.settings.live
-            if not self.broker or not policy or not policy.in_session(now):
+            if not self.broker or not policy:
                 return None, "LIVE session or broker unavailable"
+            if (
+                side == Side.SELL
+                and trade["day"] != now.astimezone(IST).date().isoformat()
+            ):
+                return None, "prior-session LIVE exposure requires ownership review"
             if not self.account_fresh():
                 return None, "account reconciliation required"
             if db.one(
