@@ -1,7 +1,7 @@
 import asyncio
 import json
 from dataclasses import replace
-from datetime import time
+from datetime import time, timedelta
 from pathlib import Path
 
 import httpx
@@ -171,6 +171,7 @@ def test_native_engine_production_transport_is_scoped(
         ),
         native_live_account="9901",
         native_live_verified=True,
+        native_provider_max_age=180,
         trusted_senders={SOURCE: frozenset({SOURCE})},
     )
     remote = NativeTransport()
@@ -199,7 +200,17 @@ def test_native_engine_production_transport_is_scoped(
         enqueue_command(path, "live", "controls")
         engine.control()
         assert engine.mode == Mode.LIVE
-        assert engine.ingest(replay_message(FIXTURES[0], 1, NOW)) == "entry prepared"
+        stale = replay_message(
+            FIXTURES[0], 20, NOW - timedelta(seconds=9), observed=NOW
+        )
+        assert engine.ingest(stale) == "edited or stale entry"
+        entry = replay_message(FIXTURES[0], 1, NOW)
+        overdue = replace(
+            entry, message_id=21, text=entry.text.replace("10:00:00", "09:56:59", 1)
+        )
+        assert engine.ingest(overdue) == "provider and Telegram timestamps disagree"
+        delayed = replace(entry, text=entry.text.replace("10:00:00", "09:57:00", 1))
+        assert engine.ingest(delayed) == "entry prepared"
         await engine.dispatch_once()
         assert remote.mutations == ["super/orders"]
         if remote.lose_ack:

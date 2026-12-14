@@ -89,6 +89,38 @@ def legs(filled: int = 65) -> tuple[Leg, Leg, Leg]:
     )
 
 
+def test_super_order_quantity_uses_configured_lot_multiple(engine: Engine) -> None:
+    prepare(engine)
+    book(engine, "95.95", "96.10", 130)
+    ticket, _ = engine.gate(engine.ledger.active()[0])
+    quote = engine.quotes.get(CONTRACT.security_id)
+    assert ticket and quote
+    doubled = replace(ticket, quantity=130)
+    assert (
+        payload(
+            doubled,
+            CONTRACT,
+            quote,
+            Decimal("75.25"),
+            Decimal("119.60"),
+            Decimal("0.50"),
+            3,
+            lots=2,
+        )["quantity"]
+        == 130
+    )
+    with pytest.raises(ValueError):
+        payload(
+            doubled,
+            CONTRACT,
+            quote,
+            Decimal("75.25"),
+            Decimal("119.60"),
+            Decimal("0.50"),
+            3,
+        )
+
+
 @pytest.mark.parametrize(
     ("trigger", "bid", "ask"),
     [("option T1", "119.60", "119.70"), ("option SL", "75.25", "75.30")],

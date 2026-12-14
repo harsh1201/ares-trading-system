@@ -28,13 +28,17 @@ def payload(
     target: Decimal,
     buffer: Decimal,
     quote_max_age: float,
+    *,
+    lots: int = 1,
 ) -> dict[str, str | int | float]:
     """Build the Dhan v2 payload for an already-gated managed entry ticket."""
     if (
         ticket.side != Side.BUY
         or ticket.product != "INTRADAY"
         or ticket.security_id != contract.security_id
-        or ticket.quantity != contract.lot
+        or type(lots) is not int
+        or lots <= 0
+        or ticket.quantity != lots * contract.lot
         or quote.ask_qty < ticket.quantity
         or quote.bid_qty <= 0
         or not 0 <= perf_counter_ns() - quote.received_ns <= quote_max_age * 1e9
@@ -61,7 +65,7 @@ def payload(
         or not 0 <= buffer <= MAX_OPTION_PRICE_INR
         or contract.tick <= 0
     ):
-        raise ValueError("invalid one-lot Super Order entry or bracket")
+        raise ValueError("invalid Super Order quantity, entry, or bracket")
     try:
         expected = limit_price(contract, Side.BUY, quote, 0, entry_buffer_inr=buffer)
         if ticket.price != expected or stop % contract.tick or target % contract.tick:

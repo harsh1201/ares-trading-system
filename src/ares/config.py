@@ -117,6 +117,7 @@ class Settings:
     shadow_provider_max_age: int | None = None
     native_live_account: str = ""
     native_live_verified: bool = False
+    native_provider_max_age: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.provider_format_confirmed) is not bool:
@@ -147,19 +148,28 @@ class Settings:
                 and self.shadow.independent_exit
                 and self.live.confirmed
                 and self.live.dedicated_account
-                and self.live.lots == 1
                 and self.live.expiry is not None
                 and self.shadow.entry_buffer_inr is not None
             )
         ):
             raise ValueError(
-                "managed LIVE requires a dedicated native Super Order account and a dated one-lot policy"
+                "managed LIVE requires a dedicated native Super Order account and a dated policy"
             )
         if self.native_live_verified and not (
             self.native_live_account and self.live and self.live.independent_exit
         ):
             raise ValueError(
                 "native LIVE verification requires managed dedicated-account settings"
+            )
+        if self.native_provider_max_age is not None and not (
+            type(self.native_provider_max_age) is int
+            and 0 < self.native_provider_max_age <= 180
+            and self.native_live_account
+            and self.live
+            and self.live.independent_exit
+        ):
+            raise ValueError(
+                "native provider tolerance requires managed LIVE and 1–180 seconds"
             )
         if any(
             not math.isfinite(x) or x <= 0

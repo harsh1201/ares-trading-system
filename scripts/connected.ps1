@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)]
     [ValidateSet('start', 'recover', 'monday-start', 'market-start', 'schedule', 'schedule-market', 'schedule-recovery', 'status', 'stop')]
-    [string]$Action
+    [string]$Action,
+    [switch]$Native
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,6 +17,7 @@ $aresMarketTask = 'ARES Trading System - Connected SHADOW Weekday Startup'
 $aresRecoveryTask = 'ARES Trading System - Connected SHADOW Recovery'
 $env:PYTHONPATH = Join-Path $aresRoot 'src'
 $env:ARES_CONNECTED_SHADOW = '1'
+$env:ARES_NATIVE_LIVE_DASHBOARD = if ($Native) { '1' } else { '0' }
 $env:ARES_DASHBOARD_DEMO = '0'
 $env:STREAMLIT_BROWSER_GATHER_USAGE_STATS = 'false'
 [void][IO.Directory]::CreateDirectory($aresData)
@@ -71,7 +73,13 @@ function Save-AresRuntime($State) {
     Move-Item -LiteralPath $pending -Destination $aresManifest -Force
 }
 
+function Assert-NativeProfile {
+    & $aresPython -c "from ares.config import load_secrets,load_settings; s=load_settings(); c=load_secrets(); raise SystemExit(0 if s.native_live_verified and s.native_live_account and s.native_live_account == c.dhan_id and c.dhan_token and c.control else 1)"
+    if ($LASTEXITCODE) { throw 'Native ARES profile has no verified dedicated account configuration.' }
+}
+
 if ($Action -in 'schedule','schedule-market','schedule-recovery') {
+    if ($Native) { Assert-NativeProfile }
     $recovery = $Action -eq 'schedule-recovery'
     $weekdays = $Action -eq 'schedule-market'
     $at = [DateTimeOffset]::Parse('2026-12-14T08:30:00+05:30').LocalDateTime
@@ -88,6 +96,7 @@ if ($Action -in 'schedule','schedule-market','schedule-recovery') {
     $script = Join-Path $PSScriptRoot 'connected.ps1'
     $startup = if ($recovery) { 'recover' } elseif ($weekdays) { 'market-start' } else { 'monday-start' }
     $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script + '" -Action ' + $startup
+    if ($Native) { $arguments += ' -Native' }
     $taskAction = New-ScheduledTaskAction -Execute $shell -Argument $arguments -WorkingDirectory $aresRoot
     $trigger = if ($recovery) {
         New-ScheduledTaskTrigger -Once -At $at -RepetitionInterval ([TimeSpan]::FromMinutes(1))
@@ -119,6 +128,12 @@ try {
     $state = if (Test-Path -LiteralPath $aresManifest) {
         Get-Content -LiteralPath $aresManifest -Raw | ConvertFrom-Json -AsHashtable
     } else { @{} }
+    $profile = if ($Native) { 'native' } else { 'shadow' }
+    $currentProfile = if ($state.Profile) { $state.Profile } else { 'shadow' }
+    if ($Action -ne 'status' -and $currentProfile -ne $profile -and
+        ((Get-AresProcess $state.Collector) -or (Get-AresProcess $state.Dashboard))) {
+        throw 'A different ARES profile is running. Stop that profile explicitly before switching.'
+    }
     if ($Action -in 'monday-start','market-start') {
         Push-Location $aresRoot
         try {
@@ -132,8 +147,11 @@ try {
         Remove-Item -LiteralPath $aresStopped
     }
     if ($Action -in 'start','recover','monday-start','market-start' -and -not (Test-Path -LiteralPath $aresStopped)) {
+        $state.Profile = $profile
         if (-not (Get-AresProcess $state.Collector)) {
-            $state.Collector = Start-AresProcess 'collector' '-m ares.main connected-shadow'
+            if ($Native) { Assert-NativeProfile }
+            $collectorAction = if ($Native) { 'connected-native' } else { 'connected-shadow' }
+            $state.Collector = Start-AresProcess 'collector' "-m ares.main $collectorAction"
             Save-AresRuntime $state
         }
         if (-not (Get-AresProcess $state.Dashboard)) {

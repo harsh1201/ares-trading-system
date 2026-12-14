@@ -724,30 +724,32 @@ def display_latency(timing: dict[str, dict[str, float | int]], mode: str) -> Non
 
 
 def controls(path: Path, native_ready: bool = False) -> None:
-    if (CONNECTED or NATIVE_LIVE_VIEW) and not native_ready:
+    if NATIVE_LIVE_VIEW and not native_ready:
         st.info("LIVE is disabled in connected SHADOW.")
         return
+    if CONNECTED and not native_ready:
+        st.info("LIVE is disabled in connected SHADOW.")
     secret = load_secrets().control
     entered = st.text_input("Control secret", type="password")
     authorized = bool(secret) and hmac.compare_digest(entered, secret)
     confirmed = st.checkbox("Confirm the requested LIVE activation or emergency exit")
     columns = st.columns(2)
-    for i, (label, action, protected, confirm) in enumerate(
+    for i, (label, action, confirm) in enumerate(
         (
-            ("Pause new entries", "pause", False, False),
-            ("Resume new entries", "resume", True, False),
-            ("Use SHADOW for new entries", "shadow", False, False),
-            ("Activate LIVE for new entries", "live", True, True),
-            ("Emergency exit owned trades", "emergency", True, True),
+            ("Pause new entries", "pause", False),
+            ("Resume new entries", "resume", False),
+            ("Use SHADOW for new entries", "shadow", False),
+            ("Activate LIVE for new entries", "live", True),
+            ("Emergency exit owned trades", "emergency", True),
         )
     ):
-        blocked = (protected and not authorized) or (confirm and not confirmed)
+        blocked = not authorized or (confirm and not confirmed)
         if columns[i % len(columns)].button(
             label,
-            disabled=blocked or (DEMO and action == "live"),
+            disabled=blocked or (action == "live" and (DEMO or not native_ready)),
             width="stretch",
         ):
-            enqueue_command(path, action, entered if protected else "")
+            enqueue_command(path, action, entered)
             st.success("Command queued")
 
 

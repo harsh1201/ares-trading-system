@@ -19,6 +19,7 @@ provider_format_confirmed = false
 # Native LIVE requires a separately verified dedicated account and explicit approval.
 # native_live_account = "<dedicated Dhan client ID>"
 # native_live_verified = false
+# native_provider_max_age = 180  # Optional native LIVE policy. Telegram freshness remains max_age.
 # Provisional managed SHADOW research setting. Telegram freshness remains max_age.
 # shadow_provider_max_age = 180
 max_age = 8.0
@@ -41,9 +42,12 @@ warm_strikes = []
 # [live]
 # confirmed = true
 # dedicated_account = true
-# lots = <confirmed positive number of lots>
+# lots = 1  # Positive configured lot count, dynamically resolved from the master.
 # buffer_ticks = <confirmed limit price buffer>
-# product = "<confirmed Dhan product>"
+# product = "INTRADAY"
+# independent_exit = true
+# entry_cutoff = 15:00:00
+# square_off = 15:10:00
 # estimated_fee = "<estimated INR per filled order>"
 # entry = "immediate"
 # pricing = "marketable_limit"

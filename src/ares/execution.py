@@ -127,11 +127,12 @@ class Engine:
         db = self.ledger
         order = trade = None
         validated = parsed
-        research_age = (
-            self.settings.shadow_provider_max_age
-            if self.mode == Mode.SHADOW and event.kind == Kind.ENTRY
-            else None
-        )
+        provider_age = None
+        if event.kind == Kind.ENTRY:
+            if self.mode == Mode.SHADOW:
+                provider_age = self.settings.shadow_provider_max_age
+            elif self.native and self.settings.native_live_verified:
+                provider_age = self.settings.native_provider_max_age
         with db.db:
             record = db.message(msg, event)
             if record is None:
@@ -147,16 +148,16 @@ class Engine:
                 outcome = "sample or replay signal; audit only"
             elif self.capture_only:
                 outcome = "capture only; SHADOW execution settings incomplete"
-            elif research_age is not None and (
+            elif provider_age is not None and (
                 event.provider_at is None or not event.signal
             ):
-                outcome = "SHADOW research entry requires provider timestamp and explicit signal ID"
+                outcome = "entry requires provider timestamp and explicit signal ID"
             elif (
                 event.kind in MUTATIONS
                 and event.provider_at
                 and not -self.settings.max_age
                 <= (msg.sent_at - event.provider_at).total_seconds()
-                <= (research_age if research_age is not None else self.settings.max_age)
+                <= (provider_age if provider_age is not None else self.settings.max_age)
             ):
                 outcome = "provider and Telegram timestamps disagree"
             elif event.kind in MUTATIONS and db.one(
@@ -301,8 +302,11 @@ class Engine:
             (
                 msg.source,
                 msg.message_id,
-                self.mode == Mode.SHADOW
-                and self.settings.shadow_provider_max_age is not None,
+                (
+                    self.mode == Mode.SHADOW
+                    and self.settings.shadow_provider_max_age is not None
+                )
+                or (self.mode == Mode.LIVE and self.native is not None),
                 day.isoformat(),
                 event.signal,
             ),
@@ -774,8 +778,13 @@ class Engine:
         ) < quote.bid <= quote.ask < Decimal(trade["option_t1"]):
             return None, OUTSIDE_ENTRY_BRACKET
         depth = quote.ask_qty if side == Side.BUY else quote.bid_qty
-        if (trade["mode"] == Mode.SHADOW or managed_buy) and depth < (
-            order["quantity"] if managed_buy else trade["lot"]
+        managed_sell = (
+            side == Side.SELL
+            and trade["mode"] == Mode.LIVE
+            and trade["option_sl"] is not None
+        )
+        if (trade["mode"] == Mode.SHADOW or managed_buy or managed_sell) and depth < (
+            order["quantity"] if managed_buy or managed_sell else trade["lot"]
         ):
             return None, "awaiting sufficient simulated book depth"
         contract = self.instruments.by_id.get(trade["security"])
@@ -911,6 +920,7 @@ class Engine:
                         Decimal(trade["option_t1"]),
                         buffer,
                         self.settings.quote_age,
+                        lots=trade["requested"] // trade["lot"],
                     )
                 except ValueError as exc:
                     db.status("native_protection", str(exc))
@@ -1323,7 +1333,7 @@ class Engine:
                     if (
                         name != "ENTRY_LEG"
                         and remaining
-                        and (quote is None or quote.bid_qty < ticket.quantity)
+                        and (quote is None or quote.bid_qty < remaining)
                     ):
                         return False
                     if not self.protection or not self.protection.record_cancel_attempt(
