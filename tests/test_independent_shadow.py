@@ -15,7 +15,7 @@ from ares.broker import Dhan
 from ares.config import Policy, Settings
 from ares.execution import Engine
 from ares.instruments import Instruments
-from ares.ledger import Ledger
+from ares.ledger import Ledger, enqueue_command
 from ares.market_data import Quotes
 from ares.market_stream import (
     DEPTH,
@@ -294,6 +294,34 @@ def test_cutoff_and_ares_square_off(
     asyncio.run(engine.dispatch_once())
     assert engine.ledger.trade(TRADE)["sold"] == 65
     assert engine.ledger.trade(TRADE)["exit_trigger"] == "intraday square-off"
+
+
+def test_authenticated_lot_change_applies_only_to_new_entries(
+    engine: Engine, tmp_path: Path
+) -> None:
+    path = tmp_path / "independent.sqlite3"
+    engine.secret = "fixture-controls"
+    entry(engine)
+    enqueue_command(path, "lots:SHADOW:3", "invalid")
+    enqueue_command(path, "lots:LIVE:3", engine.secret)
+    engine.control()
+    assert not engine.ledger.setting("lots_override_SHADOW")
+
+    enqueue_command(path, "lots:SHADOW:2", engine.secret)
+    engine.control()
+    assert engine.ledger.setting("lots_override_SHADOW") == "2"
+    subsequent = f"{SOURCE}/2"
+    assert (
+        ingest(engine, FIXTURES[0].replace("LAB-472", "LAB-474"), 2) == "entry prepared"
+    )
+    asyncio.run(engine.dispatch_once())
+    assert engine.ledger.trade(TRADE)["requested"] == 65
+    assert engine.ledger.trade(subsequent)["requested"] == 130
+    book(engine, "119.60", "119.70")
+    asyncio.run(engine.dispatch_once())
+    asyncio.run(engine.dispatch_once())
+    assert engine.ledger.trade(TRADE)["sold"] == 65
+    assert engine.ledger.trade(subsequent)["sold"] == 130
 
 
 def test_dhan_full_book() -> None:

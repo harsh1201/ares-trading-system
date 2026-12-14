@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)]
     [ValidateSet('start', 'recover', 'monday-start', 'market-start', 'schedule', 'schedule-market', 'schedule-recovery', 'status', 'stop')]
     [string]$Action,
-    [switch]$Native
+    [switch]$Native,
+    [switch]$SessionManaged
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,6 +12,8 @@ $aresData = Join-Path $aresRoot 'data'
 $aresLog = Join-Path $aresRoot 'logs'
 $aresManifest = Join-Path $aresData 'connected-runtime.json'
 $aresStopped = Join-Path $aresData 'connected-stopped.lock'
+$aresSessionState = Join-Path $aresData 'connected-session.json'
+$aresReconciliation = Join-Path $aresData 'connected-reconciliation.json'
 $aresPython = Join-Path $aresRoot '.venv/Scripts/python.exe'
 $aresTask = 'ARES Trading System - Connected SHADOW 2026-12-14'
 $aresMarketTask = 'ARES Trading System - Connected SHADOW Weekday Startup'
@@ -75,7 +78,38 @@ function Save-AresRuntime($State) {
 
 function Assert-NativeProfile {
     & $aresPython -c "from ares.config import load_secrets,load_settings; s=load_settings(native=True); c=load_secrets(native=True); raise SystemExit(0 if s.native_live_verified and s.native_live_account and s.native_live_account == c.dhan_id and c.dhan_token and c.control else 1)"
-    if ($LASTEXITCODE) { throw 'Native ARES profile has no verified dedicated account configuration.' }
+    if ($LASTEXITCODE) { throw 'Native ARES profile has no verified account configuration.' }
+}
+
+function Stop-AresProcesses($State) {
+    foreach ($role in 'Dashboard','Collector') {
+        $process = Get-AresProcess $State[$role]
+        if ($process) {
+            & taskkill.exe /PID $process.Id /T /F
+            if ($LASTEXITCODE) { throw "Could not stop the recorded ARES $role process tree." }
+        }
+    }
+}
+
+function Get-AresSessionState([string]$Profile, [string]$Phase, [DateTimeOffset]$Now) {
+    $payload = & $aresPython -m ares.session $Profile
+    if ($LASTEXITCODE) { throw 'ARES session exposure could not be verified.' }
+    $snapshot = $payload | ConvertFrom-Json
+    if ($snapshot.shadow_flat -isnot [bool] -or $snapshot.native_flat -isnot [bool]) {
+        throw 'ARES session exposure checks returned invalid evidence.'
+    }
+    $record = [ordered]@{
+        Date = $Now.ToString('yyyy-MM-dd')
+        CheckedAt = $Now.ToString('o')
+        Phase = $Phase
+        ShadowFlat = $snapshot.shadow_flat
+        NativeFlat = $snapshot.native_flat
+    }
+    $report = if ($Phase -eq 'reconciliation') { $aresReconciliation } else { $aresSessionState }
+    $pending = "$report.new"
+    $record | ConvertTo-Json | Set-Content -LiteralPath $pending -Encoding utf8
+    Move-Item -LiteralPath $pending -Destination $report -Force
+    return [bool]($snapshot.shadow_flat -and $snapshot.native_flat)
 }
 
 if ($Action -in 'schedule','schedule-market','schedule-recovery') {
@@ -88,15 +122,22 @@ if ($Action -in 'schedule','schedule-market','schedule-recovery') {
         $at = [DateTimeOffset]::new($at, [TimeSpan]::FromMinutes(330)).LocalDateTime
     }
     if ($recovery) {
-        $at = $at.AddMinutes(1)
-        $soon = [DateTime]::Now.AddMinutes(1)
-        if ($at -lt $soon) { $at = $soon }
+        $ist = [TimeSpan]::FromMinutes(330)
+        $local = [DateTimeOffset]::UtcNow.ToOffset($ist)
+        $next = $local.Date.AddHours(8.5).AddMinutes(1)
+        if ($local.TimeOfDay -ge [TimeSpan]::FromMinutes(935)) {
+            $next = $next.AddDays(1)
+        } elseif ($local.DateTime -ge $next) {
+            $next = $local.Date.AddMinutes([Math]::Floor($local.TimeOfDay.TotalMinutes) + 1)
+        }
+        $at = [DateTimeOffset]::new($next, $ist).LocalDateTime
     }
     $shell = (Get-Process -Id $PID).Path
     $script = Join-Path $PSScriptRoot 'connected.ps1'
     $startup = if ($recovery) { 'recover' } elseif ($weekdays) { 'market-start' } else { 'monday-start' }
     $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script + '" -Action ' + $startup
     if ($Native) { $arguments += ' -Native' }
+    if ($weekdays -or $recovery) { $arguments += ' -SessionManaged' }
     $taskAction = New-ScheduledTaskAction -Execute $shell -Argument $arguments -WorkingDirectory $aresRoot
     $trigger = if ($recovery) {
         New-ScheduledTaskTrigger -Once -At $at -RepetitionInterval ([TimeSpan]::FromMinutes(1))
@@ -113,7 +154,7 @@ if ($Action -in 'schedule','schedule-market','schedule-recovery') {
         Principal = $principal
         Settings = $settings
         Description = if ($recovery) {
-            'Restore only the ARES SHADOW collector and loopback dashboard after a crash or Windows sign-in.'
+            'Recover only ARES during its session, verify exposure at close, and stop after 15:35 IST when flat.'
         } else { 'Refresh the Dhan master and start the ARES SHADOW collector and loopback dashboard.' }
         Force = $true
         ErrorAction = 'Stop'
@@ -133,6 +174,38 @@ try {
     if ($Action -ne 'status' -and $currentProfile -ne $profile -and
         ((Get-AresProcess $state.Collector) -or (Get-AresProcess $state.Dashboard))) {
         throw 'A different ARES profile is running. Stop that profile explicitly before switching.'
+    }
+    if ($SessionManaged -and $Action -in 'recover','market-start') {
+        # Manual stop always wins. The scheduled flat shutdown leaves no manual-stop marker.
+        if (Test-Path -LiteralPath $aresStopped) { return }
+        $now = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromMinutes(330))
+        $weekday = $now.DayOfWeek -notin 'Saturday','Sunday'
+        $inWindow = $weekday -and
+            $now.TimeOfDay -ge [TimeSpan]::FromHours(8.5) -and
+            $now.TimeOfDay -lt [TimeSpan]::FromMinutes(935)
+        $running = (Get-AresProcess $state.Collector) -or (Get-AresProcess $state.Dashboard)
+        if ($inWindow -and $now.TimeOfDay -ge [TimeSpan]::FromMinutes(930)) {
+            $previous = if (Test-Path -LiteralPath $aresReconciliation) {
+                Get-Content -LiteralPath $aresReconciliation -Raw | ConvertFrom-Json
+            }
+            if ($previous.Date -ne $now.ToString('yyyy-MM-dd') -or $previous.Phase -ne 'reconciliation') {
+                Get-AresSessionState $profile 'reconciliation' $now | Out-Null
+            }
+        }
+        if (-not $inWindow) {
+            if (-not ($running -or $Native)) { return }
+            if (-not $weekday -or $now.TimeOfDay -ge [TimeSpan]::FromMinutes(935)) {
+                if (Get-AresSessionState $profile 'shutdown' $now) {
+                    Stop-AresProcesses $state
+                    'ARES stopped after confirming both ledgers flat.'
+                    return
+                }
+                if ($running) { 'ARES kept running because exposure could not be cleared.' }
+            } elseif (-not $Native -or (Get-AresSessionState $profile 'recovery' $now)) {
+                return
+            }
+            if (-not $Native -or $Action -ne 'recover') { return }
+        }
     }
     if ($Action -in 'monday-start','market-start') {
         Push-Location $aresRoot
@@ -164,13 +237,7 @@ try {
     }
     if ($Action -eq 'stop') {
         [IO.File]::WriteAllText($aresStopped, '')
-        foreach ($role in 'Dashboard','Collector') {
-            $process = Get-AresProcess $state[$role]
-            if ($process) {
-                & taskkill.exe /PID $process.Id /T /F
-                if ($LASTEXITCODE) { throw "Could not stop the recorded ARES $role process tree." }
-            }
-        }
+        Stop-AresProcesses $state
     }
     [pscustomobject]@{
         Collector = [bool](Get-AresProcess $state.Collector)

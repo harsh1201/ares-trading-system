@@ -85,6 +85,16 @@ LEFT JOIN (
 
 PENDING = "('PREPARED','SENDING','OPEN','UNCERTAIN')"
 ACTIVE = "('ENTRY','OPEN','EXIT')"
+# Keep runtime lot requests within a signed integer bound after quantity conversion.
+MAX_ORDER_UNITS = 2**31 - 1
+
+
+def lot_override(value: str, fallback: int) -> int:
+    if len(value) <= 10 and value.isascii() and value.isdecimal():
+        lots = int(value)
+        if 1 <= lots <= MAX_ORDER_UNITS:
+            return lots
+    return fallback
 
 
 def utc() -> str:

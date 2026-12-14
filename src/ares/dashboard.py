@@ -4,8 +4,9 @@ import hmac
 import os
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,13 @@ import streamlit as st
 
 from ares.config import ROOT, Policy, Settings, load_secrets, load_settings
 from ares.instruments import Instruments
-from ares.ledger import connect_db, enqueue_command
+from ares.ledger import (
+    MAX_ORDER_UNITS,
+    PENDING,
+    connect_db,
+    enqueue_command,
+    lot_override,
+)
 from ares.models import IST
 from ares.statistics import distribution
 
@@ -23,14 +30,7 @@ CONNECTED = os.environ.get("ARES_CONNECTED_SHADOW") == "1"
 NATIVE_LIVE_VIEW = os.environ.get("ARES_NATIVE_LIVE_DASHBOARD") == "1"
 SHADOW_PATH = ROOT / "data/ares.sqlite3"
 NATIVE_PATH = ROOT / "data/ares-native.sqlite3"
-TABS = (
-    "Overview",
-    "Trades",
-    "Signals",
-    "Orders and fills",
-    "Performance and latency",
-    "Settings and controls",
-)
+TABS = ("Overview", "Analytics")
 DISPATCH = "local_receipt_to_dispatch"
 STAGES = (
     (DISPATCH, "Telegram receipt → dispatch", "Telegram receipt → dispatch"),
@@ -76,7 +76,8 @@ def money(value: float | None, *, signed: bool = False) -> str:
     if value is None:
         return "—"
     sign = "−" if value < 0 else "+" if signed and value > 0 else ""
-    return f"{sign}₹{abs(value):,.2f}"
+    rounded = Decimal(str(abs(value))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return f"{sign}₹{rounded:,.2f}"
 
 
 def pnl_class(value: float | None) -> str:
@@ -90,13 +91,22 @@ def pnl_class(value: float | None) -> str:
 
 
 def session_window(now: datetime) -> tuple[str, str]:
-    opening = datetime.combine(now.astimezone(IST).date(), time.min, tzinfo=IST)
-    return opening.astimezone(UTC).isoformat(), (
-        opening + timedelta(days=1)
-    ).astimezone(UTC).isoformat()
+    day = now.astimezone(IST).date()
+    return date_window(day, day)
 
 
-def admission(status: dict[str, str], online: bool) -> tuple[str, str]:
+def date_window(start: date, end: date) -> tuple[str, str]:
+    return (
+        datetime.combine(start, time.min, tzinfo=IST).astimezone(UTC).isoformat(),
+        datetime.combine(end + timedelta(days=1), time.min, tzinfo=IST)
+        .astimezone(UTC)
+        .isoformat(),
+    )
+
+
+def admission(
+    status: dict[str, str], online: bool, now: datetime, policy: Policy | None
+) -> tuple[str, str]:
     plan = status.get("shadow_plan", "")
     if not online:
         return "Unavailable", "Engine heartbeat is missing or stale."
@@ -104,6 +114,19 @@ def admission(status: dict[str, str], online: bool) -> tuple[str, str]:
         return "Paused", "New entries are paused."
     if plan.startswith("capture only"):
         return "Capture only", plan.removeprefix("capture only: ").capitalize()
+    local = now.astimezone(IST)
+    if (
+        policy
+        and policy.entry_cutoff
+        and (
+            local.weekday() >= 5
+            or not time(9, 15) <= local.time() < policy.entry_cutoff
+        )
+    ):
+        return (
+            "Session closed",
+            f"Entry window 09:15–{policy.entry_cutoff:%H:%M} IST on weekdays.",
+        )
     if status.get("mode") == "LIVE" and status.get("live_ready") != "yes":
         return "Blocked", "LIVE readiness or reconciliation is incomplete."
     if status.get("mode") not in {"SHADOW", "LIVE"}:
@@ -114,11 +137,74 @@ def admission(status: dict[str, str], online: bool) -> tuple[str, str]:
     )
 
 
+@dataclass(frozen=True)
+class Exposure:
+    positions: int
+    units: int
+    pending_orders: int
+    working_legs: int
+    unresolved_parents: int
+    contracts: frozenset[str]
+
+    @property
+    def outstanding(self) -> bool:
+        return bool(
+            self.positions
+            or self.pending_orders
+            or self.working_legs
+            or self.unresolved_parents
+        )
+
+
+def has_native_journal(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='super_order_attempts'"
+        ).fetchone()
+        is not None
+    )
+
+
+def account_exposure(db: sqlite3.Connection) -> Exposure:
+    trades = read(
+        db,
+        f"""WITH pending AS (
+             SELECT trade, count(*) AS orders FROM orders WHERE status IN {PENDING}
+             GROUP BY trade
+           )
+           SELECT security,remaining,coalesce(orders,0) AS pending
+           FROM ownership LEFT JOIN pending ON pending.trade=ownership.id
+           WHERE remaining<>0 OR orders>0""",
+    )
+    working_legs = unresolved = 0
+    if has_native_journal(db):
+        terminal = "('TRADED','CANCELLED','REJECTED','EXPIRED')"
+        working_legs, unresolved = db.execute(
+            f"""WITH legs AS (
+                 SELECT entry,count(*) AS known,count(*) FILTER (
+                     WHERE name<>'ENTRY_LEG' AND status NOT IN {terminal}) AS working
+                 FROM super_order_legs GROUP BY entry
+               )
+               SELECT coalesce(sum(working),0),
+                      count(*) FILTER (WHERE a.parent_id IS NULL OR coalesce(known,0)<>3)
+               FROM super_order_attempts a LEFT JOIN legs USING(entry)"""
+        ).fetchone()
+    return Exposure(
+        positions=sum(row["remaining"] != 0 for row in trades),
+        units=sum(abs(row["remaining"]) for row in trades),
+        pending_orders=sum(row["pending"] for row in trades),
+        working_legs=working_legs,
+        unresolved_parents=unresolved,
+        contracts=frozenset(row["security"] for row in trades),
+    )
+
+
 def health_rows(
     status: dict[str, str],
-    now: datetime,
-    quote_age: float,
     online: bool,
+    required: frozenset[str],
+    fresh_quotes: frozenset[str],
+    entry_state: tuple[str, str],
 ) -> list[tuple[str, str, str]]:
     telegram = status.get("telegram", "")
     broker = status.get("broker", "")
@@ -132,7 +218,7 @@ def health_rows(
         telegram_detail = (
             "Protected channel. An approved delivery method is required for signal text."
             if status.get("capture_permissions") == "metadata only"
-            else status.get("channel", "Telegram session authenticated.")
+            else "Configured signal channel connected."
         )
     elif "interrupted" in telegram:
         telegram_state, telegram_detail = "Failed", telegram
@@ -159,28 +245,29 @@ def health_rows(
             broker or "Waiting for a Dhan profile check.",
         )
 
-    if quotes == "fresh fixture depth":
+    if not online:
+        quote_state, quote_detail = "Offline", "Current quote coverage is unavailable."
+    elif quotes == "fresh fixture depth":
         quote_state, quote_detail = "Fixture", "Synthetic order book."
+    elif required:
+        covered = len(required & fresh_quotes)
+        quote_state = "Verified" if covered == len(required) else "Stale"
+        quote_detail = (
+            f"{covered}/{len(required)} required contracts have fresh quotes."
+        )
+        if covered < len(required) and (
+            "disconnected" in quotes or "disconnected" in data
+        ):
+            quote_detail += " Feed reconnecting."
     elif "failed" in data or quotes.startswith(("Dhan", "HTTP")):
         quote_state, quote_detail = "Failed", data if "failed" in data else quotes
-    elif "fresh executable books" in quotes:
-        valid = not quotes.startswith("0/") and fresh(
-            status.get("quotes_observed_at"), now, quote_age
-        )
-        quote_state = "Verified" if valid else "Stale"
-        quote_detail = quotes if valid else "No fresh executable quotes are available."
-    elif quotes == "waiting for a contract":
-        quote_state, quote_detail = (
-            "Waiting",
-            "Quote feed is idle until a contract is tracked.",
-        )
-    elif quotes.startswith("stream connected"):
-        quote_state, quote_detail = "Waiting", quotes
     else:
         quote_state, quote_detail = (
-            "Waiting",
-            data or quotes or "Waiting for a quote feed.",
+            "Idle",
+            "No owned positions or pending orders need quotes.",
         )
+        if "disconnected" in quotes or "disconnected" in data:
+            quote_detail += " Feed reconnecting."
 
     master_state = (
         "Verified"
@@ -196,7 +283,7 @@ def health_rows(
         if reconciliation and "awaiting" not in reconciliation
         else "Waiting"
     )
-    current, reason = admission(status, online)
+    current, reason = entry_state
     ready = "Waiting"
     if current != "Enabled":
         ready = "Blocked"
@@ -207,8 +294,9 @@ def health_rows(
         ready = "Verified"
     if ready == "Waiting":
         reason = (
-            "Waiting for source connectivity or a fresh executable book. "
-            "Each new entry is checked against its own contract."
+            "No active contract to verify. Each new entry needs its own fresh book."
+            if quote_state == "Idle" and telegram_state == "Connected"
+            else "Waiting for source connectivity or fresh quotes for required contracts."
         )
     rows = [
         ("Telegram", telegram_state, telegram_detail),
@@ -248,53 +336,56 @@ def session_metrics(
     db: sqlite3.Connection,
     mode: str,
     window: tuple[str, str],
-) -> tuple[float | None, int, int]:
-    positions = read(
+) -> dict[str, Any]:
+    return read(
         db,
-        """SELECT COUNT(*) FILTER (WHERE remaining>0) AS open,
-                  COUNT(*) FILTER (WHERE state='CLOSED' AND sold>0 AND EXISTS (
-                      SELECT 1 FROM orders o JOIN fills f ON f.order_id=o.id
-                      WHERE o.trade=ownership.id AND o.side='SELL' AND f.observed_at>=? AND f.observed_at<?
-                  )) AS closed
-           FROM ownership WHERE mode=?""",
-        (*window, mode),
-    )[0]
-    pnl = read(
-        db,
-        """SELECT SUM(f.quantity * (CAST(f.price AS REAL) - t.avg_buy)) AS gross
-           FROM fills f JOIN orders o ON o.id=f.order_id JOIN ownership t ON t.id=o.trade
-           WHERE t.mode=? AND o.side='SELL' AND f.observed_at>=? AND f.observed_at<?""",
+        """WITH exits AS (
+             SELECT t.id,t.state,(t.avg_sell-t.avg_buy)*t.sold AS trade_gross,
+                    SUM(f.quantity * (CAST(f.price AS REAL)-t.avg_buy)) AS session_gross
+             FROM fills f JOIN orders o ON o.id=f.order_id JOIN ownership t ON t.id=o.trade
+             WHERE t.mode=? AND o.side='SELL' AND f.observed_at>=? AND f.observed_at<?
+             GROUP BY t.id
+           )
+           SELECT sum(session_gross) AS gross, count(*) FILTER (WHERE state='CLOSED') AS closed,
+                  count(*) FILTER (WHERE state='CLOSED' AND round(trade_gross,2)>0) AS wins,
+                  count(*) FILTER (WHERE state='CLOSED' AND round(trade_gross,2)<0) AS losses
+           FROM exits""",
         (mode, *window),
-    )[0]["gross"]
-    return pnl, positions["open"], positions["closed"]
+    )[0]
 
 
 def signal_metrics(db: sqlite3.Connection, window: tuple[str, str]) -> dict[str, Any]:
     return read(
         db,
-        """WITH revisions AS (
+        f"""WITH revisions AS (
                SELECT m.*, json_extract(m.event,'$.kind') AS kind,
+                      m.outcome NOT IN ('historical; audit only','sample or replay signal; audit only') AS session,
                       EXISTS(SELECT 1 FROM orders o JOIN fills f ON f.order_id=o.id
                              WHERE o.trade=m.trade AND o.side='BUY') AS executed,
                       EXISTS(SELECT 1 FROM orders o WHERE o.trade=m.trade AND o.side='BUY'
-                             AND o.status IN ('PREPARED','SENDING','OPEN','UNCERTAIN')) AS pending
+                             AND o.status IN {PENDING}) AS pending
                FROM messages m
                WHERE m.observed_at>=? AND m.observed_at<?
-                 AND m.outcome NOT IN ('historical; audit only','sample or replay signal; audit only')
            ), messages_by_id AS (
-               SELECT MAX(kind='entry') AS entry_signal,
-                      MAX(kind IN ('info','stop_update','exit','partial_exit')) AS lifecycle,
-                      MAX(kind='unsupported') AS parse_failure,
-                      MAX(CASE WHEN kind='entry' THEN executed ELSE 0 END) AS executed,
-                      MAX(CASE WHEN kind='entry' THEN pending ELSE 0 END) AS pending
+               SELECT max(session) AS session,
+                      max(CASE WHEN session AND kind='entry' THEN 1 ELSE 0 END) AS entry_signal,
+                      max(CASE WHEN session AND kind IN ('info','stop_update','exit','partial_exit')
+                               THEN 1 ELSE 0 END) AS lifecycle,
+                      max(CASE WHEN session AND kind='unsupported' THEN 1 ELSE 0 END) AS parse_failure,
+                      max(CASE WHEN session AND kind='entry' THEN executed ELSE 0 END) AS executed,
+                      max(CASE WHEN session AND kind='entry' THEN pending ELSE 0 END) AS pending
                FROM revisions GROUP BY source,message
            )
-           SELECT count(*) AS messages, count(*) FILTER (WHERE entry_signal) AS entries,
+           SELECT count(*) FILTER (WHERE session) AS messages,
+                  count(*) FILTER (WHERE NOT session) AS audit,
+                  count(*) FILTER (WHERE entry_signal) AS entries,
                   count(*) FILTER (WHERE entry_signal AND executed) AS executed,
+                  count(*) FILTER (WHERE entry_signal AND NOT executed AND pending) AS pending,
                   count(*) FILTER (WHERE entry_signal AND NOT executed AND NOT pending) AS rejected,
-                  count(*) FILTER (WHERE lifecycle AND NOT coalesce(entry_signal,0)) AS lifecycle,
-                  count(*) FILTER (WHERE parse_failure AND NOT coalesce(entry_signal,0)
-                                    AND NOT coalesce(lifecycle,0)) AS parse_failures
+                  count(*) FILTER (WHERE lifecycle AND NOT entry_signal) AS lifecycle,
+                  count(*) FILTER (WHERE parse_failure AND NOT entry_signal AND NOT lifecycle) AS parse_failures,
+                  count(*) FILTER (WHERE session AND NOT entry_signal AND NOT lifecycle
+                                    AND NOT parse_failure) AS other
            FROM messages_by_id""",
         window,
     )[0]
@@ -381,9 +472,10 @@ def config_rows(
     )
     quantity = "—"
     if policy:
-        quantity = f"{policy.lots} lot{'s' if policy.lots != 1 else ''}"
+        lots = lot_override(status.get(f"lots_override_{mode}", ""), policy.lots)
+        quantity = f"{lots} lot{'s' if lots != 1 else ''}"
         quantity += (
-            f" · {next(iter(lot_sizes)) * policy.lots:,} units"
+            f" · {next(iter(lot_sizes)) * lots:,} units"
             if len(lot_sizes) == 1
             else " · units resolve by contract"
         )
@@ -405,19 +497,48 @@ def config_rows(
         else ""
     )
     exit_policy = "Provider instructions only" if policy else "—"
+    timing = "—"
     if policy and policy.independent_exit and policy.entry_cutoff and policy.square_off:
-        exit_policy = (
-            f"Full exit at option T1 or SL · entry cutoff {policy.entry_cutoff:%H:%M}"
-            f" · square-off {policy.square_off:%H:%M} IST"
+        exit_policy = "Full exit at option T1 or SL"
+        timing = (
+            f"Entries close {policy.entry_cutoff:%H:%M} · "
+            f"square-off{' request' if mode == 'LIVE' else ''} {policy.square_off:%H:%M} IST"
         )
+    provider_age = (
+        settings.native_provider_max_age
+        if settings and mode == "LIVE"
+        else settings.shadow_provider_max_age
+        if settings
+        else None
+    )
     return [
         ("Instrument", "NIFTY options"),
+        (
+            "Order mechanism",
+            (
+                "Dhan Super Order"
+                if mode == "LIVE" and policy.independent_exit
+                else "Dhan order"
+                if mode == "LIVE"
+                else "Simulated orders"
+            )
+            if policy
+            else "—",
+        ),
+        ("Product", policy.product if policy else "—"),
         ("Expiry", expiry.strftime("%d %b %Y") if expiry else "—"),
         ("Quantity", quantity),
         ("Entry pricing", "Immediate · marketable limit" if policy else "—"),
         ("Entry buffer", buffer),
         ("Signal source", sources or "—"),
         ("Exit policy", exit_policy),
+        ("Session timing", timing),
+        (
+            "Signal freshness",
+            f"Telegram {settings.max_age:g}s · provider {provider_age or settings.max_age:g}s"
+            if policy and settings
+            else "—",
+        ),
     ]
 
 
@@ -429,29 +550,124 @@ def pill(label: str, kind: str | None = None) -> str:
 def header(
     status: dict[str, str], mode: str, online: bool, now: datetime, account: str
 ) -> None:
-    state, _ = admission(status, online)
     runtime = (
         "Online"
         if online
         else "Stopped"
         if status.get("runtime") == "stopped"
         else "Stale"
+        if status.get("heartbeat")
+        else "Offline"
     )
     last_update = clock(status.get("heartbeat"), "%H:%M:%S")
     today = now.astimezone(IST).strftime("%d %b %Y")
+    mode_label = "Execution" if online or mode == "—" else "Last reported mode"
     st.html(
-        f"""<header class="ares-header">
-          <div><p class="ares-context">{"FIXTURE REPLAY" if DEMO else "NIFTY OPTIONS"}</p>
-          <h1>ARES Trading System</h1></div>
-          <div class="ares-header-data">
-            <div><span>Mode</span>{pill(mode, mode.lower())}</div>
+        f"""<section class="ares-runtime" aria-label="Runtime status">
             <div><span>Account</span><b>{escape(account)}</b></div>
-            <div><span>Runtime</span>{pill(runtime, "connected" if online else "stale")}</div>
-            <div><span>Entry admission</span>{pill(state, "verified" if state == "Enabled" else "blocked")}</div>
-            <div><span>Last update</span><b>{last_update}{" IST" if last_update != "—" else ""}</b></div>
-            <div><span>Trading session</span><b>{today}</b></div>
-          </div>
-        </header>"""
+            <div><span>{mode_label}</span>{pill(mode, mode.lower())}</div>
+            <div><span>Runtime</span>{pill(runtime, "connected" if online else "offline")}</div>
+            <div class="ares-date"><span>{today}</span><b>{last_update}{" IST" if last_update != "—" else ""}</b></div>
+        </section>"""
+    )
+
+
+def realized_fills(
+    db: sqlite3.Connection, mode: str, window: tuple[str, str]
+) -> list[dict[str, Any]]:
+    return read(
+        db,
+        """SELECT f.observed_at,f.quantity*(CAST(f.price AS REAL)-t.avg_buy) AS gross
+           FROM fills f JOIN orders o ON o.id=f.order_id JOIN ownership t ON t.id=o.trade
+           WHERE t.mode=? AND o.side='SELL' AND f.observed_at>=? AND f.observed_at<?
+           ORDER BY f.observed_at,f.rowid""",
+        (mode, *window),
+    )
+
+
+def realized_chart(
+    db: sqlite3.Connection, mode: str, window: tuple[str, str], now: datetime
+) -> None:
+    rows = realized_fills(db, mode, window)
+    if not rows:
+        st.caption("No realized fills this session.")
+        return
+    opening = datetime.combine(now.astimezone(IST).date(), time(9, 15), tzinfo=IST)
+    values = [{"minute": 0.0, "gross": 0.0}]
+    total = 0.0
+    for row in rows:
+        total += row["gross"]
+        observed = timestamp(row["observed_at"])
+        if observed:
+            values.append(
+                {"minute": (observed - opening).total_seconds() / 60, "gross": total}
+            )
+    values.append(
+        {
+            "minute": max(
+                values[-1]["minute"], min(375, (now - opening).total_seconds() / 60)
+            ),
+            "gross": total,
+        }
+    )
+    st.vega_lite_chart(
+        spec={
+            "data": {"values": values},
+            "height": 144,
+            "background": "transparent",
+            "mark": {
+                "type": "line",
+                "interpolate": "step-after",
+                "strokeWidth": 2,
+                "color": "#72c5ad" if total >= 0 else "#f09a9c",
+            },
+            "encoding": {
+                "x": {
+                    "field": "minute",
+                    "type": "quantitative",
+                    "title": None,
+                    "scale": {
+                        "domain": [
+                            min(0, values[1]["minute"]),
+                            max(375, values[-1]["minute"]),
+                        ]
+                    },
+                    "axis": {
+                        "values": [0, 165, 375],
+                        "labelExpr": "datum.value === 0 ? '09:15' : datum.value === 165 ? '12:00' : '15:30'",
+                        "grid": False,
+                    },
+                },
+                "y": {
+                    "field": "gross",
+                    "type": "quantitative",
+                    "title": None,
+                    "axis": {"tickCount": 4, "format": ",.0f"},
+                },
+                "order": {"field": "minute", "type": "quantitative"},
+                "tooltip": [
+                    {
+                        "field": "gross",
+                        "type": "quantitative",
+                        "title": "Realized INR",
+                        "format": ",.2f",
+                    }
+                ],
+            },
+            "config": {
+                "axis": {
+                    "labelColor": "#a1a8b1",
+                    "gridColor": "#252c32",
+                    "tickColor": "transparent",
+                    "domain": False,
+                    "labelFont": "Segoe UI",
+                    "labelPadding": 8,
+                },
+                "view": {"stroke": "transparent"},
+            },
+        },
+        width="stretch",
+        theme=None,
     )
 
 
@@ -459,68 +675,107 @@ def overview(
     db: sqlite3.Connection,
     mode: str,
     window: tuple[str, str],
-    timing: dict[str, dict[str, float | int]],
     health: list[tuple[str, str, str]],
-    configuration: list[tuple[str, str]],
+    exposure: Exposure,
+    now: datetime,
+    positions: list[list[tuple[str, str]]],
+    closed_trades: list[list[tuple[str, str]]],
 ) -> None:
-    pnl, opened, closed = session_metrics(db, mode, window)
-    signals = signal_metrics(db, window)
-    timing_count = timing.get(DISPATCH, {}).get("samples", 0)
-    p95 = timing.get(DISPATCH, {}).get("p95")
-    metrics = (
-        (
-            "Gross session P&L",
-            money(pnl, signed=True),
-            "Realized INR",
-            pnl_class(pnl),
-        ),
-        ("Open positions", str(opened), f"{mode} positions", ""),
-        ("Closed trades", str(closed), "Closed this session", ""),
-        ("Entry signals", str(signals["entries"]), "Classified this session", ""),
-        (
-            "Executed / rejected",
-            f"{signals['executed']} / {signals['rejected']}",
-            "Entries across this ledger",
-            "",
-        ),
-        (
-            "Execution latency",
-            f"{p95:,.2f} ms" if p95 is not None else "—",
-            f"p95 receipt → dispatch · {timing_count:,} samples"
-            if timing_count
-            else "Receipt → dispatch · no samples",
-            "",
-        ),
+    session = session_metrics(db, mode, window)
+    pnl = session["gross"] or 0
+    closed = session["closed"]
+    win_rate = f"{session['wins'] / closed:.1%}" if closed else "—"
+    with st.container(key="pnl_surface"):
+        st.html(
+            f'<div class="ares-pnl"><span>Daily gross P&amp;L</span>'
+            f'<strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong>'
+            f"<small>{now.astimezone(IST):%d %b %Y} · {escape(mode)}</small></div>"
+        )
+        realized_chart(db, mode, window, now)
+    st.html(
+        f"""<section class="ares-summary" aria-label="Session overview">
+        <div><span>Open trades</span><strong>{exposure.positions}</strong></div>
+        <div><span>Closed trades</span><strong>{closed}</strong><small>{session["wins"]} wins · {session["losses"]} losses</small></div>
+        <div><span>Win rate</span><strong>{win_rate}</strong></div>
+        </section>"""
     )
-    cards = "".join(
-        f'<article class="ares-card"><span>{label}</span><strong class="{style}">{value}</strong><small>{note}</small></article>'
-        for label, value, note, style in metrics
+    with st.container(key="positions_surface"):
+        st.subheader("Open positions")
+        if exposure.outstanding:
+            display_exposure(exposure)
+        table(
+            (
+                "Contract",
+                "Units",
+                "Entry",
+                "Best bid",
+                "SL",
+                "T1",
+                "Unrealized P&L",
+                "Mode",
+            ),
+            [[row[i] for i in (2, 5, 6, 7, 8, 9, 11, 16)] for row in positions],
+            "No open positions",
+        )
+    with st.container(key="closed_surface"):
+        st.subheader("Today's trades")
+        table(
+            ("Contract", "Units", "Entry", "Exit", "Exit reason", "Gross P&L"),
+            [[row[i] for i in (2, 4, 6, 10, 13, 11)] for row in closed_trades],
+            "No completed trades today",
+        )
+    primary = [row for row in health if row[0] in {"Telegram", "Dhan", "Market data"}]
+    local = now.astimezone(IST)
+    market_open = local.weekday() < 5 and time(9, 15) <= local.time() < time(15, 30)
+    primary.append(
+        (
+            "Market session",
+            "Open" if market_open else "Closed",
+            "Regular weekday session · 09:15–15:30 IST",
+        )
     )
     st.html(
-        f'<section aria-label="Session overview" class="ares-metrics">{cards}</section>'
+        '<section class="ares-connections" aria-label="System health">'
+        + "".join(
+            f'<div><span>{escape(label)}</span><b class="{escape(state.lower())}" title="{escape(detail)}">{escape(state)}</b></div>'
+            for label, state, detail in primary
+        )
+        + "</section>"
     )
+    for label, severity, detail in primary:
+        if severity in {"Failed", "Stale"}:
+            st.warning(f"{label}: {detail}")
 
+
+def health_panel(title: str, rows: list[tuple[str, str, str]]) -> None:
     operational = "".join(
         f'<div class="ares-health-row"><div><b>{escape(label)}</b><small>{escape(detail)}</small></div>{pill(state)}</div>'
-        for label, state, detail in health
-    )
-    values = "".join(
-        f"<div><dt>{escape(label)}</dt><dd>{escape(value)}</dd></div>"
-        for label, value in configuration
+        for label, state, detail in rows
     )
     st.html(
-        f"""<div class="ares-overview">
-        <section class="ares-panel"><h2>Operational health</h2>{operational}</section>
-        <section class="ares-panel"><h2>Trading configuration</h2><dl>{values}</dl></section>
-        </div>"""
+        f'<section class="ares-panel"><h2>{escape(title)}</h2>{operational}</section>'
     )
+
+
+def display_exposure(exposure: Exposure) -> None:
+    text = (
+        f"{exposure.positions} owned positions · {exposure.units:,} units · "
+        f"{exposure.pending_orders} pending orders"
+    )
+    if exposure.working_legs or exposure.unresolved_parents:
+        text += (
+            f" · {exposure.working_legs} working protective legs · "
+            f"{exposure.unresolved_parents} unresolved Super Orders"
+        )
+    st.caption(text)
 
 
 def table(
     headers: tuple[str, ...], rows: list[list[tuple[str, str]]], empty: str
 ) -> None:
     if not rows:
-        st.info(empty)
+        if empty:
+            st.html(f'<div class="ares-empty">{escape(empty)}</div>')
         return
     titles = "".join(f"<th scope='col'>{escape(heading)}</th>" for heading in headers)
     body = "".join(
@@ -534,17 +789,13 @@ def table(
     )
 
 
-def trade_rows(
-    db: sqlite3.Connection,
-    status: dict[str, str],
-    now: datetime,
-    quote_age: float,
-    index: Instruments | None,
-) -> list[list[tuple[str, str]]]:
+def fresh_marks(
+    db: sqlite3.Connection, now: datetime, quote_age: float, online: bool
+) -> dict[str, float]:
     mark_table = db.execute(
         "SELECT 1 FROM sqlite_schema WHERE name='market_marks'"
     ).fetchone()
-    marks = (
+    return (
         {
             key: float(bid)
             for key, bid, at in db.execute(
@@ -552,13 +803,31 @@ def trade_rows(
             )
             if fresh(at, now, quote_age)
         }
-        if mark_table
+        if online and mark_table
         else {}
     )
+
+
+def trade_rows(
+    db: sqlite3.Connection,
+    status: dict[str, str],
+    marks: dict[str, float],
+    index: Instruments | None,
+    *,
+    open_only: bool = False,
+    closed_window: tuple[str, str] | None = None,
+    mode: str = "",
+) -> list[list[tuple[str, str]]]:
     trade_columns = {row[1] for row in db.execute("PRAGMA table_info(trades)")}
     levels = ",".join(
         f"t.{name}" if name in trade_columns else f"NULL AS {name}"
         for name in ("option_sl", "option_t1", "exit_trigger")
+    )
+    window_filter = (
+        """HAVING MAX(f.observed_at) FILTER (WHERE o.side='SELL')>=?
+               AND MAX(f.observed_at) FILTER (WHERE o.side='SELL')<?"""
+        if closed_window
+        else ""
     )
     rows = read(
         db,
@@ -567,15 +836,18 @@ def trade_rows(
                   {levels},
                   MIN(f.observed_at) FILTER (WHERE o.side='BUY') AS first_entry,
                   MAX(f.observed_at) FILTER (WHERE o.side='SELL') AS last_exit
-           FROM (SELECT * FROM ownership ORDER BY (remaining>0) DESC,opened_at DESC LIMIT 200) t
+           FROM ownership t
            LEFT JOIN orders o ON o.trade=t.id LEFT JOIN fills f ON f.order_id=o.id
-           GROUP BY t.id ORDER BY (t.remaining>0) DESC,t.opened_at DESC""",
+           WHERE (?=0 OR t.remaining<>0) AND (?='' OR (t.mode=? AND t.state='CLOSED' AND t.sold>0))
+           GROUP BY t.id {window_filter}
+           ORDER BY (t.remaining<>0) DESC,last_exit DESC,t.opened_at DESC""",
+        (open_only, mode, mode, *(closed_window or ())),
     )
     result = []
     for row in rows:
         contract = index.by_id.get(row["security"]) if index else None
         instrument = (
-            f"NIFTY {contract.strike:g} {contract.option}"
+            f"NIFTY {contract.strike.normalize():f} {contract.option}"
             if contract
             else f"NIFTY · {row['security']}"
         )
@@ -585,7 +857,11 @@ def trade_rows(
         pnl = None
         if avg_buy is not None and (not row["remaining"] or mark is not None):
             realized = ((avg_sell or avg_buy) - avg_buy) * row["sold"]
-            pnl = realized + ((mark or avg_buy) - avg_buy) * row["remaining"]
+            pnl = (
+                ((mark or avg_buy) - avg_buy) * row["remaining"]
+                if open_only
+                else realized + ((mark or avg_buy) - avg_buy) * row["remaining"]
+            )
         quantity = (
             f"{row['bought']:,} / {row['requested']:,}"
             if row["bought"] != row["requested"]
@@ -606,7 +882,13 @@ def trade_rows(
                 (money(avg_sell), "num"),
                 (money(pnl, signed=True), f"num {pnl_class(pnl)}"),
                 (row["state"].replace("_", " ").title(), ""),
-                ((row["exit_trigger"] or "—").replace("_", " "), ""),
+                (
+                    {"option T1": "T1", "option SL": "SL", "telegram": "Signal"}.get(
+                        row["exit_trigger"],
+                        (row["exit_trigger"] or "—").replace("_", " "),
+                    ),
+                    "",
+                ),
                 (clock(row["first_entry"]), "num"),
                 (clock(row["last_exit"]), "num"),
                 (row["mode"], "mode"),
@@ -620,9 +902,13 @@ def display_signals(
 ) -> None:
     counts = signal_metrics(db, window)
     st.caption(
-        f"{counts['messages']} Telegram messages · {counts['entries']} entries · "
-        f"{counts['executed']} executed · {counts['rejected']} rejected · "
-        f"{counts['lifecycle']} lifecycle updates · {counts['parse_failures']} parser failures"
+        f"{counts['messages']} captured session messages · {counts['entries']} entry signals · "
+        f"{counts['lifecycle']} lifecycle updates · {counts['parse_failures']} unsupported / parser failures · "
+        f"{counts['other']} other · {counts['audit']} audit-only"
+    )
+    st.caption(
+        f"Entry signals: {counts['executed']} with fills · {counts['pending']} pending without a fill · "
+        f"{counts['rejected']} rejected or skipped"
     )
     st.subheader("Recent Telegram messages")
     rows = read(
@@ -705,9 +991,7 @@ def display_orders(db: sqlite3.Connection, *, native_view: bool) -> None:
         ],
         "No fills recorded.",
     )
-    journal_exists = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='super_order_attempts'"
-    ).fetchone()
+    journal_exists = has_native_journal(db)
     if native_view and not journal_exists:
         st.info("No native Super Orders recorded.")
     if journal_exists:
@@ -782,42 +1066,408 @@ def display_latency(timing: dict[str, dict[str, float | int]], mode: str) -> Non
     )
 
 
-def controls(path: Path, *, online: bool, native_ready: bool) -> None:
-    if not online:
-        st.info("Controls are unavailable while this account runtime is offline.")
-    elif CONNECTED and not native_ready:
-        st.info(
-            "LIVE activation requires a verified native account and runtime readiness."
-        )
+def queue_lot_change(path: Path, mode: str, field: str, auth_key: str) -> None:
     secret = load_secrets().control
-    entered = st.text_input("Control secret", type="password")
-    authorized = bool(secret) and hmac.compare_digest(entered, secret)
-    confirmed = st.checkbox("Confirm the requested LIVE activation or emergency exit")
-    columns = st.columns(2)
-    for i, (label, action, confirm) in enumerate(
-        (
-            ("Pause new entries", "pause", False),
-            ("Resume new entries", "resume", False),
-            ("Use SHADOW for new entries", "shadow", False),
-            ("Activate LIVE for new entries", "live", True),
-            ("Emergency exit owned trades", "emergency", True),
+    entered = st.session_state.get(auth_key, "")
+    value = st.session_state.get(field)
+    if secret and hmac.compare_digest(entered, secret) and type(value) is int:
+        enqueue_command(path, f"lots:{mode}:{value}", entered)
+        st.session_state[f"queued_{path.stem}"] = "Lot change queued for new entries."
+
+
+def controls(
+    path: Path,
+    *,
+    mode: str,
+    online: bool,
+    native_ready: bool,
+    lots: int | None,
+    lots_enabled: bool,
+    quantity: str,
+    paused: bool,
+    entry_state: tuple[str, str],
+) -> None:
+    secret = load_secrets().control
+    auth_key = f"auth_{path.stem}"
+    with st.container(key="trade_controls"):
+        mode_col, size_col, entry_col, auth_col = st.columns([1.15, 1, 1.05, 1.05])
+        with auth_col:
+            entered = st.text_input(
+                "Control secret", type="password", key=auth_key, disabled=not online
+            )
+            authorized = bool(secret) and hmac.compare_digest(entered, secret)
+        locked = not online or not authorized
+        with mode_col:
+            with st.container(key="mode_widget"):
+                requested = st.radio(
+                    "New-entry mode",
+                    ("SHADOW", "LIVE"),
+                    index=0 if mode == "SHADOW" else 1 if mode == "LIVE" else None,
+                    horizontal=True,
+                    disabled=locked or (mode == "SHADOW" and not native_ready),
+                    key=f"mode_request_{path.stem}_{mode}",
+                )
+            if requested and requested != mode:
+                confirmed = requested == "SHADOW" or st.checkbox(
+                    "Confirm LIVE activation"
+                )
+                if st.button(
+                    "Apply mode request",
+                    width="stretch",
+                    disabled=locked
+                    or not confirmed
+                    or (requested == "LIVE" and not native_ready),
+                ):
+                    enqueue_command(path, requested.lower(), entered)
+                    st.info(
+                        "Mode request queued. The header shows the runtime-confirmed mode."
+                    )
+        with size_col:
+            lot_key = f"size_{path.stem}_{mode}_{lots}"
+            st.number_input(
+                "Lots per trade",
+                min_value=1,
+                max_value=MAX_ORDER_UNITS,
+                value=lots or 1,
+                step=1,
+                key=lot_key,
+                disabled=locked or lots is None or not lots_enabled,
+                on_change=queue_lot_change,
+                args=(path, mode, lot_key, auth_key),
+            )
+            st.caption(
+                f"Confirmed: {quantity}"
+                if lots is not None
+                else "No active lot setting"
+            )
+        with entry_col:
+            name, reason = entry_state
+            st.html(
+                f'<div class="ares-admission"><span>New entries</span>'
+                f'<b title="{escape(reason)}">{escape(name)}</b></div>'
+            )
+            if st.button(
+                "Resume entries" if paused else "Pause entries",
+                disabled=locked,
+                width="stretch",
+            ):
+                enqueue_command(path, "resume" if paused else "pause", entered)
+                st.info("Entry control queued.")
+        queued = st.session_state.pop(f"queued_{path.stem}", "")
+        if queued:
+            st.info(queued)
+    with st.expander("Risk and emergency controls"):
+        confirmed = st.checkbox("Confirm exit of ARES-owned trades", disabled=locked)
+        if st.button("Request emergency exit", disabled=locked or not confirmed):
+            enqueue_command(path, "emergency", entered)
+            st.info("Exit request queued. Flat status is confirmed separately.")
+
+
+def command_status(
+    action: str,
+    result: str | None,
+    *,
+    confirmable: bool,
+    latest_exit: bool,
+    exposure: Exposure,
+    protection: str,
+) -> tuple[str, str]:
+    if result is None:
+        return "Queued", "Waiting for the runtime to read this request."
+    if result in {
+        "LIVE readiness blocked",
+        "invalid control authorization",
+        "entry mode changed before lot request",
+    }:
+        return "Blocked", result
+    if result != "applied" and not result.startswith("entries paused;"):
+        return "Failed", result
+    if action != "emergency":
+        return "Completed", "Applied by the runtime."
+    if not latest_exit:
+        return (
+            "Accepted",
+            "Exit request accepted. See the latest accepted exit for current exposure.",
         )
+    if confirmable and not exposure.outstanding:
+        return (
+            "Completed",
+            "Flat confirmed for this ledger. No owned positions or outstanding orders.",
+        )
+    if exposure.outstanding and (
+        result.startswith("entries paused;")
+        or protection.startswith("Native exit requested")
     ):
-        blocked = not online or not authorized or (confirm and not confirmed)
-        if columns[i % len(columns)].button(
-            label,
-            disabled=blocked or (action == "live" and (DEMO or not native_ready)),
-            width="stretch",
+        return "Blocked", protection if protection.startswith(
+            "Native exit requested"
+        ) else result
+    if not confirmable:
+        return (
+            "Accepted",
+            "Flat status is unconfirmed. Waiting for a current heartbeat and account evidence.",
+        )
+    return (
+        "Accepted",
+        "Exit request accepted. Owned exposure or outstanding orders remain.",
+    )
+
+
+def display_commands(
+    commands: list[dict[str, Any]],
+    exposure: Exposure,
+    status: dict[str, str],
+    *,
+    online: bool,
+    native_view: bool,
+) -> None:
+    if not commands:
+        return
+    confirmable = online and (
+        not native_view
+        or (
+            status.get("native_live_enabled") == "yes"
+            and status.get("reconciliation") == "verified"
+        )
+    )
+    latest_exit = True
+    rows = []
+    for item in commands:
+        action, result = item["action"], item["result"]
+        label = "Emergency exit" if action == "emergency" else action.title()
+        if action.startswith("lots:"):
+            requested_mode, separator, value = action.removeprefix("lots:").partition(
+                ":"
+            )
+            label = f"{requested_mode} lots → {value}" if separator else "Lot request"
+        state, detail = command_status(
+            action,
+            result,
+            confirmable=confirmable,
+            latest_exit=latest_exit,
+            exposure=exposure,
+            protection=status.get("native_protection", ""),
+        )
+        if action == "emergency" and (
+            result == "applied" or (result and result.startswith("entries paused;"))
         ):
-            enqueue_command(path, action, entered)
-            st.success("Command queued")
+            latest_exit = False
+        rows.append(
+            [
+                (
+                    datetime.fromtimestamp(item["created"], IST).strftime(
+                        "%d %b %H:%M:%S"
+                    ),
+                    "num",
+                ),
+                (label, ""),
+                (state, ""),
+                (detail, ""),
+            ]
+        )
+    st.subheader("Recent commands")
+    table(("Requested (IST)", "Action", "State", "Evidence"), rows, "")
+
+
+def history_chart(
+    rows: list[dict[str, Any]], key: str, mark: str, *, by_fill: bool = False
+) -> None:
+    color = "#ef9298" if key == "Drawdown" else "#7ac7b0"
+    x_field = "at" if by_fill else "day"
+    mark_style: dict[str, Any] = {"type": mark, "color": color}
+    if by_fill:
+        mark_style["interpolate"] = "step-after"
+    st.vega_lite_chart(
+        spec={
+            "data": {"values": rows},
+            "height": 136,
+            "background": "transparent",
+            "mark": mark_style,
+            "encoding": {
+                "x": {
+                    "field": x_field,
+                    "type": "temporal",
+                    "title": None,
+                    "axis": {
+                        "format": "%d %b %H:%M" if by_fill else "%d %b",
+                        "grid": False,
+                        "tickCount": 5,
+                    },
+                },
+                "y": {
+                    "field": key,
+                    "type": "quantitative",
+                    "title": None,
+                    "axis": {"format": ",.0f"},
+                },
+                "tooltip": [
+                    {
+                        "field": x_field,
+                        "type": "temporal",
+                        "title": "IST session",
+                        "format": "%d %b %Y %H:%M" if by_fill else "%d %b %Y",
+                    },
+                    {"field": key, "type": "quantitative", "format": ",.2f"},
+                ],
+            },
+            "config": {
+                "axis": {
+                    "labelColor": "#a1a8b1",
+                    "gridColor": "#252c32",
+                    "tickColor": "transparent",
+                    "domain": False,
+                },
+                "view": {"stroke": "transparent"},
+            },
+        },
+        width="stretch",
+        theme=None,
+    )
+
+
+def realized_equity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    series: list[dict[str, Any]] = []
+    total = peak = 0.0
+    for row in rows:
+        observed = timestamp(row["observed_at"])
+        if observed is None:
+            continue
+        local = observed.astimezone(IST).replace(tzinfo=None)
+        if not series:
+            opening = datetime.combine(local.date(), time(9, 15))
+            series.append(
+                {"at": min(opening, local).isoformat(), "Cumulative": 0, "Drawdown": 0}
+            )
+        total += row["gross"]
+        peak = max(total, peak)
+        series.append(
+            {"at": local.isoformat(), "Cumulative": total, "Drawdown": total - peak}
+        )
+    return series
+
+
+def analytics(
+    db: sqlite3.Connection,
+    now: datetime,
+    mode: str,
+    status: dict[str, str],
+    marks: dict[str, float],
+    index: Instruments | None,
+    account_key: str,
+) -> None:
+    today = now.astimezone(IST).date()
+    start = today - timedelta(days=29)
+    date_col, mode_col = st.columns([1.5, 1])
+    with date_col:
+        selected = st.date_input(
+            "Trading dates",
+            (start, today),
+            max_value=today,
+            key=f"dates_{account_key}",
+        )
+    with mode_col:
+        selected_mode = st.radio(
+            "Execution records",
+            ("SHADOW", "LIVE"),
+            index=int(mode == "LIVE"),
+            horizontal=True,
+            key=f"analytics_mode_{account_key}",
+        )
+    if not isinstance(selected, tuple) or len(selected) != 2:
+        st.caption("Select a start and end date.")
+        return
+    window = date_window(*selected)
+    daily = read(
+        db,
+        """SELECT date(f.observed_at,'+05:30') AS day,
+                  sum(f.quantity*(CAST(f.price AS REAL)-t.avg_buy)) AS gross
+           FROM fills f JOIN orders o ON o.id=f.order_id JOIN ownership t ON t.id=o.trade
+           WHERE t.mode=? AND o.side='SELL' AND f.observed_at>=? AND f.observed_at<?
+           GROUP BY day ORDER BY day""",
+        (selected_mode, *window),
+    )
+    closed = read(
+        db,
+        """WITH last_exits AS (
+             SELECT o.trade,max(f.observed_at) AS at
+             FROM orders o JOIN fills f ON f.order_id=o.id WHERE o.side='SELL' GROUP BY o.trade
+           )
+           SELECT round((t.avg_sell-t.avg_buy)*t.sold,2) AS gross
+           FROM ownership t JOIN last_exits x ON x.trade=t.id
+           WHERE t.mode=? AND t.state='CLOSED' AND x.at>=? AND x.at<?""",
+        (selected_mode, *window),
+    )
+    wins = [r["gross"] for r in closed if r["gross"] > 0]
+    losses = [r["gross"] for r in closed if r["gross"] < 0]
+    series = realized_equity(realized_fills(db, selected_mode, window))
+    total = series[-1]["Cumulative"] if series else 0.0
+    summary = (
+        ("Gross P&L", money(total, signed=True) if daily else "—"),
+        ("Win rate", f"{len(wins) / len(closed):.1%}" if closed else "—"),
+        ("Profit factor", f"{sum(wins) / abs(sum(losses)):.2f}" if losses else "—"),
+        ("Average win", money(sum(wins) / len(wins), signed=True) if wins else "—"),
+        (
+            "Average loss",
+            money(sum(losses) / len(losses), signed=True) if losses else "—",
+        ),
+        (
+            "Expectancy",
+            money(sum(r["gross"] for r in closed) / len(closed), signed=True)
+            if closed
+            else "—",
+        ),
+    )
+    st.html(
+        '<section class="ares-summary ares-analytics-summary" aria-label="Performance metrics">'
+        + "".join(
+            f"<div><span>{escape(label)}</span><strong>{escape(value)}</strong></div>"
+            for label, value in summary
+        )
+        + "</section>"
+    )
+    if series:
+        st.subheader("Daily gross P&L")
+        history_chart(
+            [{"day": row["day"], "Daily": row["gross"]} for row in daily],
+            "Daily",
+            "bar",
+        )
+        st.subheader("Cumulative realized equity")
+        history_chart(series, "Cumulative", "line", by_fill=True)
+        st.subheader(
+            f"Drawdown from realized peak · {money(min(row['Drawdown'] for row in series), signed=True)}"
+        )
+        history_chart(series, "Drawdown", "area", by_fill=True)
+    else:
+        st.info("No realized fills for this account, mode and date range.")
+    st.subheader("Trade history")
+    trades = trade_rows(
+        db, status, marks, index, closed_window=window, mode=selected_mode
+    )
+    table(
+        (
+            "Instrument",
+            "Units",
+            "Entry",
+            "Exit",
+            "Exit reason",
+            "Gross P&L",
+            "Exit (IST)",
+        ),
+        [[row[i] for i in (2, 4, 6, 10, 13, 11, 15)] for row in trades],
+        "No completed trades in this range.",
+    )
+    with st.expander("Execution latency"):
+        display_latency(session_latency(db, selected_mode, window), selected_mode)
 
 
 @st.fragment(run_every=timedelta(seconds=2))
 def monitor(path: Path, *, native_view: bool = False) -> None:
-    account = "Fixture" if DEMO else "Native Dhan" if native_view else "Original SHADOW"
+    account = (
+        "Fixture" if DEMO else "MOM · INTRADAY" if native_view else "Original SHADOW"
+    )
+    now = datetime.now(UTC)
     if not path.is_file():
-        header({}, "—", False, datetime.now(UTC), account)
+        header({}, "—", False, now, account)
         st.info("Waiting for the ARES ledger.")
         return
     settings = None
@@ -825,8 +1475,6 @@ def monitor(path: Path, *, native_view: bool = False) -> None:
     if not DEMO:
         try:
             settings = load_settings(native=native_view)
-            if native_view and settings.native_live_account:
-                account = f"Dhan · ending {settings.native_live_account[-4:]}"
         except (OSError, ValueError) as exc:
             config_error = str(exc)
     quote_age = settings.quote_age if settings else 3.0
@@ -836,150 +1484,157 @@ def monitor(path: Path, *, native_view: bool = False) -> None:
         status = dict(
             db.execute("SELECT key,value FROM status WHERE key!='dhan_account'")
         )
-        now = datetime.now(UTC)
-        mode = status.get("mode", "—" if native_view else "SHADOW")
+        mode = status.get("mode", "—")
         online = fresh(status.get("heartbeat"), now, 5) and status.get("runtime") in {
             "running",
             "fixture replay",
         }
-        header(status, mode, online, now, account)
         window = session_window(now)
+        running_policy = (
+            (settings.live if mode == "LIVE" else settings.shadow)
+            if settings and online and mode in {"SHADOW", "LIVE"}
+            else None
+        )
         overview_mode = (
-            mode
-            if mode in {"SHADOW", "LIVE"}
-            else ("LIVE" if native_view else "SHADOW")
+            mode if mode in {"SHADOW", "LIVE"} else "LIVE" if native_view else "SHADOW"
         )
-        timing = session_latency(db, overview_mode, window)
-        configuration = config_rows(
-            settings, "LIVE" if native_view else mode, index, status, db
+        exposure = account_exposure(db)
+        marks = fresh_marks(db, now, quote_age, online)
+        entry_state = admission(status, online, now, running_policy)
+        health = health_rows(
+            status, online, exposure.contracts, frozenset(marks), entry_state
         )
+        active_configuration = (
+            config_rows(settings, mode, index, status, db)
+            if online and mode in {"SHADOW", "LIVE"}
+            else []
+        )
+        staged_configuration = (
+            config_rows(settings, "LIVE", index, status, db)
+            if native_view
+            and settings
+            and settings.live
+            and (not online or mode != "LIVE")
+            else []
+        )
+        commands = read(
+            db,
+            "SELECT action,result,created FROM commands ORDER BY rowid DESC LIMIT 20",
+        )
+        with st.container(key="terminal_top"):
+            runtime_col, settings_col = st.columns([5, 1])
+            with runtime_col:
+                header(status, mode, online, now, account)
+            with settings_col:
+                with st.popover("Settings", icon=":material/settings:"):
+                    st.subheader(
+                        f"Active configuration · {mode}"
+                        if active_configuration
+                        else "Active trading configuration"
+                    )
+                    table(
+                        ("Setting", "Value"),
+                        [
+                            [(label, ""), (value, "")]
+                            for label, value in active_configuration
+                        ],
+                        "No active runtime configuration.",
+                    )
+                    if staged_configuration:
+                        st.subheader("Staged LIVE configuration")
+                        table(
+                            ("Setting", "Value"),
+                            [
+                                [(label, ""), (value, "")]
+                                for label, value in staged_configuration
+                            ],
+                            "",
+                        )
+                        if not settings or not settings.native_live_verified:
+                            st.caption(
+                                "LIVE locked. Trading permissions, source IP, and protected early exit require verification."
+                            )
+                    with st.expander("Control history"):
+                        display_commands(
+                            commands,
+                            exposure,
+                            status,
+                            online=online,
+                            native_view=native_view,
+                        )
+                    with st.expander("Signals and diagnostics"):
+                        display_signals(db, status, window)
+                        health_panel("Execution diagnostics", health)
+                    with st.expander("Order details"):
+                        display_orders(db, native_view=native_view)
         tabs = st.tabs(TABS)
         with tabs[0]:
             if config_error:
                 st.error(config_error)
+            controls(
+                path,
+                mode=mode,
+                online=online,
+                native_ready=native_view
+                and online
+                and status.get("native_live_enabled") == "yes"
+                and status.get("live_ready") == "yes",
+                lots=lot_override(
+                    status.get(f"lots_override_{mode}", ""), running_policy.lots
+                )
+                if running_policy
+                else None,
+                quantity=dict(active_configuration).get("Quantity", "—"),
+                lots_enabled=status.get("lot_controls") == "enabled",
+                paused=status.get("paused") == "true",
+                entry_state=entry_state,
+            )
+            if commands and commands[0]["result"] is None:
+                st.caption("Latest control request is queued.")
+            if native_view and status.get("native_protection", "").startswith(
+                "Native exit requested"
+            ):
+                st.warning(status["native_protection"])
             overview(
                 db,
                 overview_mode,
                 window,
-                timing,
-                health_rows(status, now, quote_age, online),
-                configuration,
+                health,
+                exposure,
+                now,
+                trade_rows(db, status, marks, index, open_only=True),
+                trade_rows(
+                    db, status, marks, index, closed_window=window, mode=overview_mode
+                ),
             )
         with tabs[1]:
-            st.subheader("Positions and trades")
-            st.caption(
-                "Units shown as filled / requested when different. Gross P&L uses confirmed fills and fresh best bids for open units."
-            )
-            if settings and settings.shadow.independent_exit:
-                st.caption(
-                    "SHADOW exits use fresh local option quotes and simulated fills."
-                )
-            table(
-                (
-                    "Signal ID",
-                    "Source",
-                    "Instrument",
-                    "Expiry",
-                    "Units",
-                    "Owned remaining",
-                    "Entry price",
-                    "Current option price",
-                    "Option SL",
-                    "Option T1",
-                    "Exit price",
-                    "Gross P&L",
-                    "Status",
-                    "Exit trigger",
-                    "Entry (IST)",
-                    "Exit (IST)",
-                    "Mode",
-                ),
-                trade_rows(db, status, now, quote_age, index),
-                "No positions or trades recorded.",
-            )
-        with tabs[2]:
-            display_signals(db, status, window)
-        with tabs[3]:
-            display_orders(db, native_view=native_view)
-        with tabs[4]:
-            perf_mode = (
-                st.radio(
-                    "Execution records",
-                    ("SHADOW", "LIVE"),
-                    index=int(overview_mode == "LIVE"),
-                    horizontal=True,
-                    key="performance_mode",
-                )
-                if native_view
-                else "SHADOW"
-            )
-            display_latency(
-                timing
-                if perf_mode == overview_mode
-                else session_latency(db, perf_mode, window),
-                perf_mode,
-            )
-        with tabs[5]:
-            left, right = st.columns([1, 1])
-            with left:
-                st.subheader("Trading configuration")
-                table(
-                    ("Setting", "Value"),
-                    [[(label, ""), (value, "")] for label, value in configuration],
-                    "",
-                )
-            with right:
-                st.subheader("Execution controls")
-                commands = read(
-                    db,
-                    "SELECT action,result FROM commands ORDER BY rowid DESC LIMIT 20",
-                )
-                db.rollback()
-                if native_view and status.get("native_protection"):
-                    st.caption(status["native_protection"])
-                if native_view and (not settings or not settings.native_live_verified):
-                    st.warning(
-                        "LIVE locked. Verify Trading API permissions and the registered IP. "
-                        "The documented API has no verified atomic exit for an active Super Order."
-                    )
-                controls(
-                    path,
-                    online=online,
-                    native_ready=(
-                        native_view
-                        and online
-                        and status.get("native_live_enabled") == "yes"
-                        and status.get("live_ready") == "yes"
-                    ),
-                )
-                if commands:
-                    st.subheader("Recent commands")
-                    table(
-                        ("Action", "Result"),
-                        [
-                            [
-                                (item["action"].title(), ""),
-                                (item["result"] or "Queued", ""),
-                            ]
-                            for item in commands
-                        ],
-                        "",
-                    )
+            analytics(db, now, overview_mode, status, marks, index, path.stem)
 
 
 st.set_page_config(page_title="ARES Trading System", layout="wide")
 st.html(
     f"<style>{Path(__file__).with_suffix('.css').read_text(encoding='utf-8')}</style>"
 )
-if DEMO:
-    monitor(ROOT / "data/demo.sqlite3")
-else:
-    native_view = (
-        st.sidebar.radio(
-            "Account ledger",
-            ("Original SHADOW", "Native Dhan"),
-            index=int(NATIVE_LIVE_VIEW),
-        )
-        == "Native Dhan"
+brand, account_control = st.columns([4, 1], vertical_alignment="center")
+with brand:
+    st.html(
+        '<header class="ares-brand"><h1>ARES</h1><span>'
+        + ("FIXTURE REPLAY" if DEMO else "Trading terminal")
+        + "</span></header>"
     )
-    monitor(NATIVE_PATH if native_view else SHADOW_PATH, native_view=native_view)
+with account_control:
+    native_view = (
+        False
+        if DEMO
+        else st.selectbox(
+            "Account ledger",
+            ("Original SHADOW", "MOM · INTRADAY"),
+            index=int(NATIVE_LIVE_VIEW),
+            label_visibility="collapsed",
+        )
+        == "MOM · INTRADAY"
+    )
+monitor(
+    ROOT / "data/demo.sqlite3" if DEMO else NATIVE_PATH if native_view else SHADOW_PATH,
+    native_view=native_view,
+)

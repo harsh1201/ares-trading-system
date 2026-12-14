@@ -271,7 +271,7 @@ def test_live_activation_and_remaining_live_exit_after_mode_switch(
     open_trade(engine, 3, "8180")
     broker.fill(0, 50)
     asyncio.run(engine.reconcile_once())
-    enqueue_command(path, "shadow")
+    enqueue_command(path, "shadow", engine.secret)
     engine.control()
     assert engine.mode == Mode.SHADOW
     assert engine.settings.live

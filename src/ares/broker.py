@@ -42,10 +42,12 @@ class Dhan:
         transport: httpx.AsyncBaseTransport | None = None,
         *,
         read_only: bool = False,
+        account_read: bool = False,
     ):
         self.client_id = client_id
         self.token = token
         self.read_only = read_only
+        self.account_read = account_read
         self.interval = 1 / order_rps
         self.next_request = 0.0
         self.http = httpx.AsyncClient(
@@ -69,6 +71,11 @@ class Dhan:
     ) -> Any:
         if self.read_only and (
             (method, path) not in {("GET", "profile"), ("POST", "marketfeed/quote")}
+            and not (
+                self.account_read
+                and method == "GET"
+                and path in {"positions", "orders", "super/orders"}
+            )
         ):
             raise BrokerError(
                 "connected SHADOW transport allows read-only endpoints only"

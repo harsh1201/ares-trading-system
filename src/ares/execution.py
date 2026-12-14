@@ -11,7 +11,14 @@ from time import perf_counter_ns, time
 from ares.broker import TERMINAL, BrokerError, LiveBroker, Shadow
 from ares.config import Settings
 from ares.instruments import Instruments
-from ares.ledger import ACTIVE, PENDING, Ledger, command_proof
+from ares.ledger import (
+    ACTIVE,
+    MAX_ORDER_UNITS,
+    PENDING,
+    Ledger,
+    command_proof,
+    lot_override,
+)
 from ares.market_data import Quotes, limit_price
 from ares.models import (
     IST,
@@ -107,6 +114,7 @@ class Engine:
             for row in db.all(f"SELECT id FROM trades WHERE state IN {ACTIVE}"):
                 db.finalize(row["id"])
         db.status("mode", self.mode)
+        db.status("lot_controls", "enabled")
         db.status("paused", str(self.paused).lower())
         db.status(
             "reconciliation",
@@ -325,7 +333,15 @@ class Engine:
             return reason, None, None, perf_counter_ns()
         validated = perf_counter_ns()
         key = f"{msg.source}/{msg.message_id}"
-        quantity = policy.lots * contract.lot
+        lots = lot_override(db.setting(f"lots_override_{self.mode}"), policy.lots)
+        quantity = lots * contract.lot
+        if quantity > MAX_ORDER_UNITS:
+            return (
+                "requested lot count exceeds the supported order quantity",
+                None,
+                None,
+                validated,
+            )
         db.write(
             """INSERT INTO trades(
                    id,source,message,signal,strategy,bias,day,security,expiry,lot,tick,mode,
@@ -665,8 +681,16 @@ class Engine:
             result = "applied"
             if not 0 <= time() - created <= 15:
                 result = "expired"
-            elif action in {"live", "resume", "emergency"} and not verified:
+            elif (
+                action in {"live", "shadow", "resume", "emergency"}
+                or action.startswith("lots:")
+            ) and not verified:
                 result = "invalid control authorization"
+            elif action.startswith("lots:"):
+                with db.db:
+                    result = self.apply_lot_request(action)
+                    db.write("UPDATE commands SET result=? WHERE id=?", (result, key))
+                continue
             elif action == "live" and not self.live_ready():
                 result = "LIVE readiness blocked"
             elif action in {"shadow", "live"}:
@@ -686,6 +710,30 @@ class Engine:
             with db.db:
                 db.write("UPDATE commands SET result=? WHERE id=?", (result, key))
         self.wakeup.set()
+
+    def apply_lot_request(self, action: str) -> str:
+        _, _, request = action.partition(":")
+        mode, _, value = request.partition(":")
+        lots = lot_override(value, 0)
+        policy = self.settings.live if self.mode == Mode.LIVE else self.settings.shadow
+        max_lot = max(
+            (
+                contract.lot
+                for contract in self.instruments.by_id.values()
+                if policy
+                and (policy.expiry is None or contract.expiry == policy.expiry)
+            ),
+            default=0,
+        )
+        if mode != self.mode:
+            return "entry mode changed before lot request"
+        if not lots or not max_lot or lots * max_lot > MAX_ORDER_UNITS:
+            return "requested lot count exceeds the supported order quantity or contract is unavailable"
+        self.ledger.write(
+            "INSERT INTO status VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"lots_override_{self.mode}", str(lots)),
+        )
+        return "applied"
 
     def prepare_exits(self) -> None:
         db = self.ledger

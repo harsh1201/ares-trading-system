@@ -38,6 +38,8 @@ Use `python -m ares.onboard --native-dhan` from the project environment to enter
 
 Native recovery uses the original correlation ID and reconciles fills against Dhan's trade book even when new entries switch to SHADOW. Dhan describes OCO cancellation when a linked target or stop executes. Its public API documents per-leg modification and cancellation. ARES leaves working protection intact when provider closure, emergency exit or square-off requests an early exit, and displays the unresolved exit. A standalone ARES sell requires confirmed terminal linked legs and reconciled residual ownership. Keep native LIVE gated until account order permissions, IP compatibility and a protected broker-supported early exit are verified.
 
+Recurring startup and recovery use the weekday 08:30–15:35 IST window. The recovery task checks exposure at 15:30 and checks again before stopping at or after 15:35. ARES checks ledger ownership, pending intents and linked legs. A deployed native account also requires a read-only broker flatness check. Uncertain results preserve processes, and the manual stop marker prevents automatic recovery until an explicit start.
+
 ### Standalone configuration
 
 1. Copy `.env.example` to `.env` and `config/example.toml` to `config/local.toml`. Enter Telegram API ID and hash, Dhan client ID and token with Data API access, and a strong random dashboard control secret locally.

@@ -1,12 +1,16 @@
 """Render the dashboard with a real fixture ledger through Streamlit AppTest."""
 
 import asyncio
+from dataclasses import replace
+from datetime import time
+from decimal import Decimal
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
 
 from ares import config
-from ares.ledger import utc
+from ares.ledger import Ledger, command_proof, enqueue_command, utc
+from ares.models import Event, Kind
 from ares.replay import (
     ENTRY,
     SECURITY,
@@ -22,6 +26,7 @@ def test_dashboard_render_and_pause(tmp_path: Path, monkeypatch) -> None:
     script = config.ROOT / "src/ares/dashboard.py"
     engine = demo_engine(tmp_path / "data/demo.sqlite3")
     engine.recover()
+    engine.secret = "fixture-control"
     engine.ledger.status("runtime", "fixture replay")
     engine.ledger.status("heartbeat", utc())
     asyncio.run(replay_demo(engine))
@@ -29,27 +34,170 @@ def test_dashboard_render_and_pause(tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(config, "ROOT", tmp_path)
         monkeypatch.setattr(config, "PRIVATE", tmp_path / "data/private")
         monkeypatch.setenv("ARES_DASHBOARD_DEMO", "1")
+        monkeypatch.setenv("ARES_CONTROL_SECRET", "fixture-control")
         app = AppTest.from_file(str(script)).run()
         assert not app.exception
         body = " ".join(item.proto.body for item in app.get("html"))
-        assert "ARES Trading System" in body and "SHADOW" in body
-        assert "Closed trades" in body and "Gross session P&amp;L" in body.replace(
-            "&", "&amp;"
+        assert "<h1>ARES</h1>" in body and "SHADOW" in body
+        assert "Closed trades" in body and "Daily gross P&amp;L" in body
+        assert "Cumulative realized equity" in [item.value for item in app.subheader]
+        assert any(
+            item.value.startswith("Drawdown from realized peak ·")
+            for item in app.subheader
         )
         assert (
             "Simulated acknowledgement" in body
             and "Broker acknowledgement</td>" not in body
         )
-        assert any(
-            item.label == "Activate LIVE for new entries" and item.disabled
-            for item in app.button
-        )
-        pause = next(item for item in app.button if item.label == "Pause new entries")
+        assert not any(item.label == "Apply mode request" for item in app.button)
+        pause = next(item for item in app.button if item.label == "Pause entries")
+        assert pause.disabled
+        app.text_input[0].set_value("fixture-control").run()
+        pause = next(item for item in app.button if item.label == "Pause entries")
+        assert not pause.disabled
         pause.click().run()
         assert not app.exception
         engine.control()
         assert engine.paused
     finally:
+        engine.ledger.db.close()
+
+
+def test_account_mode_pending_entry_and_exit_evidence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    script = config.ROOT / "src/ares/dashboard.py"
+    native_path = tmp_path / "data/ares-native.sqlite3"
+    engine = demo_engine(native_path)
+    original = Ledger(tmp_path / "data/ares.sqlite3")
+    engine.recover()
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(config, "PRIVATE", tmp_path / "data/private")
+    monkeypatch.setenv("ARES_CONNECTED_SHADOW", "1")
+    monkeypatch.setenv("ARES_CONTROL_SECRET", "fixture-control")
+    monkeypatch.delenv("ARES_DASHBOARD_DEMO", raising=False)
+    settings = engine.settings
+    shadow = replace(
+        settings.shadow,
+        product="INTRADAY",
+        independent_exit=True,
+        entry_buffer_inr=Decimal("0.50"),
+        entry_cutoff=time(15),
+        square_off=time(15, 10),
+    )
+    live = replace(
+        shadow,
+        lots=2,
+        confirmed=True,
+        exclusive_intraday=True,
+        entry_buffer_inr=None,
+        session_day=shadow.expiry,
+        session_start=time(9, 15),
+        session_end=time(15),
+    )
+    native_settings = replace(
+        settings, shadow=shadow, live=live, native_live_account="9901"
+    )
+    monkeypatch.setattr(
+        config,
+        "load_settings",
+        lambda *, native=False: (native_settings if native else settings),
+    )
+    try:
+        app = AppTest.from_file(str(script)).run()
+        assert [tab.label for tab in app.tabs] == ["Overview", "Analytics"]
+        app.selectbox[0].set_value("MOM · INTRADAY").run()
+        assert not app.exception
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert "MOM · INTRADAY" in body
+        assert "No active runtime configuration." in body
+        assert "Staged LIVE configuration" in [item.value for item in app.subheader]
+        assert "No native Super Orders recorded." in [item.value for item in app.info]
+        assert "Dhan Super Order" in body
+
+        db = engine.ledger
+        seed_quote(engine)
+        assert engine.ingest(message(1, fixture(ENTRY))) == "entry prepared"
+        with db.db:
+            db.message(message(2, "fixture update"), Event(Kind.INFO, "fixture"))
+            db.message(
+                message(3, "fixture unsupported"), Event(Kind.UNSUPPORTED, "fixture")
+            )
+            db.write("INSERT INTO market_marks VALUES (?,?,?)", ("other", "150", utc()))
+        for key, value in {
+            "mode": "SHADOW",
+            "runtime": "running",
+            "heartbeat": utc(),
+            "telegram": "connected",
+            "quotes": "1/2 fresh executable books",
+            "native_live_enabled": "yes",
+            "reconciliation": "verified",
+        }.items():
+            db.status(key, value)
+        enqueue_command(native_path, "emergency", "fixture-control")
+        app.run()
+        assert not app.exception
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert "0/1 required contracts have fresh quotes." in body
+        assert "Simulated orders" in body and "Dhan Super Order" in body
+        assert "Active configuration · SHADOW" in [item.value for item in app.subheader]
+        assert "Queued" in body and "Flat confirmed" not in body
+        captions = " ".join(item.value for item in app.caption)
+        assert "1 pending without a fill" in captions and "1 pending orders" in captions
+        assert (
+            "1 lifecycle updates" in captions
+            and "1 unsupported / parser failures" in captions
+        )
+        assert app.number_input[0].disabled
+        app.text_input[0].set_value("fixture-control").run()
+        assert not app.number_input[0].disabled
+        app.number_input[0].set_value(2).run()
+        lot_request = db.one("SELECT * FROM commands WHERE action='lots:SHADOW:2'")
+        assert lot_request and lot_request["result"] is None
+        assert lot_request["proof"] == command_proof(
+            lot_request["id"],
+            lot_request["action"],
+            lot_request["created"],
+            "fixture-control",
+        )
+        assert app.number_input[0].value == 2
+        assert "Confirmed: 1 lot" in " ".join(item.value for item in app.caption)
+        assert "Simulated acknowledgement" in body
+        perf = next(radio for radio in app.radio if radio.label == "Execution records")
+        perf.set_value("LIVE").run()
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert (
+            "Broker acknowledgement" in body and "Simulated acknowledgement" not in body
+        )
+        assert "Active configuration · SHADOW" in [item.value for item in app.subheader]
+
+        with db.db:
+            db.write("UPDATE commands SET result='applied' WHERE action='emergency'")
+        app.run()
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert (
+            "Owned exposure or outstanding orders remain." in body
+            and "Flat confirmed" not in body
+        )
+        with db.db:
+            db.write("UPDATE orders SET status='SKIPPED'")
+            row = db.one("SELECT id FROM trades")
+            assert row is not None
+            db.finalize(row["id"])
+        app.run()
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert "Flat confirmed for this ledger" in body and ">Idle</b>" in body
+        db.status("runtime", "stopped")
+        app.run()
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert "Flat status is unconfirmed" in body and "Last reported mode" in body
+        assert all(
+            item.disabled
+            for item in app.button
+            if item.label in {"Pause entries", "Request emergency exit"}
+        )
+    finally:
+        original.db.close()
         engine.ledger.db.close()
 
 
@@ -74,9 +222,7 @@ def test_dashboard_marks_open_trades_from_fresh_ledger_quotes(
         app = AppTest.from_file(str(script)).run()
         assert not app.exception
         trades = next(
-            item.proto.body
-            for item in app.get("html")
-            if "Current option price" in item.proto.body
+            item.proto.body for item in app.get("html") if "Best bid" in item.proto.body
         )
         assert "₹99.95" in trades and 'class="num loss"' in trades
         with engine.ledger.db:
@@ -87,9 +233,7 @@ def test_dashboard_marks_open_trades_from_fresh_ledger_quotes(
         app.run()
         assert not app.exception
         trades = next(
-            item.proto.body
-            for item in app.get("html")
-            if "Current option price" in item.proto.body
+            item.proto.body for item in app.get("html") if "Best bid" in item.proto.body
         )
         assert "₹99.95" not in trades
         assert any(">Stale</span>" in item.proto.body for item in app.get("html"))
