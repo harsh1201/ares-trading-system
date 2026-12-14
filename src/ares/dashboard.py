@@ -21,13 +21,8 @@ from ares.statistics import distribution
 DEMO = os.environ.get("ARES_DASHBOARD_DEMO") == "1"
 CONNECTED = os.environ.get("ARES_CONNECTED_SHADOW") == "1"
 NATIVE_LIVE_VIEW = os.environ.get("ARES_NATIVE_LIVE_DASHBOARD") == "1"
-PATH = ROOT / (
-    "data/demo.sqlite3"
-    if DEMO
-    else "data/ares-native.sqlite3"
-    if NATIVE_LIVE_VIEW
-    else "data/ares.sqlite3"
-)
+SHADOW_PATH = ROOT / "data/ares.sqlite3"
+NATIVE_PATH = ROOT / "data/ares-native.sqlite3"
 TABS = (
     "Overview",
     "Trades",
@@ -53,7 +48,6 @@ STAGES = (
         "Exit trigger → simulated dispatch",
     ),
 )
-SIGNAL_KINDS = ("entry", "info", "stop_update", "exit", "partial_exit")
 
 
 def read(db: sqlite3.Connection, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
@@ -180,6 +174,8 @@ def health_rows(
             "Waiting",
             "Quote feed is idle until a contract is tracked.",
         )
+    elif quotes.startswith("stream connected"):
+        quote_state, quote_detail = "Waiting", quotes
     else:
         quote_state, quote_detail = (
             "Waiting",
@@ -210,7 +206,10 @@ def health_rows(
     }:
         ready = "Verified"
     if ready == "Waiting":
-        reason = "Waiting for a connected source and fresh quote coverage."
+        reason = (
+            "Waiting for source connectivity or a fresh executable book. "
+            "Each new entry is checked against its own contract."
+        )
     rows = [
         ("Telegram", telegram_state, telegram_detail),
         ("Dhan", broker_state, broker_detail),
@@ -249,7 +248,7 @@ def session_metrics(
     db: sqlite3.Connection,
     mode: str,
     window: tuple[str, str],
-) -> tuple[float | None, int, int, int, int]:
+) -> tuple[float | None, int, int]:
     positions = read(
         db,
         """SELECT COUNT(*) FILTER (WHERE remaining>0) AS open,
@@ -262,43 +261,43 @@ def session_metrics(
     )[0]
     pnl = read(
         db,
-        """WITH session_orders AS (
-               SELECT o.id, t.fee,
-                      SUM(CASE WHEN o.side='SELL' THEN f.quantity *
-                          (CAST(f.price AS REAL) - t.avg_buy) ELSE 0 END) AS realized
-               FROM fills f JOIN orders o ON o.id=f.order_id JOIN ownership t ON t.id=o.trade
-               WHERE t.mode=? AND f.observed_at>=? AND f.observed_at<?
-               GROUP BY o.id
-           ) SELECT SUM(realized-CAST(fee AS REAL)) AS net FROM session_orders""",
+        """SELECT SUM(f.quantity * (CAST(f.price AS REAL) - t.avg_buy)) AS gross
+           FROM fills f JOIN orders o ON o.id=f.order_id JOIN ownership t ON t.id=o.trade
+           WHERE t.mode=? AND o.side='SELL' AND f.observed_at>=? AND f.observed_at<?""",
         (mode, *window),
-    )[0]["net"]
-    signals = read(
+    )[0]["gross"]
+    return pnl, positions["open"], positions["closed"]
+
+
+def signal_metrics(db: sqlite3.Connection, window: tuple[str, str]) -> dict[str, Any]:
+    return read(
         db,
-        """WITH decisions AS (
-               SELECT m.source,m.message,MAX(CASE WHEN
-                   m.outcome IN ('provider update recorded','full exit requested','partial exit requested')
-                   OR (m.outcome='entry prepared' AND NOT EXISTS (
-                       SELECT 1 FROM orders o WHERE o.trade=m.trade AND o.side='BUY'
-                       AND o.status IN ('SKIPPED','CANCELLED','REJECTED','EXPIRED')
-                       AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.order_id=o.id)
-                   ))
-               THEN 1 ELSE 0 END) AS accepted
+        """WITH revisions AS (
+               SELECT m.*, json_extract(m.event,'$.kind') AS kind,
+                      EXISTS(SELECT 1 FROM orders o JOIN fills f ON f.order_id=o.id
+                             WHERE o.trade=m.trade AND o.side='BUY') AS executed,
+                      EXISTS(SELECT 1 FROM orders o WHERE o.trade=m.trade AND o.side='BUY'
+                             AND o.status IN ('PREPARED','SENDING','OPEN','UNCERTAIN')) AS pending
                FROM messages m
                WHERE m.observed_at>=? AND m.observed_at<?
-               AND json_extract(m.event,'$.kind') IN (?,?,?,?,?)
-               AND m.outcome<>'historical; audit only'
-               GROUP BY m.source,m.message
-           ) SELECT COUNT(*) AS received, COUNT(*) FILTER (WHERE accepted=0) AS skipped
-           FROM decisions""",
-        (*window, *SIGNAL_KINDS),
+                 AND m.outcome NOT IN ('historical; audit only','sample or replay signal; audit only')
+           ), messages_by_id AS (
+               SELECT MAX(kind='entry') AS entry_signal,
+                      MAX(kind IN ('info','stop_update','exit','partial_exit')) AS lifecycle,
+                      MAX(kind='unsupported') AS parse_failure,
+                      MAX(CASE WHEN kind='entry' THEN executed ELSE 0 END) AS executed,
+                      MAX(CASE WHEN kind='entry' THEN pending ELSE 0 END) AS pending
+               FROM revisions GROUP BY source,message
+           )
+           SELECT count(*) AS messages, count(*) FILTER (WHERE entry_signal) AS entries,
+                  count(*) FILTER (WHERE entry_signal AND executed) AS executed,
+                  count(*) FILTER (WHERE entry_signal AND NOT executed AND NOT pending) AS rejected,
+                  count(*) FILTER (WHERE lifecycle AND NOT coalesce(entry_signal,0)) AS lifecycle,
+                  count(*) FILTER (WHERE parse_failure AND NOT coalesce(entry_signal,0)
+                                    AND NOT coalesce(lifecycle,0)) AS parse_failures
+           FROM messages_by_id""",
+        window,
     )[0]
-    return (
-        pnl,
-        positions["open"],
-        positions["closed"],
-        signals["received"],
-        signals["skipped"],
-    )
 
 
 def session_latency(
@@ -390,9 +389,14 @@ def config_rows(
         )
     buffer = "—"
     if policy:
+        price_buffer = (
+            settings.shadow.entry_buffer_inr
+            if settings and mode == "LIVE" and policy.independent_exit
+            else policy.entry_buffer_inr
+        )
         buffer = (
-            f"{money(float(policy.entry_buffer_inr))} above ask"
-            if policy.entry_buffer_inr is not None
+            f"{money(float(price_buffer))} above ask"
+            if price_buffer is not None
             else f"{policy.buffer_ticks} ticks above ask"
         )
     sources = (
@@ -422,7 +426,9 @@ def pill(label: str, kind: str | None = None) -> str:
     return f'<span class="ares-pill {escape(state)}"><i></i>{escape(label)}</span>'
 
 
-def header(status: dict[str, str], mode: str, online: bool, now: datetime) -> None:
+def header(
+    status: dict[str, str], mode: str, online: bool, now: datetime, account: str
+) -> None:
     state, _ = admission(status, online)
     runtime = (
         "Online"
@@ -439,6 +445,7 @@ def header(status: dict[str, str], mode: str, online: bool, now: datetime) -> No
           <h1>ARES Trading System</h1></div>
           <div class="ares-header-data">
             <div><span>Mode</span>{pill(mode, mode.lower())}</div>
+            <div><span>Account</span><b>{escape(account)}</b></div>
             <div><span>Runtime</span>{pill(runtime, "connected" if online else "stale")}</div>
             <div><span>Entry admission</span>{pill(state, "verified" if state == "Enabled" else "blocked")}</div>
             <div><span>Last update</span><b>{last_update}{" IST" if last_update != "—" else ""}</b></div>
@@ -456,20 +463,26 @@ def overview(
     health: list[tuple[str, str, str]],
     configuration: list[tuple[str, str]],
 ) -> None:
-    pnl, opened, closed, signals, skipped = session_metrics(db, mode, window)
+    pnl, opened, closed = session_metrics(db, mode, window)
+    signals = signal_metrics(db, window)
     timing_count = timing.get(DISPATCH, {}).get("samples", 0)
     p95 = timing.get(DISPATCH, {}).get("p95")
     metrics = (
         (
-            "Session P&L",
+            "Gross session P&L",
             money(pnl, signed=True),
-            "Realized INR · estimated fees",
+            "Realized INR",
             pnl_class(pnl),
         ),
         ("Open positions", str(opened), f"{mode} positions", ""),
         ("Closed trades", str(closed), "Closed this session", ""),
-        ("Signals received", str(signals), "Classified this session", ""),
-        ("Rejected or skipped", str(skipped), "Signals this session", ""),
+        ("Entry signals", str(signals["entries"]), "Classified this session", ""),
+        (
+            "Executed / rejected",
+            f"{signals['executed']} / {signals['rejected']}",
+            "Entries across this ledger",
+            "",
+        ),
         (
             "Execution latency",
             f"{p95:,.2f} ms" if p95 is not None else "—",
@@ -550,7 +563,7 @@ def trade_rows(
     rows = read(
         db,
         f"""SELECT t.id,t.signal,t.source,t.message,t.security,t.expiry,t.requested,t.bought,t.sold,t.lot,
-                  t.remaining,t.avg_buy,t.avg_sell,t.mode,t.state,t.estimated_fees,
+                  t.remaining,t.avg_buy,t.avg_sell,t.mode,t.state,
                   {levels},
                   MIN(f.observed_at) FILTER (WHERE o.side='BUY') AS first_entry,
                   MAX(f.observed_at) FILTER (WHERE o.side='SELL') AS last_exit
@@ -572,11 +585,7 @@ def trade_rows(
         pnl = None
         if avg_buy is not None and (not row["remaining"] or mark is not None):
             realized = ((avg_sell or avg_buy) - avg_buy) * row["sold"]
-            pnl = (
-                realized
-                + ((mark or avg_buy) - avg_buy) * row["remaining"]
-                - row["estimated_fees"]
-            )
+            pnl = realized + ((mark or avg_buy) - avg_buy) * row["remaining"]
         quantity = (
             f"{row['bought']:,} / {row['requested']:,}"
             if row["bought"] != row["requested"]
@@ -606,8 +615,16 @@ def trade_rows(
     return result
 
 
-def display_signals(db: sqlite3.Connection, status: dict[str, str]) -> None:
-    st.subheader("Recent signals")
+def display_signals(
+    db: sqlite3.Connection, status: dict[str, str], window: tuple[str, str]
+) -> None:
+    counts = signal_metrics(db, window)
+    st.caption(
+        f"{counts['messages']} Telegram messages · {counts['entries']} entries · "
+        f"{counts['executed']} executed · {counts['rejected']} rejected · "
+        f"{counts['lifecycle']} lifecycle updates · {counts['parse_failures']} parser failures"
+    )
+    st.subheader("Recent Telegram messages")
     rows = read(
         db,
         """SELECT source,message,operation,observed_at,outcome,
@@ -630,7 +647,7 @@ def display_signals(db: sqlite3.Connection, status: dict[str, str]) -> None:
     )
 
 
-def display_orders(db: sqlite3.Connection) -> None:
+def display_orders(db: sqlite3.Connection, *, native_view: bool) -> None:
     st.subheader("Orders")
     orders = read(
         db,
@@ -688,6 +705,48 @@ def display_orders(db: sqlite3.Connection) -> None:
         ],
         "No fills recorded.",
     )
+    journal_exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='super_order_attempts'"
+    ).fetchone()
+    if native_view and not journal_exists:
+        st.info("No native Super Orders recorded.")
+    if journal_exists:
+        st.subheader("Super Orders and protective legs")
+        legs = read(
+            db,
+            """SELECT t.signal,a.parent_id,l.name,l.broker_id,l.status,l.quantity,l.filled
+               FROM super_order_attempts a JOIN orders o ON o.id=a.entry
+               JOIN trades t ON t.id=o.trade
+               LEFT JOIN super_order_legs l ON l.entry=a.entry
+               ORDER BY o.rowid DESC,l.name LIMIT 150""",
+        )
+        table(
+            (
+                "Signal",
+                "Parent order",
+                "Leg",
+                "Broker order",
+                "Status",
+                "Units",
+                "Filled",
+            ),
+            [
+                [
+                    (f"#{row['signal']}" if row["signal"] else "—", "num"),
+                    (row["parent_id"] or "Awaiting reconciliation", "num"),
+                    ((row["name"] or "").replace("_", " ").title() or "—", ""),
+                    (row["broker_id"] or "—", "num"),
+                    (row["status"] or "Unverified", ""),
+                    (
+                        str(row["quantity"]) if row["quantity"] is not None else "—",
+                        "num",
+                    ),
+                    (str(row["filled"]) if row["filled"] is not None else "—", "num"),
+                ]
+                for row in legs
+            ],
+            "No native Super Orders recorded.",
+        )
 
 
 def display_latency(timing: dict[str, dict[str, float | int]], mode: str) -> None:
@@ -723,12 +782,13 @@ def display_latency(timing: dict[str, dict[str, float | int]], mode: str) -> Non
     )
 
 
-def controls(path: Path, native_ready: bool = False) -> None:
-    if NATIVE_LIVE_VIEW and not native_ready:
-        st.info("LIVE is disabled in connected SHADOW.")
-        return
-    if CONNECTED and not native_ready:
-        st.info("LIVE is disabled in connected SHADOW.")
+def controls(path: Path, *, online: bool, native_ready: bool) -> None:
+    if not online:
+        st.info("Controls are unavailable while this account runtime is offline.")
+    elif CONNECTED and not native_ready:
+        st.info(
+            "LIVE activation requires a verified native account and runtime readiness."
+        )
     secret = load_secrets().control
     entered = st.text_input("Control secret", type="password")
     authorized = bool(secret) and hmac.compare_digest(entered, secret)
@@ -743,7 +803,7 @@ def controls(path: Path, native_ready: bool = False) -> None:
             ("Emergency exit owned trades", "emergency", True),
         )
     ):
-        blocked = not authorized or (confirm and not confirmed)
+        blocked = not online or not authorized or (confirm and not confirmed)
         if columns[i % len(columns)].button(
             label,
             disabled=blocked or (action == "live" and (DEMO or not native_ready)),
@@ -754,16 +814,19 @@ def controls(path: Path, native_ready: bool = False) -> None:
 
 
 @st.fragment(run_every=timedelta(seconds=2))
-def monitor(path: Path) -> None:
+def monitor(path: Path, *, native_view: bool = False) -> None:
+    account = "Fixture" if DEMO else "Native Dhan" if native_view else "Original SHADOW"
     if not path.is_file():
-        header({}, "SHADOW" if CONNECTED or DEMO else "—", False, datetime.now(UTC))
+        header({}, "—", False, datetime.now(UTC), account)
         st.info("Waiting for the ARES ledger.")
         return
     settings = None
     config_error = ""
     if not DEMO:
         try:
-            settings = load_settings()
+            settings = load_settings(native=native_view)
+            if native_view and settings.native_live_account:
+                account = f"Dhan · ending {settings.native_live_account[-4:]}"
         except (OSError, ValueError) as exc:
             config_error = str(exc)
     quote_age = settings.quote_age if settings else 3.0
@@ -774,22 +837,29 @@ def monitor(path: Path) -> None:
             db.execute("SELECT key,value FROM status WHERE key!='dhan_account'")
         )
         now = datetime.now(UTC)
-        mode = status.get("mode", "SHADOW" if CONNECTED or DEMO else "—")
+        mode = status.get("mode", "—" if native_view else "SHADOW")
         online = fresh(status.get("heartbeat"), now, 5) and status.get("runtime") in {
             "running",
             "fixture replay",
         }
-        header(status, mode, online, now)
+        header(status, mode, online, now, account)
         window = session_window(now)
-        timing = session_latency(db, mode, window)
-        configuration = config_rows(settings, mode, index, status, db)
+        overview_mode = (
+            mode
+            if mode in {"SHADOW", "LIVE"}
+            else ("LIVE" if native_view else "SHADOW")
+        )
+        timing = session_latency(db, overview_mode, window)
+        configuration = config_rows(
+            settings, "LIVE" if native_view else mode, index, status, db
+        )
         tabs = st.tabs(TABS)
         with tabs[0]:
             if config_error:
                 st.error(config_error)
             overview(
                 db,
-                mode,
+                overview_mode,
                 window,
                 timing,
                 health_rows(status, now, quote_age, online),
@@ -798,11 +868,11 @@ def monitor(path: Path) -> None:
         with tabs[1]:
             st.subheader("Positions and trades")
             st.caption(
-                "Units shown as filled / requested when different. Current price uses the fresh best bid. P&L includes estimated fees."
+                "Units shown as filled / requested when different. Gross P&L uses confirmed fills and fresh best bids for open units."
             )
             if settings and settings.shadow.independent_exit:
                 st.caption(
-                    "SHADOW protection uses fresh local option quotes and simulated fills. Broker protection is unavailable on the shared account."
+                    "SHADOW exits use fresh local option quotes and simulated fills."
                 )
             table(
                 (
@@ -817,7 +887,7 @@ def monitor(path: Path) -> None:
                     "Option SL",
                     "Option T1",
                     "Exit price",
-                    "P&L",
+                    "Gross P&L",
                     "Status",
                     "Exit trigger",
                     "Entry (IST)",
@@ -828,11 +898,27 @@ def monitor(path: Path) -> None:
                 "No positions or trades recorded.",
             )
         with tabs[2]:
-            display_signals(db, status)
+            display_signals(db, status, window)
         with tabs[3]:
-            display_orders(db)
+            display_orders(db, native_view=native_view)
         with tabs[4]:
-            display_latency(timing, mode)
+            perf_mode = (
+                st.radio(
+                    "Execution records",
+                    ("SHADOW", "LIVE"),
+                    index=int(overview_mode == "LIVE"),
+                    horizontal=True,
+                    key="performance_mode",
+                )
+                if native_view
+                else "SHADOW"
+            )
+            display_latency(
+                timing
+                if perf_mode == overview_mode
+                else session_latency(db, perf_mode, window),
+                perf_mode,
+            )
         with tabs[5]:
             left, right = st.columns([1, 1])
             with left:
@@ -849,13 +935,22 @@ def monitor(path: Path) -> None:
                     "SELECT action,result FROM commands ORDER BY rowid DESC LIMIT 20",
                 )
                 db.rollback()
-                if NATIVE_LIVE_VIEW and status.get("native_protection"):
+                if native_view and status.get("native_protection"):
                     st.caption(status["native_protection"])
+                if native_view and (not settings or not settings.native_live_verified):
+                    st.warning(
+                        "LIVE locked. Verify Trading API permissions and the registered IP. "
+                        "The documented API has no verified atomic exit for an active Super Order."
+                    )
                 controls(
                     path,
-                    NATIVE_LIVE_VIEW
-                    and online
-                    and status.get("native_live_enabled") == "yes",
+                    online=online,
+                    native_ready=(
+                        native_view
+                        and online
+                        and status.get("native_live_enabled") == "yes"
+                        and status.get("live_ready") == "yes"
+                    ),
                 )
                 if commands:
                     st.subheader("Recent commands")
@@ -876,4 +971,15 @@ st.set_page_config(page_title="ARES Trading System", layout="wide")
 st.html(
     f"<style>{Path(__file__).with_suffix('.css').read_text(encoding='utf-8')}</style>"
 )
-monitor(PATH)
+if DEMO:
+    monitor(ROOT / "data/demo.sqlite3")
+else:
+    native_view = (
+        st.sidebar.radio(
+            "Account ledger",
+            ("Original SHADOW", "Native Dhan"),
+            index=int(NATIVE_LIVE_VIEW),
+        )
+        == "Native Dhan"
+    )
+    monitor(NATIVE_PATH if native_view else SHADOW_PATH, native_view=native_view)

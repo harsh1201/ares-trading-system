@@ -285,6 +285,10 @@ def test_native_engine_production_transport_is_scoped(
         assert (
             engine.ingest(replay_message(FIXTURES[-1], 2, NOW)) == "full exit requested"
         )
+        if external_or_target == "early":
+            enqueue_command(path, "shadow", "controls")
+            engine.control()
+            assert engine.mode == Mode.SHADOW
         remote.external = external_or_target == "external"
         remote.external_parked = external_or_target == "parked"
         await engine.dispatch_once()
@@ -295,12 +299,17 @@ def test_native_engine_production_transport_is_scoped(
         if remote.external or remote.external_parked:
             assert remote.mutations == ["super/orders"] and not engine.live_ready()
         else:
-            assert remote.mutations == [
-                "super/orders",
-                "super/orders/1001/TARGET_LEG",
-                "super/orders/1001/STOP_LOSS_LEG",
-                "standalone exit",
-            ]
+            assert remote.mutations == ["super/orders"]
+            assert engine.ledger.trade(TRADE)["remaining"] == 65
+            assert "protective legs remain" in engine.ledger.setting(
+                "native_protection"
+            )
+            remote.native_target_filled = True
+            remote.target, remote.stop = "TRADED", "CANCELLED"
+            await engine.reconcile_once()
+            assert engine.ledger.trade(TRADE)["remaining"] == 0
+            assert engine.ledger.trade(TRADE)["exit_trigger"] == "option T1"
+            assert remote.mutations == ["super/orders"]
 
     try:
         asyncio.run(run())

@@ -33,7 +33,7 @@ def test_dashboard_render_and_pause(tmp_path: Path, monkeypatch) -> None:
         assert not app.exception
         body = " ".join(item.proto.body for item in app.get("html"))
         assert "ARES Trading System" in body and "SHADOW" in body
-        assert "Closed trades" in body and "Session P&amp;L" in body.replace(
+        assert "Closed trades" in body and "Gross session P&amp;L" in body.replace(
             "&", "&amp;"
         )
         assert (

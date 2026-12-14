@@ -38,6 +38,10 @@ from ares.super_orders import (
 MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL, Kind.STOP})
 OUTSIDE_ENTRY_BRACKET = "executable quote outside option SL/T1 bracket"
 ENTRY_LIMIT_AT_TARGET = "entry limit reaches or exceeds option T1"
+NATIVE_EXIT_BLOCKED = (
+    "Native exit requested. Dhan has no verified atomic API exit. "
+    "Existing protective legs remain in place; review the owned Super Order in Dhan."
+)
 
 
 class Engine:
@@ -673,6 +677,10 @@ class Engine:
                 db.status("paused", str(self.paused).lower())
             elif action == "emergency":
                 self.emergency()
+                if self.native and db.one(
+                    "SELECT 1 FROM trades WHERE mode='LIVE' AND option_sl IS NOT NULL AND close_all=1 AND state IN ('ENTRY','EXIT') LIMIT 1"
+                ):
+                    result = "entries paused; native exit requested, awaiting protected resolution"
             else:
                 result = "unknown command"
             with db.db:
@@ -1150,6 +1158,17 @@ class Engine:
                     (trigger, order["trade"]),
                 )
             db.finalize(order["trade"])
+            if (
+                db.trade(order["trade"])["state"] == "CLOSED"
+                and order["trade"] in self.exit_receipts
+            ):
+                db.latency(
+                    "exit_to_flat_observed",
+                    Mode.LIVE,
+                    elapsed_ms(
+                        self.exit_receipts.pop(order["trade"]), perf_counter_ns()
+                    ),
+                )
 
     async def reconcile_native(
         self,
@@ -1161,6 +1180,7 @@ class Engine:
         owned_parents: set[str] = set()
         cancellations: list[tuple[Ticket, str, LegName]] = []
         problem = ""
+        exit_waiting = False
         for order in db.all("""SELECT o.*,t.mode,t.security,t.product,t.option_sl,t.option_t1,t.close_all,t.day
             FROM orders o JOIN trades t ON t.id=o.trade
             WHERE t.mode='LIVE' AND t.option_sl IS NOT NULL AND o.side='BUY'
@@ -1206,10 +1226,17 @@ class Engine:
             trade = db.trade(order["trade"])
             if remaining and status != "protected" and not trade["close_all"]:
                 problem = "native protection is not verified"
-            if (trade["close_all"] or (entry.filled > 0 and not remaining)) and order[
-                "day"
-            ] == datetime.now(IST).date().isoformat():
-                # Keep the stop working until the entry remainder and target are terminal.
+            if (
+                trade["close_all"]
+                and working
+                and (remaining or entry.status not in TERMINAL)
+            ):
+                exit_waiting = True
+            if (
+                entry.filled > 0
+                and not remaining
+                and order["day"] == (datetime.now(IST).date().isoformat())
+            ):
                 next_leg = next(
                     (
                         leg
@@ -1218,19 +1245,20 @@ class Engine:
                     ),
                     None,
                 )
-                quote = self.quotes.get(order["security"])
                 if (
                     next_leg
+                    and next_leg.name != "ENTRY_LEG"
                     and next_leg.status in {"PENDING", "PART_TRADED", "OPEN"}
-                    and (
-                        next_leg.name == "ENTRY_LEG"
-                        or not remaining
-                        or (quote and quote.bid_qty >= trade["lot"])
-                    )
                 ):
                     cancellations.append((ticket, entry.broker_id, next_leg.name))
         db.status(
-            "native_protection", problem or "owned native leg evidence reconciled"
+            "native_protection",
+            problem
+            or (
+                NATIVE_EXIT_BLOCKED
+                if exit_waiting
+                else "owned native leg evidence reconciled"
+            ),
         )
         return linked, owned_parents, cancellations, problem
 
@@ -1342,12 +1370,7 @@ class Engine:
                 ticket, parent, name = cancellations[0]
 
                 def before_cancel(remaining: int) -> bool:
-                    quote = self.quotes.get(ticket.security_id)
-                    if (
-                        name != "ENTRY_LEG"
-                        and remaining
-                        and (quote is None or quote.bid_qty < remaining)
-                    ):
+                    if remaining:
                         return False
                     if not self.protection or not self.protection.record_cancel_attempt(
                         ticket.correlation, name

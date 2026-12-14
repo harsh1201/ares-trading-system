@@ -160,7 +160,8 @@ def test_delayed_shadow_rejects_book_or_limit_at_bracket(
     book(engine, bid, ask)
     asyncio.run(engine.dispatch_once())
     assert engine.ledger.trade(TRADE)["remaining"] == 0
-    assert engine.ledger.one("SELECT status FROM orders")["status"] == "SKIPPED"
+    order = engine.ledger.one("SELECT status FROM orders")
+    assert order is not None and order["status"] == "SKIPPED"
 
 
 def test_delayed_shadow_rejects_entry_after_same_day_closure(engine: Engine) -> None:

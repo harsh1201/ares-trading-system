@@ -6,9 +6,10 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from struct import Struct
 from time import perf_counter_ns
+from typing import Protocol
 from urllib.parse import urlencode
 
-from websockets.asyncio.client import ClientConnection, connect
+from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from ares.execution import Engine
@@ -21,6 +22,11 @@ DEPTH = Struct("<IIHHff")
 FULL_SIZE = 162
 FULL_DEPTH_OFFSET = 62
 BATCH = 100
+
+
+class MarketSocket(Protocol):
+    async def send(self, message: str) -> None: ...
+    async def recv(self) -> str | bytes: ...
 
 
 def full_book(
@@ -48,7 +54,7 @@ def full_book(
     )
 
 
-async def subscription(socket: ClientConnection, code: int, keys: set[str]) -> None:
+async def subscription(socket: MarketSocket, code: int, keys: set[str]) -> None:
     identifiers = sorted(keys)
     for index in range(0, len(identifiers), BATCH):
         chunk = identifiers[index : index + BATCH]
@@ -66,7 +72,7 @@ async def subscription(socket: ClientConnection, code: int, keys: set[str]) -> N
         )
 
 
-async def stream_session(socket: ClientConnection, engine: Engine) -> None:
+async def stream_session(socket: MarketSocket, engine: Engine) -> None:
     subscribed: set[str] = set()
     expiry = engine.settings.shadow.expiry
     warm = {

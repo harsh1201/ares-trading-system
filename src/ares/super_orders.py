@@ -320,6 +320,10 @@ class SuperOrderAdapter:
         remaining = entry.filled - target.filled - stop.filled
         if remaining < 0:
             raise BrokerError("Super Order sell fills exceed its entry")
+        if name == "ENTRY_LEG" or remaining:
+            raise BrokerError(
+                "Cancellation could remove protection from a filled entry"
+            )
         await self.dhan.request(
             "DELETE",
             f"super/orders/{parent}/{name}",
