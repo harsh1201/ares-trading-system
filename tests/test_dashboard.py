@@ -40,10 +40,12 @@ def test_dashboard_render_and_pause(tmp_path: Path, monkeypatch) -> None:
         body = " ".join(item.proto.body for item in app.get("html"))
         assert "<h1>ARES</h1>" in body and "SHADOW" in body
         assert "Closed trades" in body and "Daily gross P&amp;L" in body
-        assert "Cumulative realized equity" in [item.value for item in app.subheader]
-        assert any(
-            item.value.startswith("Drawdown from realized peak ·")
-            for item in app.subheader
+        assert "Cumulative realized P&L" in [item.value for item in app.subheader]
+        assert "Cumulative realized P&amp;L" in body
+        assert "Maximum drawdown" in body
+        assert "Entry (IST)" in body and "Exit (IST)" in body
+        assert not any(
+            "Drawdown from realized peak" in item.value for item in app.subheader
         )
         assert (
             "Simulated acknowledgement" in body
@@ -106,7 +108,6 @@ def test_account_mode_pending_entry_and_exit_evidence(
     try:
         app = AppTest.from_file(str(script)).run()
         assert [tab.label for tab in app.tabs] == ["Overview", "Analytics"]
-        app.selectbox[0].set_value("MOM · INTRADAY").run()
         assert not app.exception
         body = " ".join(item.proto.body for item in app.get("html"))
         assert app.selectbox[0].value == "MOM · INTRADAY"
@@ -114,6 +115,20 @@ def test_account_mode_pending_entry_and_exit_evidence(
         assert "Staged LIVE configuration" in [item.value for item in app.subheader]
         assert "No native Super Orders recorded." in [item.value for item in app.info]
         assert "Dhan Super Order" in body
+        assert "Terminal" not in body
+        assert "Collector offline" in body
+        assert "ares-connections" not in " ".join(
+            item.proto.body
+            for item in app.get("html")
+            if not item.proto.body.startswith("<style>")
+        )
+        captions = " ".join(item.value for item in app.caption)
+        assert "Verify protected early exit and 15:10 IST square-off" in captions
+        assert "source IP" not in captions
+        app.selectbox[0].set_value("Original SHADOW").run()
+        assert not app.exception
+        assert "Configured SHADOW policy" in [item.value for item in app.subheader]
+        app.selectbox[0].set_value("MOM · INTRADAY").run()
 
         db = engine.ledger
         seed_quote(engine)

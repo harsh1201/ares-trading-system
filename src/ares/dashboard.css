@@ -145,7 +145,7 @@
   font-variant-numeric: tabular-nums;
   letter-spacing: -.035em;
 }
-.ares-analytics-summary { grid-template-columns: repeat(6,minmax(0,1fr)); }
+.ares-analytics-summary { grid-template-columns: repeat(7,minmax(0,1fr)); }
 .ares-analytics-summary strong { font-size: clamp(1rem,2vw,1.48rem); }
 .ares-chart-label { display: flex; justify-content: space-between; color: var(--ares-muted); font-size: .76rem; font-weight: 540; }
 .ares-chart-label span { font-variant-numeric: tabular-nums; color: var(--ares-faint); }
