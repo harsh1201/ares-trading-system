@@ -54,17 +54,18 @@ class OrderBook:
                         orderStatus="REJECTED", omsErrorDescription="Insufficient funds"
                     )
             elif row["orderType"] == "STOP_LOSS":
-                assert (row["triggerPrice"], row["price"], row["validity"]) == (
-                    75.25,
-                    75.2,
-                    "DAY",
-                )
+                assert (row["triggerPrice"], row["price"], row["validity"]) in {
+                    (75.25, 75.2, "DAY"),
+                    (96.6, 96.55, "DAY"),
+                }
                 if self.scenario == "reject":
                     self.orders[identifier]["orderStatus"] = "REJECTED"
             else:
                 assert row["orderType"] == "LIMIT" and row["validity"] == "IOC"
-                if self.scenario == "partial_exit":
-                    self.fill(identifier, 65)
+                if self.scenario == "partial_exit" or (
+                    self.scenario == "partial_t1" and identifier == "3"
+                ):
+                    self.fill(identifier, 65 if self.scenario == "partial_exit" else 20)
                     self.orders[identifier]["orderStatus"] = "CANCELLED"
                 else:
                     self.fill(identifier, row["quantity"])
@@ -159,22 +160,27 @@ class OrderBook:
 
 
 @pytest.mark.parametrize(
-    "scenario",
-    [
-        "t1",
-        "partial",
-        "race",
-        "restart",
-        "reject",
-        "partial_exit",
-        "stop_ack",
-        "validation",
-        "funds",
-        "expired_without_quote",
+    ("scenario", "lots"),
+    [("ladder", n) for n in range(1, 11)]
+    + [
+        ("t1", 1),
+        ("partial", 2),
+        ("race", 2),
+        ("restart", 2),
+        ("reject", 2),
+        ("partial_exit", 2),
+        ("stop_ack", 1),
+        ("validation", 1),
+        ("funds", 1),
+        ("expired_without_quote", 1),
+        ("partial_t1", 2),
+        ("partial_entry_t1", 3),
+        ("supersede_t1", 2),
+        ("t1_book_lost", 2),
     ],
 )
 def test_normal_orders_reconcile_owned_stops_and_residual(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, lots: int
 ) -> None:
     class SessionClock(Clock):
         current = NOW
@@ -185,7 +191,6 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
 
     monkeypatch.setattr("ares.execution.datetime", SessionClock)
     path = tmp_path / "normal.sqlite3"
-    lots = 1 if scenario in {"validation", "funds", "expired_without_quote"} else 2
     fixture = make_engine(path, lots=lots)
     fixture.ledger.db.close()
     settings = replace(
@@ -238,6 +243,16 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
             assert not engine.live_configured(NOW + timedelta(days=1))
             engine.control()
             assert engine.mode == Mode.LIVE
+            if scenario == "validation":
+                invalid = (
+                    FIXTURES[0]
+                    .replace("LAB-472", "LAB-470")
+                    .replace("₹141.20", "₹110.00")
+                )
+                assert engine.ingest(replay_message(invalid, 10, NOW)) == (
+                    "valid tick-aligned option SL, T1 and T2 required"
+                )
+                assert not remote.mutations
             assert (
                 engine.ingest(replay_message(FIXTURES[0], 1, NOW)) == "entry prepared"
             )
@@ -271,11 +286,17 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 )
                 assert engine.ledger.trade(TRADE)["remaining"] == 0
                 return
-            units = CONTRACT.lot if scenario == "partial" else lots * CONTRACT.lot
+            units = (
+                2 * CONTRACT.lot
+                if scenario == "partial_entry_t1"
+                else CONTRACT.lot
+                if scenario == "partial"
+                else lots * CONTRACT.lot
+            )
             remote.fill("1", units)
             await engine.reconcile_once()
             assert not engine.live_ready()
-            if scenario == "partial":
+            if scenario in {"partial", "partial_entry_t1"}:
                 assert remote.mutations[-1] == ("DELETE", "1")
                 await engine.reconcile_once()
             await engine.dispatch_once()
@@ -289,6 +310,90 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
             if scenario == "stop_ack":
                 assert engine.ledger.active()[0]["status"] == "OPEN"
                 assert remote.mutations == [("POST", "1"), ("POST", "2")]
+
+            if scenario in {
+                "ladder",
+                "partial_entry_t1",
+                "partial_t1",
+                "supersede_t1",
+                "t1_book_lost",
+            }:
+                trade = engine.ledger.trade(TRADE)
+                first = (
+                    (units // CONTRACT.lot // 2) * CONTRACT.lot
+                    if units > CONTRACT.lot
+                    else units
+                )
+                assert trade["t1_quantity"] == first
+                assert trade["runner_stop"] is None
+                book(engine, "119.60", "119.70")
+                await engine.reconcile_once()
+                assert remote.mutations[-1] == ("DELETE", "2")
+                await engine.dispatch_once()
+                assert (
+                    "3" not in remote.orders
+                )  # The old stop must be terminal before the sell.
+                await engine.reconcile_once()
+                if scenario == "supersede_t1":
+                    engine.emergency()
+                if scenario == "t1_book_lost":
+                    book(engine, "118.80", "118.90")
+                    await engine.dispatch_once()
+                    assert "3" not in remote.orders
+                    await engine.dispatch_once()
+                    assert remote.orders["3"]["orderType"] == "STOP_LOSS"
+                    assert remote.orders["3"]["triggerPrice"] == 75.25
+                    assert remote.orders["3"]["quantity"] == units
+                    return
+                await engine.dispatch_once()
+                assert remote.orders["3"]["quantity"] == (
+                    units if scenario == "supersede_t1" else first
+                )
+                await engine.reconcile_once()
+                if first == units or scenario == "supersede_t1":
+                    assert engine.ledger.trade(TRADE)["remaining"] == 0
+                    return
+
+                if scenario == "partial_t1":
+                    assert engine.ledger.trade(TRADE)["runner_stop"] is None
+                    await engine.dispatch_once()
+                    assert remote.orders["4"]["triggerPrice"] == 75.25
+                    assert remote.orders["4"]["quantity"] == units - 20
+                    await engine.reconcile_once()
+                    book(engine, "119.60", "119.70")
+                    await engine.reconcile_once()
+                    await engine.reconcile_once()
+                    await engine.dispatch_once()
+                    assert remote.orders["5"]["quantity"] == first - 20
+                    await engine.reconcile_once()
+
+                assert engine.ledger.trade(TRADE)["runner_stop"] == "96.60"
+                # Recover the tranche and desired stop before the replacement was sent.
+                engine.ledger.db.close()
+                engine = open_engine()
+                book(engine, "120.00", "120.10")
+                await engine.reconcile_once()
+                await engine.dispatch_once()
+                stop_id = str(len(remote.orders))
+                residual = units - first
+                assert remote.orders[stop_id]["orderType"] == "STOP_LOSS"
+                assert remote.orders[stop_id]["triggerPrice"] == 96.6
+                assert remote.orders[stop_id]["quantity"] == residual
+                await engine.reconcile_once()
+                book(engine, "119.60", "119.70")
+                await engine.reconcile_once()
+                assert remote.orders[stop_id]["orderStatus"] == "PENDING"
+                book(engine, "141.20", "141.25")
+                await engine.reconcile_once()
+                assert remote.mutations[-1] == ("DELETE", stop_id)
+                await engine.reconcile_once()
+                await engine.dispatch_once()
+                assert remote.orders[str(len(remote.orders))]["quantity"] == residual
+                await engine.reconcile_once()
+                assert engine.ledger.trade(TRADE)["remaining"] == 0
+                assert engine.ledger.trade(TRADE)["sold"] == units
+                assert engine.ledger.trade(TRADE)["exit_trigger"] == "option T2"
+                return
 
             if scenario == "validation":
                 assert engine.live_ready()

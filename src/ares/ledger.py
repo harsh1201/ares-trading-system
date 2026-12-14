@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS trades (
     note TEXT NOT NULL DEFAULT '', last_stop TEXT,
     option_sl TEXT, option_t1 TEXT, exit_trigger TEXT,
     normal_order INTEGER NOT NULL DEFAULT 0,
+    option_t2 TEXT, t1_quantity INTEGER, runner_stop TEXT,
     UNIQUE(source, message), UNIQUE(source, signal, day)
 );
 CREATE INDEX IF NOT EXISTS trades_state ON trades(state);
@@ -38,7 +39,8 @@ CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY, trade TEXT NOT NULL REFERENCES trades(id), side TEXT NOT NULL,
     quantity INTEGER NOT NULL, price TEXT, status TEXT NOT NULL DEFAULT 'PREPARED',
     broker_id TEXT UNIQUE, broker_status TEXT, cancel_sent INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', trigger_price TEXT
+    created_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', trigger_price TEXT,
+    t1_tranche INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_pending_order ON orders(trade)
     WHERE status IN ('PREPARED','SENDING','OPEN','UNCERTAIN');
@@ -132,17 +134,28 @@ class Ledger:
         }:
             self.write("ALTER TABLE latency ADD COLUMN observed_at TEXT")
         trade_columns = {row["name"] for row in self.all("PRAGMA table_info(trades)")}
-        for column in ("option_sl", "option_t1", "exit_trigger"):
+        for column in (
+            "option_sl",
+            "option_t1",
+            "exit_trigger",
+            "option_t2",
+            "runner_stop",
+        ):
             if column not in trade_columns:
                 self.write(f"ALTER TABLE trades ADD COLUMN {column} TEXT")
         if "normal_order" not in trade_columns:
             self.write(
                 "ALTER TABLE trades ADD COLUMN normal_order INTEGER NOT NULL DEFAULT 0"
             )
-        if "trigger_price" not in {
-            row["name"] for row in self.all("PRAGMA table_info(orders)")
-        }:
+        if "t1_quantity" not in trade_columns:
+            self.write("ALTER TABLE trades ADD COLUMN t1_quantity INTEGER")
+        order_columns = {row["name"] for row in self.all("PRAGMA table_info(orders)")}
+        if "trigger_price" not in order_columns:
             self.write("ALTER TABLE orders ADD COLUMN trigger_price TEXT")
+        if "t1_tranche" not in order_columns:
+            self.write(
+                "ALTER TABLE orders ADD COLUMN t1_tranche INTEGER NOT NULL DEFAULT 0"
+            )
         self.write("CREATE INDEX IF NOT EXISTS latency_session ON latency(observed_at)")
 
     def write(self, statement: str, values: tuple = ()) -> sqlite3.Cursor:
@@ -201,12 +214,18 @@ class Ledger:
             )
 
     def intent(
-        self, trade: str, side: Side, quantity: int, trigger: str | None = None
+        self,
+        trade: str,
+        side: Side,
+        quantity: int,
+        trigger: str | None = None,
+        *,
+        t1_tranche: bool = False,
     ) -> str:
         key = "ares" + uuid4().hex[:20]
         self.write(
-            "INSERT INTO orders(id,trade,side,quantity,created_at,trigger_price) VALUES (?,?,?,?,?,?)",
-            (key, trade, side, quantity, utc(), trigger),
+            "INSERT INTO orders(id,trade,side,quantity,created_at,trigger_price,t1_tranche) VALUES (?,?,?,?,?,?,?)",
+            (key, trade, side, quantity, utc(), trigger, int(t1_tranche)),
         )
         return key
 

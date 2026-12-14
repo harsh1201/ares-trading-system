@@ -507,7 +507,11 @@ def config_rows(
     exit_policy = "Provider instructions only" if policy else "—"
     timing = "—"
     if policy and policy.independent_exit and policy.entry_cutoff and policy.square_off:
-        exit_policy = "Full exit at option T1 or SL"
+        exit_policy = (
+            "50/50 at option T1 and T2 · runner stop at entry"
+            if mode == "LIVE" and lots > 1
+            else "Full exit at option T1 or SL"
+        )
         timing = (
             f"Entries close {policy.entry_cutoff:%H:%M} · "
             f"square-off{' request' if mode == 'LIVE' else ''} {policy.square_off:%H:%M} IST"
@@ -733,7 +737,7 @@ def overview(
                 "Entry",
                 "Best bid",
                 "SL",
-                "T1",
+                "Next target",
                 "Unrealized P&L",
                 "Mode",
             ),
@@ -849,7 +853,21 @@ def trade_rows(
     trade_columns = {row[1] for row in db.execute("PRAGMA table_info(trades)")}
     levels = ",".join(
         f"t.{name}" if name in trade_columns else f"NULL AS {name}"
-        for name in ("option_sl", "option_t1", "exit_trigger")
+        for name in (
+            "option_sl",
+            "option_t1",
+            "exit_trigger",
+            "runner_stop",
+            "option_t2",
+        )
+    )
+    order_columns = {row[1] for row in db.execute("PRAGMA table_info(orders)")}
+    runner_working = (
+        """EXISTS (SELECT 1 FROM orders p WHERE p.trade=t.id AND p.status='OPEN'
+            AND p.broker_status='PENDING' AND p.cancel_sent=0
+            AND p.quantity=t.remaining AND p.trigger_price=t.runner_stop)"""
+        if {"runner_stop"} <= trade_columns and {"trigger_price"} <= order_columns
+        else "0"
     )
     window_filter = (
         """HAVING MAX(f.observed_at) FILTER (WHERE o.side='SELL')>=?
@@ -861,7 +879,7 @@ def trade_rows(
         db,
         f"""SELECT t.id,t.signal,t.source,t.message,t.security,t.expiry,t.requested,t.bought,t.sold,t.lot,
                   t.remaining,t.avg_buy,t.avg_sell,t.mode,t.state,
-                  {levels},
+                  {levels}, {runner_working} AS runner_working,
                   MIN(f.observed_at) FILTER (WHERE o.side='BUY') AS first_entry,
                   MAX(f.observed_at) FILTER (WHERE o.side='SELL') AS last_exit
            FROM ownership t
@@ -890,6 +908,11 @@ def trade_rows(
                 if open_only
                 else realized + ((mark or avg_buy) - avg_buy) * row["remaining"]
             )
+        stop = row["runner_stop"] or row["option_sl"]
+        shown_stop = money(float(stop)) if stop else "—"
+        if open_only and row["runner_stop"] and not row["runner_working"]:
+            shown_stop += " · pending"
+        target = row["option_t2"] if row["runner_stop"] else row["option_t1"]
         quantity = (
             f"{row['bought']:,} / {row['requested']:,}"
             if row["bought"] != row["requested"]
@@ -905,13 +928,18 @@ def trade_rows(
                 (f"{row['remaining']:,}", "num"),
                 (money(avg_buy), "num"),
                 (money(mark), "num"),
-                (money(float(row["option_sl"])) if row["option_sl"] else "—", "num"),
-                (money(float(row["option_t1"])) if row["option_t1"] else "—", "num"),
+                (shown_stop, "num"),
+                (money(float(target)) if target else "—", "num"),
                 (money(avg_sell), "num"),
                 (money(pnl, signed=True), f"num {pnl_class(pnl)}"),
                 (row["state"].replace("_", " ").title(), ""),
                 (
-                    {"option T1": "T1", "option SL": "SL", "telegram": "Signal"}.get(
+                    {
+                        "option T1": "T1",
+                        "option T2": "T2",
+                        "option SL": "SL",
+                        "telegram": "Signal",
+                    }.get(
                         row["exit_trigger"],
                         (row["exit_trigger"] or "—").replace("_", " "),
                     ),

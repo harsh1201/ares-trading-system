@@ -6,7 +6,7 @@ import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from datetime import time as clock_time
-from decimal import Decimal, DecimalException
+from decimal import ROUND_CEILING, Decimal, DecimalException
 from time import perf_counter_ns, time
 
 from ares.broker import TERMINAL, BrokerError, LiveBroker, Shadow
@@ -380,6 +380,29 @@ class Engine:
             reason = "active signal capacity reached"
         if reason or not contract or not policy:
             return reason, None, None, perf_counter_ns()
+        normal_live = self.normal_native and self.mode == Mode.LIVE
+        option_t2 = None
+        if normal_live:
+            levels = event.option_targets
+            stop = event.option_stop
+            if (
+                levels is None
+                or stop is None
+                or not all(level.is_finite() for level in (stop, *levels))
+                or not contract.tick
+                < stop
+                < levels[0]
+                < levels[1]
+                <= MAX_OPTION_PRICE_INR
+                or any(level % contract.tick for level in (stop, *levels))
+            ):
+                return (
+                    "valid tick-aligned option SL, T1 and T2 required",
+                    None,
+                    None,
+                    perf_counter_ns(),
+                )
+            option_t2 = str(levels[1])
         validated = perf_counter_ns()
         key = f"{msg.source}/{msg.message_id}"
         lots = lot_override(db.setting(f"lots_override_{self.mode}"), policy.lots)
@@ -415,14 +438,14 @@ class Engine:
                 str(policy.estimated_fee),
                 msg.sent_at.isoformat(),
                 str(event.stop),
-                int(self.normal_native and self.mode == Mode.LIVE),
+                int(normal_live),
             ),
         )
         if policy.independent_exit:
             assert event.option_stop is not None and event.option_targets is not None
             db.write(
-                "UPDATE trades SET option_sl=?,option_t1=? WHERE id=?",
-                (str(event.option_stop), str(event.option_targets[0]), key),
+                "UPDATE trades SET option_sl=?,option_t1=?,option_t2=? WHERE id=?",
+                (str(event.option_stop), str(event.option_targets[0]), option_t2, key),
             )
         return "entry prepared", key, db.intent(key, Side.BUY, quantity), validated
 
@@ -555,7 +578,7 @@ class Engine:
         )
         row = db.one(
             """SELECT id FROM orders WHERE trade=? AND status='PREPARED'
-               AND (side='BUY' OR quantity<?)""",
+               AND (side='BUY' OR quantity<? OR t1_tranche=1)""",
             (key, remaining),
         )
         if row:
@@ -603,22 +626,37 @@ class Engine:
             return
         db = self.ledger
         candidates = db.all(
-            """SELECT id,mode,option_sl,option_t1 FROM trades
-               WHERE security=? AND (mode='SHADOW' OR normal_order=1) AND product='INTRADAY'
-               AND state='OPEN' AND option_sl IS NOT NULL AND close_all=0
-               AND (? IS NULL OR id=?)""",
+            """SELECT t.* FROM ownership t
+               WHERE t.security=? AND (t.mode='SHADOW' OR t.normal_order=1)
+               AND t.product='INTRADAY' AND t.state='OPEN' AND t.option_sl IS NOT NULL
+               AND t.close_all=0 AND (? IS NULL OR t.id=?)
+               AND (t.option_t2 IS NULL OR (
+                   t.exit_block=0 AND t.t1_quantity IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM orders o WHERE o.trade=t.id AND o.status='OPEN'
+                       AND o.broker_status='PENDING' AND o.cancel_sent=0
+                       AND o.trigger_price=coalesce(t.runner_stop,t.option_sl)
+                       AND o.quantity=t.remaining)))""",
             (security, trade, trade),
         )
         for row in candidates:
+            runner = row["runner_stop"] is not None
+            target = row["option_t2"] if runner else row["option_t1"]
             if row["mode"] == Mode.SHADOW and quote.bid <= Decimal(row["option_sl"]):
                 trigger = "option SL"
-            elif quote.bid >= Decimal(row["option_t1"]):
-                trigger = "option T1"
+            elif quote.bid >= Decimal(target):
+                trigger = "option T2" if runner else "option T1"
             else:
                 continue
             with db.db:
-                self.request_close(row["id"], trigger)
+                if trigger == "option T1" and row["t1_quantity"] is not None:
+                    db.write(
+                        "UPDATE trades SET exit_target=?,state='EXIT' WHERE id=?",
+                        (row["t1_quantity"], row["id"]),
+                    )
+                else:
+                    self.request_close(row["id"], trigger)
             self.exit_receipts[row["id"]] = received
+            self.reconcile_wakeup.set()
             self.wakeup.set()
 
     def intraday_tick(self, now: datetime) -> None:
@@ -863,9 +901,19 @@ class Engine:
                     if row["close_all"]
                     else row["exit_target"] - row["sold"]
                 )
-                if quantity > 0:
+                if 0 < quantity <= row["remaining"]:
+                    t1_tranche = bool(
+                        row["option_t2"]
+                        and not row["close_all"]
+                        and not row["runner_stop"]
+                    )
                     created.append(
-                        (db.intent(row["id"], Side.SELL, quantity), row["id"])
+                        (
+                            db.intent(
+                                row["id"], Side.SELL, quantity, t1_tranche=t1_tranche
+                            ),
+                            row["id"],
+                        )
                     )
         for key, trade in created:
             self.intents[key] = perf_counter_ns()
@@ -968,6 +1016,12 @@ class Engine:
             if trade["mode"] == Mode.SHADOW
             else self.quotes.get(trade["security"])
         )
+        if order["t1_tranche"] and (
+            quote is None
+            or quote.bid < Decimal(trade["option_t1"])
+            or quote.bid_qty <= 0
+        ):
+            return None, "T1 book lost before tranche dispatch"
         if quote is None:
             return None, "awaiting fresh executable quote"
         managed_buy = (
@@ -1042,6 +1096,8 @@ class Engine:
             )
         except (DecimalException, ValueError):
             return None, "executable limit invalid: unsupported price arithmetic"
+        if order["t1_tranche"]:
+            price = max(price, Decimal(trade["option_t1"]))
         if managed_buy and price >= Decimal(trade["option_t1"]):
             return None, ENTRY_LIMIT_AT_TARGET
         if (
@@ -1250,6 +1306,54 @@ class Engine:
                 ),
             )
             total = sum(fill.quantity for fill in snapshot.fills)
+            if status in TERMINAL and total and order["side"] == Side.BUY:
+                row = db.trade(trade)
+                if row["option_t2"] is not None and row["t1_quantity"] is None:
+                    whole_lots = total // row["lot"]
+                    t1_quantity = (
+                        (whole_lots // 2) * row["lot"] if whole_lots >= 2 else total
+                    )
+                    db.write(
+                        "UPDATE trades SET t1_quantity=? WHERE id=?",
+                        (t1_quantity, trade),
+                    )
+            if order["t1_tranche"] and status in TERMINAL:
+                row = db.trade(trade)
+                if not row["close_all"]:
+                    runner_stop = None
+                    if row["sold"] == row["t1_quantity"] and row["remaining"]:
+                        entries = db.all(
+                            """SELECT f.price,f.quantity FROM fills f JOIN orders o ON o.id=f.order_id
+                               WHERE o.trade=? AND o.side='BUY'""",
+                            (trade,),
+                        )
+                        weighted = sum(
+                            Decimal(f["price"]) * f["quantity"] for f in entries
+                        )
+                        tick = Decimal(row["tick"])
+                        stop = (weighted / row["bought"] / tick).to_integral_value(
+                            rounding=ROUND_CEILING
+                        ) * tick
+                        runner_stop = str(stop)
+                    db.write(
+                        """UPDATE trades SET exit_target=0,runner_stop=?,exit_block=?,
+                           note=? WHERE id=?""",
+                        (
+                            runner_stop,
+                            int(not total),
+                            ""
+                            if total
+                            else "T1 order ended without a fill; restoring protection for review",
+                            trade,
+                        ),
+                    )
+                    if row["remaining"]:
+                        self.exit_receipts.pop(trade, None)
+                    else:
+                        db.write(
+                            "UPDATE trades SET exit_trigger='option T1' WHERE id=?",
+                            (trade,),
+                        )
             if order["trigger_price"] is not None and total:
                 db.write(
                     "UPDATE trades SET exit_trigger=COALESCE(exit_trigger,'option SL') WHERE id=?",
@@ -1258,6 +1362,7 @@ class Engine:
             if (
                 order["side"] == Side.SELL
                 and order["trigger_price"] is None
+                and not order["t1_tranche"]
                 and status in TERMINAL
                 and total < order["quantity"]
                 and not (
@@ -1277,6 +1382,14 @@ class Engine:
                 and status in TERMINAL
                 and (row := db.trade(trade))["remaining"] > 0
                 and not row["close_all"]
+                and (
+                    total
+                    or not (
+                        status == "CANCELLED"
+                        and order["cancel_sent"]
+                        and row["exit_target"] > row["sold"]
+                    )
+                )
             ):
                 self.request_close(trade, "broker stop ended with residual exposure")
             for phase, reached in (
@@ -1316,15 +1429,24 @@ class Engine:
         with db.db:
             rows = db.all(
                 f"""SELECT t.* FROM ownership t WHERE t.normal_order=1
-                    AND t.remaining>0 AND t.day=? AND (t.close_all=0 OR t.exit_block=1)
+                    AND t.remaining>0 AND t.day=?
+                    AND ((t.close_all=0 AND t.exit_target<=t.sold) OR t.exit_block=1)
                     AND NOT EXISTS (
                         SELECT 1 FROM orders o WHERE o.trade=t.id AND o.status IN {PENDING})
-                    AND (SELECT trigger_price FROM orders o WHERE o.trade=t.id
-                         ORDER BY o.rowid DESC LIMIT 1) IS NULL""",
+                    AND NOT EXISTS (
+                        SELECT 1 FROM orders o WHERE o.trade=t.id
+                        AND o.id=(SELECT x.id FROM orders x WHERE x.trade=t.id ORDER BY x.rowid DESC LIMIT 1)
+                        AND o.trigger_price IS NOT NULL
+                        AND NOT (o.status='CANCELLED' AND o.cancel_sent=1 AND t.exit_block=0))""",
                 (datetime.now(IST).date().isoformat(),),
             )
             for row in rows:
-                db.intent(row["id"], Side.SELL, row["remaining"], row["option_sl"])
+                db.intent(
+                    row["id"],
+                    Side.SELL,
+                    row["remaining"],
+                    row["runner_stop"] or row["option_sl"],
+                )
 
     async def dispatch_once(self) -> None:
         self.prepare_normal_stops()
@@ -1342,6 +1464,7 @@ class Engine:
                         ENTRY_LIMIT_AT_TARGET,
                         "invalid native stop price",
                         "closure superseded unsent protection",
+                        "T1 book lost before tranche dispatch",
                     }:
                         db.write(
                             "UPDATE orders SET status='SKIPPED',note=? WHERE id=?",
@@ -1349,6 +1472,13 @@ class Engine:
                         )
                         if reason == "stop breached before protection was sent":
                             self.request_close(order["trade"], "option SL")
+                            self.wakeup.set()
+                        if reason == "T1 book lost before tranche dispatch":
+                            db.write(
+                                "UPDATE trades SET exit_target=0 WHERE id=?",
+                                (order["trade"],),
+                            )
+                            self.exit_receipts.pop(order["trade"], None)
                             self.wakeup.set()
                         db.finalize(order["trade"])
                         self.forget(order["id"])
@@ -1622,7 +1752,14 @@ class Engine:
                             )
                             or (
                                 ticket.trigger is not None
-                                and row["close_all"]
+                                and (
+                                    row["close_all"]
+                                    or (
+                                        row["exit_target"] > row["sold"]
+                                        and quote is not None
+                                        and quote.bid >= Decimal(row["option_t1"])
+                                    )
+                                )
                                 and not row["exit_block"]
                                 and policy is not None
                                 and policy.session_start is not None
@@ -1716,7 +1853,16 @@ class Engine:
             ):
                 ticket, remote = normal_cancels[0]
                 quote = self.quotes.get(ticket.security_id)
-                if ticket.trigger is None or (quote is not None and quote.bid_qty > 0):
+                owned = db.one(
+                    "SELECT trade FROM orders WHERE id=?", (ticket.correlation,)
+                )
+                trade = db.trade(owned["trade"]) if owned else None
+                if ticket.trigger is None or (
+                    quote is not None
+                    and quote.bid_qty > 0
+                    and trade is not None
+                    and (trade["close_all"] or quote.bid >= Decimal(trade["option_t1"]))
+                ):
                     with db.db:
                         db.write(
                             "UPDATE orders SET cancel_sent=1 WHERE id=?",
