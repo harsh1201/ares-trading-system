@@ -16,6 +16,8 @@ estimated_fee = "0"
 [runtime]
 # For connected SHADOW, change only after validating provider-authorized examples.
 provider_format_confirmed = false
+# Provisional managed SHADOW research setting. Telegram freshness remains max_age.
+# shadow_provider_max_age = 180
 max_age = 8.0
 quote_age = 3.0
 market_trade_age = 30.0

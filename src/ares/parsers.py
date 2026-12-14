@@ -20,6 +20,7 @@ PRICE = re.compile(rf"({NUMBER})")
 STOP = re.compile(rf"({NUMBER})(?:\s*\(Spot Ref\))?")
 TARGETS = re.compile(rf"T1=({NUMBER})\s*\|\s*T2=({NUMBER})")
 OPTION_PRICE = re.compile(rf"₹\s*({NUMBER})")
+T2_OPTION_STOP = re.compile(rf"₹\s*({NUMBER})(?: \(Moved to T1; ATR above\))?")
 OPTION_ENTRY = re.compile(rf"₹\s*({NUMBER})(?:\s*\(LTP:\s*₹\s*({NUMBER})\))?")
 OPTION_TARGETS = re.compile(rf"T1=₹\s*({NUMBER})\s*\|\s*T2=₹\s*({NUMBER})")
 ESTIMATED_EXIT = re.compile(rf"₹\s*({NUMBER})(?:\s*\(₹\s*([+-]?{NUMBER})\s*/\s*lot\))?")
@@ -37,7 +38,8 @@ TARGET_ACTION = re.compile(r"Target ([12]) Reached!", re.I)
 MODEL_BOOKED = re.compile(r"\b([1-9][0-9]{0,2})% model-booked\b", re.I)
 MODEL_RUNNER = re.compile(r"\b([1-9][0-9]{0,2})% Runner active\b", re.I)
 RUNNER_CLOSED = re.compile(
-    r"Option Stop Loss Hit\. Final ([1-9][0-9]{0,2})% Runner Closed(?: \(Score: [0-9]+ retained\))?\.",
+    r"(?:Option Stop Loss Hit|T1 Trailing Stop Loss Hit)\. Final "
+    r"([1-9][0-9]{0,2})% Runner Closed(?: \(Score: [0-9]+ retained\))?\.",
     re.I,
 )
 INITIAL_OPTION_STOP_CLOSED = re.compile(
@@ -157,6 +159,7 @@ def provisional(text: str) -> Event:
         "Status",
         "Trigger Source",
         "Active Option SL",
+        "Option SL",
         "Estimated Option Exit",
         "Estimated Trade PnL",
     }:
@@ -206,6 +209,12 @@ def update(fields: dict[str, str], base: Event) -> Event:
     if status == "PARTIAL_EXIT" and partial:
         return replace(base, kind=Kind.PARTIAL, units=int(partial[1]))
     target = TARGET_ACTION.match(action)
+    if "Option SL" in fields:
+        if status not in {"T2_HIT", "T2_REACHED"} or not target or target[1] != "2":
+            return replace(base, reason="unexpected update field")
+        base = replace(
+            base, option_stop=optional_price(fields, "Option SL", T2_OPTION_STOP)
+        )
     if (status in INFO and action) or (
         status == "T2_REACHED" and target and target[1] == "2"
     ):

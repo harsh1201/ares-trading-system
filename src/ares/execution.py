@@ -29,6 +29,8 @@ from ares.models import (
 from ares.parsers import PARSERS
 
 MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL, Kind.STOP})
+OUTSIDE_ENTRY_BRACKET = "executable quote outside option SL/T1 bracket"
+ENTRY_LIMIT_AT_TARGET = "entry limit reaches or exceeds option T1"
 
 
 class Engine:
@@ -113,6 +115,11 @@ class Engine:
         db = self.ledger
         order = trade = None
         validated = parsed
+        research_age = (
+            self.settings.shadow_provider_max_age
+            if self.mode == Mode.SHADOW and event.kind == Kind.ENTRY
+            else None
+        )
         with db.db:
             record = db.message(msg, event)
             if record is None:
@@ -128,11 +135,16 @@ class Engine:
                 outcome = "sample or replay signal; audit only"
             elif self.capture_only:
                 outcome = "capture only; SHADOW execution settings incomplete"
+            elif research_age is not None and (
+                event.provider_at is None or not event.signal
+            ):
+                outcome = "SHADOW research entry requires provider timestamp and explicit signal ID"
             elif (
                 event.kind in MUTATIONS
                 and event.provider_at
-                and abs((msg.sent_at - event.provider_at).total_seconds())
-                > self.settings.max_age
+                and not -self.settings.max_age
+                <= (msg.sent_at - event.provider_at).total_seconds()
+                <= (research_age if research_age is not None else self.settings.max_age)
             ):
                 outcome = "provider and Telegram timestamps disagree"
             elif event.kind in MUTATIONS and db.one(
@@ -260,11 +272,20 @@ class Engine:
         ):
             reason = "duplicate signal lifecycle"
         elif event.signal and db.one(
-            """SELECT 1 FROM messages WHERE source=? AND message>?
-               AND date(sent_at,'+05:30')=? AND outcome='update has no unique active trade'
+            """SELECT 1 FROM messages WHERE source=?
+               AND ((message>? AND outcome='update has no unique active trade')
+                    OR (? AND outcome IN ('update has no unique active trade','historical; audit only')))
+               AND date(sent_at,'+05:30')=?
                AND json_extract(event,'$.signal')=? AND json_extract(event,'$.kind')='exit'
                LIMIT 1""",
-            (msg.source, msg.message_id, day.isoformat(), event.signal),
+            (
+                msg.source,
+                msg.message_id,
+                self.mode == Mode.SHADOW
+                and self.settings.shadow_provider_max_age is not None,
+                day.isoformat(),
+                event.signal,
+            ),
         ):
             reason = "closure already observed before entry delivery"
         elif db.one(
@@ -672,8 +693,20 @@ class Engine:
         )
         if quote is None:
             return None, "awaiting fresh executable quote"
+        managed_buy = (
+            side == Side.BUY
+            and trade["mode"] == Mode.SHADOW
+            and trade["option_sl"] is not None
+            and self.settings.shadow_provider_max_age is not None
+        )
+        if managed_buy and not Decimal(
+            trade["option_sl"]
+        ) < quote.bid <= quote.ask < Decimal(trade["option_t1"]):
+            return None, OUTSIDE_ENTRY_BRACKET
         depth = quote.ask_qty if side == Side.BUY else quote.bid_qty
-        if trade["mode"] == Mode.SHADOW and depth < trade["lot"]:
+        if trade["mode"] == Mode.SHADOW and depth < (
+            order["quantity"] if managed_buy else trade["lot"]
+        ):
             return None, "awaiting sufficient simulated book depth"
         contract = self.instruments.by_id.get(trade["security"])
         if (
@@ -697,6 +730,8 @@ class Engine:
             )
         except (DecimalException, ValueError):
             return None, "executable limit invalid: unsupported price arithmetic"
+        if managed_buy and price >= Decimal(trade["option_t1"]):
+            return None, ENTRY_LIMIT_AT_TARGET
         if (
             price <= 0
             or (side == Side.BUY and price < quote.ask)
@@ -906,11 +941,19 @@ class Engine:
             ticket, reason = self.gate(order)
             if ticket is None:
                 with db.db:
-                    if reason == "retire":
+                    if reason in {
+                        "retire",
+                        OUTSIDE_ENTRY_BRACKET,
+                        ENTRY_LIMIT_AT_TARGET,
+                    }:
                         db.write(
-                            "UPDATE orders SET status='SKIPPED',note='entry expired, paused, or mode changed' "
-                            "WHERE id=?",
-                            (order["id"],),
+                            "UPDATE orders SET status='SKIPPED',note=? WHERE id=?",
+                            (
+                                "entry expired, paused, or mode changed"
+                                if reason == "retire"
+                                else reason,
+                                order["id"],
+                            ),
                         )
                         db.finalize(order["trade"])
                         self.forget(order["id"])

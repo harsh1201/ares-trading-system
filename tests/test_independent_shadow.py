@@ -1,7 +1,8 @@
 import asyncio
 import json
 from collections.abc import Iterator
-from datetime import UTC, date, datetime, time
+from dataclasses import replace
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from time import perf_counter_ns
@@ -94,6 +95,83 @@ def entry(engine: Engine, units: int = 650) -> None:
     book(engine, "95.95", "96.10", units)
     assert ingest(engine, FIXTURES[0], 1) == "entry prepared"
     asyncio.run(engine.dispatch_once())
+
+
+def research_message(mid: int, *, delay: int = 120, telegram_age: int = 0):
+    published = NOW - timedelta(seconds=telegram_age)
+    msg = replay_message(FIXTURES[0], mid, published, observed=NOW)
+    provider = published - timedelta(seconds=delay)
+    return replace(
+        msg,
+        text=msg.text.replace(
+            published.strftime("%H:%M:%S"), provider.strftime("%H:%M:%S"), 1
+        ),
+    )
+
+
+def test_delayed_shadow_entry_keeps_publication_and_duplicate_guards(
+    engine: Engine,
+) -> None:
+    engine.market_state(True)
+    assert (
+        engine.ingest(research_message(1))
+        == "provider and Telegram timestamps disagree"
+    )
+    engine.settings = replace(engine.settings, shadow_provider_max_age=180)
+    assert engine.ingest(research_message(2, telegram_age=9)) == "edited or stale entry"
+    assert (
+        engine.ingest(research_message(3, delay=181))
+        == "provider and Telegram timestamps disagree"
+    )
+    assert (
+        engine.ingest(research_message(4, delay=-9))
+        == "provider and Telegram timestamps disagree"
+    )
+    assert (
+        engine.ingest(replace(research_message(5), historical=True))
+        == "historical; audit only"
+    )
+    msg = research_message(6, delay=180)
+    assert engine.ingest(msg) == "entry prepared"
+    assert engine.ingest(msg) == "duplicate revision"
+    assert engine.ingest(research_message(7)) == "duplicate signal lifecycle"
+    key = f"{SOURCE}/6"
+    for depth, age in [(64, 0), (65, 4_000_000_000)]:
+        book(engine, "95.95", "96.10", depth, age=age)
+        asyncio.run(engine.dispatch_once())
+        assert engine.ledger.trade(key)["remaining"] == 0
+    book(engine, "95.95", "96.10", 65)
+    order = engine.ledger.active()[0]
+    ticket, _ = engine.gate(order)
+    assert ticket and ticket.price == D("96.60")
+    asyncio.run(engine.dispatch_once())
+    assert engine.ledger.trade(key)["remaining"] == 65
+
+
+@pytest.mark.parametrize(
+    ("bid", "ask"), [("75.25", "75.30"), ("119.55", "119.60"), ("119.00", "119.10")]
+)
+def test_delayed_shadow_rejects_book_or_limit_at_bracket(
+    engine: Engine, bid: str, ask: str
+) -> None:
+    engine.settings = replace(engine.settings, shadow_provider_max_age=180)
+    engine.market_state(True)
+    assert engine.ingest(research_message(1)) == "entry prepared"
+    book(engine, bid, ask)
+    asyncio.run(engine.dispatch_once())
+    assert engine.ledger.trade(TRADE)["remaining"] == 0
+    assert engine.ledger.one("SELECT status FROM orders")["status"] == "SKIPPED"
+
+
+def test_delayed_shadow_rejects_entry_after_same_day_closure(engine: Engine) -> None:
+    engine.settings = replace(engine.settings, shadow_provider_max_age=180)
+    engine.market_state(True)
+    assert ingest(engine, FIXTURES[-1], 1) == "update has no unique active trade"
+    assert (
+        engine.ingest(research_message(2))
+        == "closure already observed before entry delivery"
+    )
+    assert not engine.ledger.active()
 
 
 @pytest.mark.parametrize(

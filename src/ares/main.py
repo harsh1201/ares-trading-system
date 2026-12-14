@@ -305,6 +305,13 @@ async def run(demo: bool, connected: bool = False) -> None:
             if capture_reason
             else "execution configured",
         )
+        db.status(
+            "shadow_provider_policy",
+            f"Provisional SHADOW research: {engine.settings.shadow_provider_max_age}s provider discrepancy; "
+            f"{engine.settings.max_age:g}s Telegram freshness"
+            if engine.settings.shadow_provider_max_age is not None
+            else "Strict provider and Telegram freshness",
+        )
         if connected:
             db.status(
                 "reconciliation",

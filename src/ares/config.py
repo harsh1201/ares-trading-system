@@ -114,10 +114,19 @@ class Settings:
     warm_strikes: tuple[int, ...] = ()
     trusted_senders: dict[int, frozenset[int]] = field(default_factory=dict)
     provider_format_confirmed: bool = False
+    shadow_provider_max_age: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.provider_format_confirmed) is not bool:
             raise ValueError("provider_format_confirmed must be a TOML boolean")
+        if self.shadow_provider_max_age is not None and (
+            type(self.shadow_provider_max_age) is not int
+            or self.shadow_provider_max_age <= 0
+            or not self.shadow.independent_exit
+        ):
+            raise ValueError(
+                "shadow_provider_max_age requires managed SHADOW and positive integer seconds"
+            )
         if self.live and self.live.entry_buffer_inr is not None:
             raise ValueError("entry_buffer_inr is available only in SHADOW")
         if self.live and (self.live.independent_exit or self.shadow.independent_exit):

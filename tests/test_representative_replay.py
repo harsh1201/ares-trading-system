@@ -287,6 +287,10 @@ def test_entry_parses_packed_time_spot_and_trade() -> None:
         ("Index Stop Loss Hit before T1. 100% Closed (Score: 4).", Kind.EXIT),
         ("Index Stop Loss Hit before T1. 75% Closed (Score: 4).", Kind.UNSUPPORTED),
         (
+            "T1 Trailing Stop Loss Hit. Final 15% Runner Closed (Score: 4 retained).",
+            Kind.EXIT,
+        ),
+        (
             "Trailing Stop Loss Hit at Entry. Remaining 35% Closed (Score: 6 retained).",
             Kind.EXIT,
         ),
@@ -327,6 +331,20 @@ def test_t2_reached_status_remains_informational() -> None:
         provisional(raw.replace("Target 2 Reached!", "Target 1 Reached!")).kind
         == Kind.UNSUPPORTED
     )
+
+
+def test_t2_option_stop_is_provider_metadata() -> None:
+    raw = FIXTURES[3].replace("Status: T1_HIT", "Status: T2_REACHED")
+    raw += "\nOption SL: ₹103.45 (Moved to T1; ATR above)"
+    event = provisional(raw)
+    assert (event.kind, event.status, event.option_stop) == (
+        Kind.INFO,
+        "T2_HIT",
+        D("103.45"),
+    )
+    assert event.active_option_stop is None and event.units is None
+    assert provisional(raw.replace("103.45", "unknown")).kind == Kind.UNSUPPORTED
+    assert provisional(raw.replace("T2_REACHED", "T1_HIT")).kind == Kind.UNSUPPORTED
 
 
 @pytest.mark.parametrize("lots", (1, 10))
