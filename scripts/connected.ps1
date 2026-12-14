@@ -14,8 +14,7 @@ $aresManifest = Join-Path $aresData 'connected-runtime.json'
 $aresStopped = Join-Path $aresData 'connected-stopped.lock'
 $aresSessionState = Join-Path $aresData 'connected-session.json'
 $aresReconciliation = Join-Path $aresData 'connected-reconciliation.json'
-$aresPython = Join-Path $aresRoot '.venv/Scripts/python.exe'
-$aresPythonWindowless = Join-Path $aresRoot '.venv/Scripts/pythonw.exe'
+$aresPythonPath = (Join-Path $aresRoot 'src') + ';' + (Join-Path $aresRoot '.venv/Lib/site-packages')
 $aresTask = 'ARES Trading System - Connected SHADOW 2026-12-14'
 $aresMarketTask = 'ARES Trading System - Connected SHADOW Weekday Startup'
 $aresRecoveryTask = 'ARES Trading System - Connected SHADOW Recovery'
@@ -44,9 +43,31 @@ function Get-AresProcess($Record) {
     }
 }
 
+function Get-AresGuiPython {
+    # The uv venv's pythonw redirector can itself be a console executable.
+    $venv = Join-Path $aresRoot '.venv/pyvenv.cfg'
+    $homeLine = Get-Content -LiteralPath $venv | Where-Object { $_ -match '^home\s*=' } | Select-Object -First 1
+    if (-not $homeLine) { throw 'ARES Python home is missing from its virtual environment.' }
+    $pythonInstallDir = ($homeLine -split '=', 2)[1].Trim()
+    $binary = [IO.Path]::GetFullPath((Join-Path $pythonInstallDir 'pythonw.exe'))
+    $managed = (Join-Path $aresRoot '.uv-python') + [IO.Path]::DirectorySeparatorChar
+    if (-not $binary.StartsWith($managed, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'ARES scheduled Python must use the project-managed installation.'
+    }
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($binary))
+    try {
+        $reader.BaseStream.Position = 60
+        $peOffset = $reader.ReadInt32()
+        $reader.BaseStream.Position = $peOffset + 92
+        if ($reader.ReadUInt16() -ne 2) { throw 'ARES scheduled Python must use the Windows GUI subsystem.' }
+    } finally { $reader.Dispose() }
+    return $binary
+}
+
 function Start-AresProcess([string]$Role, [string]$Arguments) {
     $launch = @{
-        FilePath = $aresPythonWindowless
+        FilePath = Get-AresGuiPython
+        Environment = @{ PYTHONPATH = $aresPythonPath }
         ArgumentList = $Arguments
         WorkingDirectory = $aresRoot
         WindowStyle = 'Hidden'
@@ -86,6 +107,7 @@ function Save-AresRuntime($State) {
 function Invoke-AresTool([string]$Executable, [string[]]$Arguments) {
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
     $start.WorkingDirectory = $aresRoot
+    $start.Environment["PYTHONPATH"] = $aresPythonPath
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
@@ -108,11 +130,11 @@ function New-AresTaskAction([string]$Startup, [string]$Shell, [bool]$UseNative, 
     $arguments = '"' + $script + '" "' + $Shell + '" ' + $Startup
     if ($UseNative) { $arguments += ' --native' }
     if ($Managed) { $arguments += ' --session-managed' }
-    New-ScheduledTaskAction -Execute $aresPythonWindowless -Argument $arguments -WorkingDirectory $aresRoot
+    New-ScheduledTaskAction -Execute (Get-AresGuiPython) -Argument $arguments -WorkingDirectory $aresRoot
 }
 
 function Assert-NativeProfile {
-    Invoke-AresTool $aresPython @('-c', "from ares.config import load_secrets,load_settings; s=load_settings(native=True); c=load_secrets(native=True); raise SystemExit(0 if s.normal_live_verified and s.native_live_account and s.native_live_account == c.dhan_id and c.dhan_token and c.control else 1)")
+    Invoke-AresTool (Get-AresGuiPython) @('-c', "from ares.config import load_secrets,load_settings; s=load_settings(native=True); c=load_secrets(native=True); raise SystemExit(0 if s.normal_live_verified and s.native_live_account and s.native_live_account == c.dhan_id and c.dhan_token and c.control else 1)")
     if ($LASTEXITCODE) { throw 'Native ARES profile has no verified account configuration.' }
 }
 
@@ -159,7 +181,7 @@ function Test-AresClosedSessionFlat([string]$Profile, [DateTimeOffset]$Now) {
 
 function Get-AresSessionState([string]$Profile, [string]$Phase, [DateTimeOffset]$Now) {
     $stamp = Get-AresFlatStamp
-    $payload = Invoke-AresTool $aresPython @('-m', 'ares.session', $Profile)
+    $payload = Invoke-AresTool (Get-AresGuiPython) @('-m', 'ares.session', $Profile)
     if ($LASTEXITCODE) { throw 'ARES session exposure could not be verified.' }
     $snapshot = $payload | ConvertFrom-Json
     if ($snapshot.shadow_flat -isnot [bool] -or $snapshot.native_flat -isnot [bool]) {
@@ -198,7 +220,7 @@ if ($Action -eq 'schedule-dashboard') {
 
 if ($Action -in 'schedule','schedule-market','schedule-recovery') {
     if ($Native) {
-        Invoke-AresTool $aresPython @('-c', "from ares.config import load_settings; raise SystemExit(0 if load_settings(native=True).native_startup_live else 1)")
+        Invoke-AresTool (Get-AresGuiPython) @('-c', "from ares.config import load_settings; raise SystemExit(0 if load_settings(native=True).native_startup_live else 1)")
         if ($LASTEXITCODE) { throw 'The ARES native profile has no explicit LIVE startup request.' }
     }
     $recovery = $Action -eq 'schedule-recovery'
@@ -309,7 +331,7 @@ try {
         Push-Location $aresRoot
         try {
             $masterLog = if ($Action -eq 'market-start') { 'market-master.log' } else { 'monday-master.log' }
-            Invoke-AresTool $aresPython @("-m", "ares.master") *> (Join-Path $aresLog $masterLog)
+            Invoke-AresTool (Get-AresGuiPython) @("-m", "ares.master") *> (Join-Path $aresLog $masterLog)
             if ($LASTEXITCODE) { Write-Warning 'Dhan master refresh failed; using the last verified file if available.' }
         }
         finally { Pop-Location }
@@ -319,7 +341,7 @@ try {
     }
     if ($Action -in 'start','recover','monday-start','market-start' -and -not (Test-Path -LiteralPath $aresStopped)) {
         if ($Native -and $currentProfile -ne 'native') {
-            $preflight = Invoke-AresTool $aresPython @("-m", "ares.native_preflight")
+            $preflight = Invoke-AresTool (Get-AresGuiPython) @("-m", "ares.native_preflight")
             $passed = $LASTEXITCODE -eq 0
             $preflight | Set-Content -LiteralPath (Join-Path $aresLog 'native-startup-preflight.log') -Encoding utf8
             if (-not $passed) {
