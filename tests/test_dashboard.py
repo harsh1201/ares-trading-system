@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import replace
-from datetime import time
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -10,7 +10,7 @@ from streamlit.testing.v1 import AppTest
 
 from ares import config
 from ares.ledger import Ledger, command_proof, enqueue_command, utc
-from ares.models import Event, Kind
+from ares.models import IST, Event, Kind
 from ares.replay import (
     ENTRY,
     SECURITY,
@@ -93,7 +93,7 @@ def test_account_mode_pending_entry_and_exit_evidence(
         confirmed=True,
         exclusive_intraday=True,
         entry_buffer_inr=None,
-        session_day=shadow.expiry,
+        session_day=datetime.now(IST).date() - timedelta(days=1),
         session_start=time(9, 15),
         session_end=time(15),
     )
@@ -131,11 +131,26 @@ def test_account_mode_pending_entry_and_exit_evidence(
             if not item.proto.body.startswith("<style>")
         )
         captions = " ".join(item.value for item in app.caption)
-        assert (
-            "Verify normal-order SL-LIMIT, early exit and 15:10 IST square-off"
-            in captions
+        assert "LIVE locked · No authorization for today's session." in captions
+        assert "Broker lifecycle verification · Pending" in captions
+        native_settings = replace(
+            native_settings, normal_live_validation_day=live.session_day
         )
-        assert "source IP" not in captions
+        app.run()
+        assert "LIVE locked · No authorization for today's session." in [
+            item.value for item in app.caption
+        ]
+        today = datetime.now(IST).date()
+        native_settings = replace(
+            native_settings,
+            live=replace(live, session_day=today),
+            normal_live_validation_day=today,
+        )
+        app.run()
+        offline_captions = [item.value for item in app.caption]
+        assert "LIVE authorized · Awaiting market session" in offline_captions
+        assert "Broker lifecycle verification · Pending" in offline_captions
+        assert not any(item.startswith("LIVE locked") for item in offline_captions)
         app.selectbox[0].set_value("Original SHADOW").run()
         assert not app.exception
         assert "Configured SHADOW policy" in [item.value for item in app.subheader]
@@ -169,6 +184,14 @@ def test_account_mode_pending_entry_and_exit_evidence(
         assert "Active configuration · SHADOW" in [item.value for item in app.subheader]
         assert "Queued" in body and "Flat confirmed" not in body
         captions = " ".join(item.value for item in app.caption)
+        assert (
+            "LIVE readiness blocked · Waiting for runtime readiness checks." in captions
+        )
+        db.status("live_ready", "yes")
+        app.run()
+        captions = " ".join(item.value for item in app.caption)
+        assert "LIVE readiness checks passed." in captions
+        assert "Broker lifecycle verification · Pending" in captions
         assert "1 pending without a fill" in captions and "1 pending orders" in captions
         assert (
             "1 lifecycle updates" in captions

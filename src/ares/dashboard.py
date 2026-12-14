@@ -1667,6 +1667,11 @@ def monitor() -> None:
                         ],
                         "",
                     )
+                if native_view and settings and settings.live:
+                    verification = (
+                        "Verified" if settings.normal_live_verified else "Pending"
+                    )
+                    st.caption(f"Broker lifecycle verification · {verification}")
                 with st.expander("Control history"):
                     display_commands(
                         commands,
@@ -1688,23 +1693,31 @@ def monitor() -> None:
             if native_view:
                 if settings is None or settings.live is None:
                     live_blocker = "LIVE locked · MOM LIVE configuration unavailable."
-                elif not settings.normal_live_verified:
-                    live_blocker = "LIVE locked · Verify normal-order SL-LIMIT, early exit and 15:10 IST square-off."
+                elif (
+                    not settings.normal_live_authorized
+                    or settings.live.session_day != now.astimezone(IST).date()
+                ):
+                    live_blocker = "LIVE locked · No authorization for today's session."
                 elif not online:
+                    live_blocker = "LIVE authorized · Awaiting market session"
+                elif status.get("native_live_enabled") != "yes":
                     live_blocker = (
-                        "LIVE readiness pending · Runtime checks run at startup."
+                        "LIVE readiness blocked · Native LIVE runtime is unavailable."
                     )
-                elif status.get("live_ready") != "yes":
+                elif status.get("live_ready") == "yes":
+                    live_blocker = "LIVE readiness checks passed."
+                else:
                     order_access = status.get("native_order_access", "")
+                    reconciliation = status.get("reconciliation", "")
                     detail = (
                         order_access
                         if order_access
                         and order_access != "Dhan confirmed order access and source IP"
+                        else reconciliation
+                        if reconciliation and reconciliation != "verified"
                         else "Waiting for runtime readiness checks."
                     )
-                    live_blocker = f"LIVE locked · {detail}"
-                else:
-                    live_blocker = "LIVE readiness checks passed."
+                    live_blocker = f"LIVE readiness blocked · {detail}"
             controls(
                 path,
                 mode=mode,
