@@ -1,8 +1,17 @@
+[server]
+enableStaticServing = true
+
 [theme]
 base = "dark"
-primaryColor = "#a9b9ae"
-backgroundColor = "#111316"
-secondaryBackgroundColor = "#191c20"
-textColor = "#edf0f3"
-font = "sans-serif"
+primaryColor = "#b4c1cf"
+backgroundColor = "#0d0e11"
+secondaryBackgroundColor = "#16181d"
+textColor = "#f1f2f4"
+font = "Geist"
 baseFontSize = 14
+
+[[theme.fontFaces]]
+family = "Geist"
+url = "app/static/Geist.woff2"
+style = "normal"
+weight = "100 900"

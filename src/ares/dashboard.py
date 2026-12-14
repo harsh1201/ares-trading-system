@@ -109,7 +109,10 @@ def admission(
 ) -> tuple[str, str]:
     plan = status.get("shadow_plan", "")
     if not online:
-        return "Unavailable", "Engine heartbeat is missing or stale."
+        return (
+            "Collector offline",
+            "A fresh collector heartbeat is required for trading controls.",
+        )
     if status.get("paused") == "true":
         return "Paused", "New entries are paused."
     if status.get("startup_live_pending") == "yes":
@@ -330,7 +333,9 @@ def health_rows(
     rows.append(("Execution readiness", ready, reason))
     if not online:
         return [
-            (label, "Stale" if state in {"Connected", "Verified"} else state, detail)
+            (label, "Offline", "Collector offline. Connection status is unavailable.")
+            if label in {"Telegram", "Dhan", "Market data"}
+            else (label, "Stale" if state == "Verified" else state, detail)
             for label, state, detail in rows
         ]
     return rows
@@ -551,27 +556,23 @@ def pill(label: str, kind: str | None = None) -> str:
     return f'<span class="ares-pill {escape(state)}"><i></i>{escape(label)}</span>'
 
 
-def header(
-    status: dict[str, str], mode: str, online: bool, now: datetime, account: str
-) -> None:
-    runtime = (
-        "Online"
-        if online
-        else "Stopped"
-        if status.get("runtime") == "stopped"
-        else "Stale"
-        if status.get("heartbeat")
-        else "Offline"
-    )
+def header(status: dict[str, str], mode: str, online: bool, now: datetime) -> None:
+    local = now.astimezone(IST)
+    market_open = local.weekday() < 5 and time(9, 15) <= local.time() < time(15, 30)
+    runtime = "Collector online" if online else "Collector offline"
     last_update = clock(status.get("heartbeat"), "%H:%M:%S")
-    today = now.astimezone(IST).strftime("%d %b %Y")
-    mode_label = "Execution" if online or mode == "—" else "Last reported mode"
+    reported = (
+        mode
+        if mode != "—" and online
+        else f"Last reported mode · {mode}"
+        if mode != "—"
+        else "No reported mode"
+    )
     st.html(
         f"""<section class="ares-runtime" aria-label="Runtime status">
-            <div><span>Account</span><b>{escape(account)}</b></div>
-            <div><span>{mode_label}</span>{pill(mode, mode.lower())}</div>
-            <div><span>Runtime</span>{pill(runtime, "connected" if online else "offline")}</div>
-            <div class="ares-date"><span>{today}</span><b>{last_update}{" IST" if last_update != "—" else ""}</b></div>
+            {pill(runtime, "connected" if online else "offline")}
+            {pill("Market open" if market_open else "Market closed", "connected" if market_open else "offline")}
+            <span title="Last collector heartbeat: {last_update} IST">{escape(reported)}</span>
         </section>"""
     )
 
@@ -617,13 +618,13 @@ def realized_chart(
     st.vega_lite_chart(
         spec={
             "data": {"values": values},
-            "height": 144,
+            "height": 134,
             "background": "transparent",
             "mark": {
                 "type": "line",
                 "interpolate": "step-after",
                 "strokeWidth": 2,
-                "color": "#72c5ad" if total >= 0 else "#f09a9c",
+                "color": "#78ccb0" if total >= 0 else "#ee999b",
             },
             "encoding": {
                 "x": {
@@ -660,11 +661,11 @@ def realized_chart(
             },
             "config": {
                 "axis": {
-                    "labelColor": "#a1a8b1",
-                    "gridColor": "#252c32",
+                    "labelColor": "#979faa",
+                    "gridColor": "#25282e",
                     "tickColor": "transparent",
                     "domain": False,
-                    "labelFont": "Segoe UI",
+                    "labelFont": "Geist",
                     "labelPadding": 8,
                 },
                 "view": {"stroke": "transparent"},
@@ -690,19 +691,23 @@ def overview(
     closed = session["closed"]
     win_rate = f"{session['wins'] / closed:.1%}" if closed else "—"
     with st.container(key="pnl_surface"):
-        st.html(
-            f'<div class="ares-pnl"><span>Daily gross P&amp;L</span>'
-            f'<strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong>'
-            f"<small>{now.astimezone(IST):%d %b %Y} · {escape(mode)}</small></div>"
-        )
-        realized_chart(db, mode, window, now)
-    st.html(
-        f"""<section class="ares-summary" aria-label="Session overview">
-        <div><span>Open trades</span><strong>{exposure.positions}</strong></div>
-        <div><span>Closed trades</span><strong>{closed}</strong><small>{session["wins"]} wins · {session["losses"]} losses</small></div>
-        <div><span>Win rate</span><strong>{win_rate}</strong></div>
-        </section>"""
-    )
+        stats, equity = st.columns([1.05, 2.2], vertical_alignment="center")
+        with stats:
+            st.html(
+                f"""<div class="ares-pnl"><span>Daily gross P&amp;L</span>
+                <strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong>
+                <small>{now.astimezone(IST):%d %b %Y} · {escape(mode)}</small></div>
+                <section class="ares-summary" aria-label="Session overview">
+                <div><span>Open trades</span><strong>{exposure.positions}</strong></div>
+                <div><span>Closed trades</span><strong>{closed}</strong><small>{session["wins"]}W · {session["losses"]}L</small></div>
+                <div><span>Win rate</span><strong>{win_rate}</strong></div>
+                </section>"""
+            )
+        with equity:
+            st.html(
+                '<div class="ares-chart-label">Realized equity <span>IST</span></div>'
+            )
+            realized_chart(db, mode, window, now)
     with st.container(key="positions_surface"):
         st.subheader("Open positions")
         if exposure.outstanding:
@@ -729,15 +734,6 @@ def overview(
             "No completed trades today",
         )
     primary = [row for row in health if row[0] in {"Telegram", "Dhan", "Market data"}]
-    local = now.astimezone(IST)
-    market_open = local.weekday() < 5 and time(9, 15) <= local.time() < time(15, 30)
-    primary.append(
-        (
-            "Market session",
-            "Open" if market_open else "Closed",
-            "Regular weekday session · 09:15–15:30 IST",
-        )
-    )
     st.html(
         '<section class="ares-connections" aria-label="System health">'
         + "".join(
@@ -781,7 +777,10 @@ def table(
         if empty:
             st.html(f'<div class="ares-empty">{escape(empty)}</div>')
         return
-    titles = "".join(f"<th scope='col'>{escape(heading)}</th>" for heading in headers)
+    titles = "".join(
+        f'<th scope="col" class="{style.split()[0] if style.startswith("num") else ""}">{escape(heading)}</th>'
+        for heading, (_, style) in zip(headers, rows[0], strict=True)
+    )
     body = "".join(
         "<tr>"
         + "".join(f'<td class="{style}">{escape(value)}</td>' for value, style in row)
@@ -1094,12 +1093,23 @@ def controls(
     secret = load_secrets().control
     auth_key = f"auth_{path.stem}"
     with st.container(key="trade_controls"):
-        mode_col, size_col, entry_col, auth_col = st.columns([1.15, 1, 1.05, 1.05])
+        mode_col, size_col, state_col, entry_col, auth_col, risk_col = st.columns(
+            [1.42, 1.24, 1.35, 1.05, 1.02, 1.44],
+            gap="small",
+            vertical_alignment="bottom",
+        )
         with auth_col:
-            entered = st.text_input(
-                "Control secret", type="password", key=auth_key, disabled=not online
-            )
+            entered = st.session_state.get(auth_key, "")
             authorized = bool(secret) and hmac.compare_digest(entered, secret)
+            with st.popover(
+                "Unlocked" if online and authorized else "Unlock",
+                width="stretch",
+                disabled=not online,
+            ):
+                entered = st.text_input(
+                    "Control secret", type="password", key=auth_key, disabled=not online
+                )
+                authorized = bool(secret) and hmac.compare_digest(entered, secret)
         locked = not online or not authorized
         with mode_col:
             with st.container(key="mode_widget"):
@@ -1128,7 +1138,7 @@ def controls(
                     )
         with size_col:
             lot_key = f"size_{path.stem}_{mode}_{lots}"
-            st.number_input(
+            requested_lots = st.number_input(
                 "Lots per trade",
                 min_value=1,
                 max_value=MAX_ORDER_UNITS,
@@ -1139,17 +1149,17 @@ def controls(
                 on_change=queue_lot_change,
                 args=(path, mode, lot_key, auth_key),
             )
-            st.caption(
-                f"Confirmed: {quantity}"
-                if lots is not None
-                else "No active lot setting"
-            )
-        with entry_col:
+            if lots is not None and requested_lots != lots:
+                st.caption(f"Confirmed: {quantity}")
+            elif lots is not None and " · " in quantity:
+                st.caption(quantity.split(" · ", 1)[1])
+        with state_col:
             name, reason = entry_state
             st.html(
                 f'<div class="ares-admission"><span>New entries</span>'
                 f'<b title="{escape(reason)}">{escape(name)}</b></div>'
             )
+        with entry_col:
             if st.button(
                 "Resume entries" if paused else "Pause entries",
                 disabled=locked,
@@ -1157,14 +1167,19 @@ def controls(
             ):
                 enqueue_command(path, "resume" if paused else "pause", entered)
                 st.info("Entry control queued.")
+        with risk_col:
+            with st.popover("Emergency exit", width="stretch", disabled=locked):
+                confirmed = st.checkbox(
+                    "Confirm exit of ARES-owned trades", disabled=locked
+                )
+                if st.button(
+                    "Request emergency exit", disabled=locked or not confirmed
+                ):
+                    enqueue_command(path, "emergency", entered)
+                    st.info("Exit request queued. Flat status is confirmed separately.")
         queued = st.session_state.pop(f"queued_{path.stem}", "")
         if queued:
             st.info(queued)
-    with st.expander("Risk and emergency controls"):
-        confirmed = st.checkbox("Confirm exit of ARES-owned trades", disabled=locked)
-        if st.button("Request emergency exit", disabled=locked or not confirmed):
-            enqueue_command(path, "emergency", entered)
-            st.info("Exit request queued. Flat status is confirmed separately.")
 
 
 def command_status(
@@ -1465,13 +1480,39 @@ def analytics(
 
 
 @st.fragment(run_every=timedelta(seconds=2))
-def monitor(path: Path, *, native_view: bool = False) -> None:
-    account = (
-        "Fixture" if DEMO else "MOM · INTRADAY" if native_view else "Original SHADOW"
+def monitor() -> None:
+    with st.container(key="masthead"):
+        brand_col, runtime_col, account_col, settings_col = st.columns(
+            [1.15, 3.75, 1.45, 0.7], gap="small", vertical_alignment="center"
+        )
+        with brand_col:
+            st.html(
+                '<header class="ares-brand"><h1>ARES</h1><span>'
+                + ("FIXTURE REPLAY" if DEMO else "Terminal")
+                + "</span></header>"
+            )
+        with account_col:
+            native_view = (
+                not DEMO
+                and st.selectbox(
+                    "Account ledger",
+                    ("Original SHADOW", "MOM · INTRADAY"),
+                    index=int(NATIVE_LIVE_VIEW),
+                    label_visibility="collapsed",
+                )
+                == "MOM · INTRADAY"
+            )
+    path = (
+        ROOT / "data/demo.sqlite3"
+        if DEMO
+        else NATIVE_PATH
+        if native_view
+        else SHADOW_PATH
     )
     now = datetime.now(UTC)
     if not path.is_file():
-        header({}, "—", False, now, account)
+        with runtime_col:
+            header({}, "—", False, now)
         st.info("Waiting for the ARES ledger.")
         return
     settings = None
@@ -1513,6 +1554,11 @@ def monitor(path: Path, *, native_view: bool = False) -> None:
             if online and mode in {"SHADOW", "LIVE"}
             else []
         )
+        offline_shadow_configuration = (
+            config_rows(settings, "SHADOW", index, status, db)
+            if not online and not native_view and settings
+            else []
+        )
         staged_configuration = (
             config_rows(settings, "LIVE", index, status, db)
             if native_view
@@ -1521,56 +1567,66 @@ def monitor(path: Path, *, native_view: bool = False) -> None:
             and (not online or mode != "LIVE")
             else []
         )
+        shown_configuration = (
+            active_configuration or offline_shadow_configuration or staged_configuration
+        )
+        sizing_mode = mode if running_policy else "LIVE" if native_view else "SHADOW"
+        sizing_policy = (
+            running_policy or (settings.live if native_view else settings.shadow)
+            if settings
+            else None
+        )
         commands = read(
             db,
             "SELECT action,result,created FROM commands ORDER BY rowid DESC LIMIT 20",
         )
-        with st.container(key="terminal_top"):
-            runtime_col, settings_col = st.columns([5, 1])
-            with runtime_col:
-                header(status, mode, online, now, account)
-            with settings_col:
-                with st.popover("Settings", icon=":material/settings:"):
-                    st.subheader(
-                        f"Active configuration · {mode}"
-                        if active_configuration
-                        else "Active trading configuration"
-                    )
+        with runtime_col:
+            header(status, mode, online, now)
+        with settings_col:
+            with st.popover("Settings"):
+                st.subheader(
+                    f"Active configuration · {mode}"
+                    if active_configuration
+                    else "Configured SHADOW policy"
+                    if offline_shadow_configuration
+                    else "Active trading configuration"
+                )
+                table(
+                    ("Setting", "Value"),
+                    [
+                        [(label, ""), (value, "")]
+                        for label, value in active_configuration
+                        or offline_shadow_configuration
+                    ],
+                    "No active runtime configuration.",
+                )
+                if staged_configuration:
+                    st.subheader("Staged LIVE configuration")
                     table(
                         ("Setting", "Value"),
                         [
                             [(label, ""), (value, "")]
-                            for label, value in active_configuration
+                            for label, value in staged_configuration
                         ],
-                        "No active runtime configuration.",
+                        "",
                     )
-                    if staged_configuration:
-                        st.subheader("Staged LIVE configuration")
-                        table(
-                            ("Setting", "Value"),
-                            [
-                                [(label, ""), (value, "")]
-                                for label, value in staged_configuration
-                            ],
-                            "",
+                    if not settings or not settings.native_live_verified:
+                        st.caption(
+                            "LIVE locked. Trading permissions, source IP, and protected early exit require verification."
                         )
-                        if not settings or not settings.native_live_verified:
-                            st.caption(
-                                "LIVE locked. Trading permissions, source IP, and protected early exit require verification."
-                            )
-                    with st.expander("Control history"):
-                        display_commands(
-                            commands,
-                            exposure,
-                            status,
-                            online=online,
-                            native_view=native_view,
-                        )
-                    with st.expander("Signals and diagnostics"):
-                        display_signals(db, status, window)
-                        health_panel("Execution diagnostics", health)
-                    with st.expander("Order details"):
-                        display_orders(db, native_view=native_view)
+                with st.expander("Control history"):
+                    display_commands(
+                        commands,
+                        exposure,
+                        status,
+                        online=online,
+                        native_view=native_view,
+                    )
+                with st.expander("Signals and diagnostics"):
+                    display_signals(db, status, window)
+                    health_panel("Execution diagnostics", health)
+                with st.expander("Order details"):
+                    display_orders(db, native_view=native_view)
         tabs = st.tabs(TABS)
         with tabs[0]:
             if config_error:
@@ -1584,11 +1640,11 @@ def monitor(path: Path, *, native_view: bool = False) -> None:
                 and status.get("native_live_enabled") == "yes"
                 and status.get("live_ready") == "yes",
                 lots=lot_override(
-                    status.get(f"lots_override_{mode}", ""), running_policy.lots
+                    status.get(f"lots_override_{sizing_mode}", ""), sizing_policy.lots
                 )
-                if running_policy
+                if sizing_policy
                 else None,
-                quantity=dict(active_configuration).get("Quantity", "—"),
+                quantity=dict(shown_configuration).get("Quantity", "—"),
                 lots_enabled=status.get("lot_controls") == "enabled",
                 paused=status.get("paused") == "true",
                 entry_state=entry_state,
@@ -1619,26 +1675,4 @@ st.set_page_config(page_title="ARES Trading System", layout="wide")
 st.html(
     f"<style>{Path(__file__).with_suffix('.css').read_text(encoding='utf-8')}</style>"
 )
-brand, account_control = st.columns([4, 1], vertical_alignment="center")
-with brand:
-    st.html(
-        '<header class="ares-brand"><h1>ARES</h1><span>'
-        + ("FIXTURE REPLAY" if DEMO else "Trading terminal")
-        + "</span></header>"
-    )
-with account_control:
-    native_view = (
-        False
-        if DEMO
-        else st.selectbox(
-            "Account ledger",
-            ("Original SHADOW", "MOM · INTRADAY"),
-            index=int(NATIVE_LIVE_VIEW),
-            label_visibility="collapsed",
-        )
-        == "MOM · INTRADAY"
-    )
-monitor(
-    ROOT / "data/demo.sqlite3" if DEMO else NATIVE_PATH if native_view else SHADOW_PATH,
-    native_view=native_view,
-)
+monitor()

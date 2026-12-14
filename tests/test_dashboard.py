@@ -109,7 +109,7 @@ def test_account_mode_pending_entry_and_exit_evidence(
         app.selectbox[0].set_value("MOM · INTRADAY").run()
         assert not app.exception
         body = " ".join(item.proto.body for item in app.get("html"))
-        assert "MOM · INTRADAY" in body
+        assert app.selectbox[0].value == "MOM · INTRADAY"
         assert "No active runtime configuration." in body
         assert "Staged LIVE configuration" in [item.value for item in app.subheader]
         assert "No native Super Orders recorded." in [item.value for item in app.info]
@@ -236,6 +236,6 @@ def test_dashboard_marks_open_trades_from_fresh_ledger_quotes(
             item.proto.body for item in app.get("html") if "Best bid" in item.proto.body
         )
         assert "₹99.95" not in trades
-        assert any(">Stale</span>" in item.proto.body for item in app.get("html"))
+        assert any("Collector offline" in item.proto.body for item in app.get("html"))
     finally:
         engine.ledger.db.close()

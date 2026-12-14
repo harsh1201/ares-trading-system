@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('start', 'recover', 'monday-start', 'market-start', 'schedule', 'schedule-market', 'schedule-recovery', 'status', 'stop')]
+    [ValidateSet('start', 'recover', 'monday-start', 'market-start', 'schedule', 'schedule-market', 'schedule-recovery', 'status', 'stop', 'dashboard-start', 'schedule-dashboard')]
     [string]$Action,
     [switch]$Native,
     [switch]$SessionManaged
@@ -18,6 +18,8 @@ $aresPython = Join-Path $aresRoot '.venv/Scripts/python.exe'
 $aresTask = 'ARES Trading System - Connected SHADOW 2026-12-14'
 $aresMarketTask = 'ARES Trading System - Connected SHADOW Weekday Startup'
 $aresRecoveryTask = 'ARES Trading System - Connected SHADOW Recovery'
+$aresDashboardTask = 'ARES Trading System - Dashboard Recovery'
+$aresDashboardPort = 18741
 $env:PYTHONPATH = Join-Path $aresRoot 'src'
 $env:ARES_CONNECTED_SHADOW = '1'
 $env:ARES_NATIVE_LIVE_DASHBOARD = if ($Native) { '1' } else { '0' }
@@ -54,20 +56,23 @@ function Start-AresProcess([string]$Role, [string]$Arguments) {
     return @{ Id = $process.Id; StartTicks = $process.StartTime.ToUniversalTime().Ticks }
 }
 
-function Get-FreeAresPort($PreviousPort) {
-    $ports = 18741..18760
-    if ($PreviousPort -in $ports) { $ports = @($PreviousPort) + $ports }
-    foreach ($candidate in $ports) {
-        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $candidate)
-        try {
-            $listener.Server.ExclusiveAddressUse = $true
-            $listener.Start()
-            return $candidate
-        }
-        catch [Net.Sockets.SocketException] { }
-        finally { $listener.Stop() }
+function Start-AresDashboard($State) {
+    if (Get-AresProcess $State.Dashboard) {
+        if ($State.Port -ne $aresDashboardPort) { throw 'The recorded ARES dashboard is using a different port.' }
+        return
     }
-    throw 'No loopback port is available in the ARES range 18741-18760.'
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $aresDashboardPort)
+    try {
+        $listener.Server.ExclusiveAddressUse = $true
+        $listener.Start()
+    }
+    catch [Net.Sockets.SocketException] { throw "ARES dashboard port $aresDashboardPort is already in use." }
+    finally { $listener.Stop() }
+    $State.Port = $aresDashboardPort
+    $State.Dashboard = Start-AresProcess 'dashboard' (
+        "-m streamlit run src/ares/dashboard.py --server.address 127.0.0.1 --server.port $aresDashboardPort --server.headless true"
+    )
+    Save-AresRuntime $State
 }
 
 function Save-AresRuntime($State) {
@@ -81,13 +86,11 @@ function Assert-NativeProfile {
     if ($LASTEXITCODE) { throw 'Native ARES profile has no verified account configuration.' }
 }
 
-function Stop-AresProcesses($State) {
-    foreach ($role in 'Dashboard','Collector') {
-        $process = Get-AresProcess $State[$role]
-        if ($process) {
-            & taskkill.exe /PID $process.Id /T /F
-            if ($LASTEXITCODE) { throw "Could not stop the recorded ARES $role process tree." }
-        }
+function Stop-AresCollector($State) {
+    $process = Get-AresProcess $State.Collector
+    if ($process) {
+        & taskkill.exe /PID $process.Id /T /F
+        if ($LASTEXITCODE) { throw 'Could not stop the recorded ARES collector process tree.' }
     }
 }
 
@@ -110,6 +113,23 @@ function Get-AresSessionState([string]$Profile, [string]$Phase, [DateTimeOffset]
     $record | ConvertTo-Json | Set-Content -LiteralPath $pending -Encoding utf8
     Move-Item -LiteralPath $pending -Destination $report -Force
     return [bool]($snapshot.shadow_flat -and $snapshot.native_flat)
+}
+
+if ($Action -eq 'schedule-dashboard') {
+    $shell = (Get-Process -Id $PID).Path
+    $script = Join-Path $PSScriptRoot 'connected.ps1'
+    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "' + $script + '" -Action dashboard-start'
+    $taskAction = New-ScheduledTaskAction -Execute $shell -Argument $arguments -WorkingDirectory $aresRoot
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $triggers = @(
+        New-ScheduledTaskTrigger -AtLogOn -User $identity
+        New-ScheduledTaskTrigger -Once -At ([DateTime]::Now.AddMinutes(1)) -RepetitionInterval ([TimeSpan]::FromMinutes(1))
+    )
+    $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::FromMinutes(2))
+    Register-ScheduledTask -TaskName $aresDashboardTask -TaskPath '\' -Action $taskAction -Trigger $triggers -Principal $principal -Settings $settings -Description 'Keep only the ARES loopback dashboard available independently of the trading collector.' -Force | Out-Null
+    Get-ScheduledTaskInfo -TaskPath '\' -TaskName $aresDashboardTask | Select-Object TaskName,NextRunTime
+    return
 }
 
 if ($Action -in 'schedule','schedule-market','schedule-recovery') {
@@ -158,7 +178,7 @@ if ($Action -in 'schedule','schedule-market','schedule-recovery') {
         Settings = $settings
         Description = if ($recovery) {
             'Recover only ARES during its session, verify exposure at close, and stop after 15:35 IST when flat.'
-        } else { 'Refresh the Dhan master and start the ARES SHADOW collector and loopback dashboard.' }
+        } else { 'Refresh the Dhan master and start the configured ARES collector.' }
         Force = $true
         ErrorAction = 'Stop'
     }
@@ -174,9 +194,12 @@ try {
     } else { @{} }
     $profile = if ($Native) { 'native' } else { 'shadow' }
     $currentProfile = if ($state.Profile) { $state.Profile } else { 'shadow' }
-    if ($Action -ne 'status' -and $currentProfile -ne $profile -and
-        ((Get-AresProcess $state.Collector) -or (Get-AresProcess $state.Dashboard))) {
-        throw 'A different ARES profile is running. Stop that profile explicitly before switching.'
+    if ($Action -eq 'dashboard-start') {
+        Start-AresDashboard $state
+    }
+    if ($Action -notin 'status','dashboard-start' -and $currentProfile -ne $profile -and
+        (Get-AresProcess $state.Collector)) {
+        throw 'A different ARES collector profile is running. Stop that collector before switching.'
     }
     if ($SessionManaged -and $Action -in 'recover','market-start') {
         # Manual stop always wins. The scheduled flat shutdown leaves no manual-stop marker.
@@ -186,7 +209,7 @@ try {
         $inWindow = $weekday -and
             $now.TimeOfDay -ge [TimeSpan]::FromHours(8.5) -and
             $now.TimeOfDay -lt [TimeSpan]::FromMinutes(935)
-        $running = (Get-AresProcess $state.Collector) -or (Get-AresProcess $state.Dashboard)
+        $running = Get-AresProcess $state.Collector
         if ($Native -and $currentProfile -ne 'native' -and -not $inWindow) { return }
         if ($inWindow -and $now.TimeOfDay -ge [TimeSpan]::FromMinutes(930)) {
             $previous = if (Test-Path -LiteralPath $aresReconciliation) {
@@ -200,8 +223,8 @@ try {
             if (-not ($running -or $Native)) { return }
             if (-not $weekday -or $now.TimeOfDay -ge [TimeSpan]::FromMinutes(935)) {
                 if (Get-AresSessionState $profile 'shutdown' $now) {
-                    Stop-AresProcesses $state
-                    'ARES stopped after confirming both ledgers flat.'
+                    Stop-AresCollector $state
+                    'ARES collector stopped after confirming both ledgers flat.'
                     return
                 }
                 if ($running) { 'ARES kept running because exposure could not be cleared.' }
@@ -239,17 +262,10 @@ try {
             $state.Collector = Start-AresProcess 'collector' "-m ares.main $collectorAction"
             Save-AresRuntime $state
         }
-        if (-not (Get-AresProcess $state.Dashboard)) {
-            $state.Port = Get-FreeAresPort $state.Port
-            $state.Dashboard = Start-AresProcess 'dashboard' (
-                "-m streamlit run src/ares/dashboard.py --server.address 127.0.0.1 --server.port $($state.Port) --server.headless true"
-            )
-            Save-AresRuntime $state
-        }
     }
     if ($Action -eq 'stop') {
         [IO.File]::WriteAllText($aresStopped, '')
-        Stop-AresProcesses $state
+        Stop-AresCollector $state
     }
     [pscustomobject]@{
         Collector = [bool](Get-AresProcess $state.Collector)
