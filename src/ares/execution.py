@@ -46,7 +46,7 @@ MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL, Kind.STOP})
 OUTSIDE_ENTRY_BRACKET = "executable quote outside option SL/T1 bracket"
 ENTRY_LIMIT_AT_TARGET = "entry limit reaches or exceeds option T1"
 NATIVE_EXIT_BLOCKED = (
-    "Native exit requested. Dhan has no verified atomic API exit. "
+    "Native exit requested. Protected early exit is not verified. "
     "Existing protective legs remain in place; review the owned Super Order in Dhan."
 )
 
@@ -669,6 +669,7 @@ class Engine:
         )
 
     def live_ready(self, now: datetime | None = None) -> bool:
+        now = now or datetime.now(UTC)
         age = self.quotes.age_ms()
         return bool(
             self.live_configured(now)
@@ -676,7 +677,9 @@ class Engine:
             and (
                 not self.native
                 or not self.ledger.one(
-                    "SELECT 1 FROM trades WHERE mode='LIVE' AND close_all=1 AND state IN ('ENTRY','EXIT') LIMIT 1"
+                    f"""SELECT 1 FROM trades WHERE mode='LIVE' AND state IN {ACTIVE}
+                        AND (day<? OR (close_all=1 AND state IN ('ENTRY','EXIT'))) LIMIT 1""",
+                    (now.astimezone(IST).date().isoformat(),),
                 )
             )
             and age is not None
@@ -1275,7 +1278,12 @@ class Engine:
         cancellations: list[tuple[Ticket, str, LegName]] = []
         problem = ""
         exit_waiting = False
-        for order in db.all("""SELECT o.*,t.mode,t.security,t.product,t.option_sl,t.option_t1,t.close_all,t.day
+        stale_entry = False
+        prior_exposure = False
+        local = datetime.now(IST)
+        today = local.date().isoformat()
+        policy = self.settings.live
+        for order in db.all("""SELECT o.*,t.mode,t.security,t.product,t.option_sl,t.option_t1,t.day,t.opened_at
             FROM orders o JOIN trades t ON t.id=o.trade
             WHERE t.mode='LIVE' AND t.option_sl IS NOT NULL AND o.side='BUY'
             AND (o.status IN ('OPEN','UNCERTAIN') OR EXISTS (
@@ -1318,6 +1326,23 @@ class Engine:
                 owned_parents.add(entry.broker_id)
             status, remaining = self.protection.protection(ticket.correlation)
             trade = db.trade(order["trade"])
+            entry_pending = (
+                entry.status not in TERMINAL and entry.filled < entry.quantity
+            )
+            age = (local - datetime.fromisoformat(order["opened_at"])).total_seconds()
+            if entry_pending and (
+                trade["close_all"]
+                or age > self.settings.max_age
+                or (
+                    policy
+                    and policy.entry_cutoff
+                    and local.time() >= policy.entry_cutoff
+                )
+            ):
+                # Dhan's ENTRY_LEG cancellation can cancel protection on a racing fill.
+                stale_entry = True
+            if order["day"] < today and (working or remaining):
+                prior_exposure = True
             if remaining and status != "protected" and not trade["close_all"]:
                 problem = "native protection is not verified"
             if (
@@ -1326,11 +1351,7 @@ class Engine:
                 and (remaining or entry.status not in TERMINAL)
             ):
                 exit_waiting = True
-            if (
-                entry.filled > 0
-                and not remaining
-                and order["day"] == (datetime.now(IST).date().isoformat())
-            ):
+            if entry.filled > 0 and not remaining and order["day"] == today:
                 next_leg = next(
                     (
                         leg
@@ -1345,6 +1366,10 @@ class Engine:
                     and next_leg.status in {"PENDING", "PART_TRADED", "OPEN"}
                 ):
                     cancellations.append((ticket, entry.broker_id, next_leg.name))
+        if prior_exposure:
+            problem = "Prior-session native exposure or pending orders require broker ownership review"
+        elif stale_entry:
+            problem = "Native entry remainder still working after closure or expiry; review the owned Super Order in Dhan"
         db.status(
             "native_protection",
             problem

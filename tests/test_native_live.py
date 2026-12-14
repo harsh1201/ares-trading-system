@@ -24,6 +24,8 @@ class NativeTransport:
         self.quantity = quantity
         self.correlation = ""
         self.filled = False
+        self.partial_fill = 0
+        self.entry_expired = False
         self.native_target_filled = False
         self.target = "PENDING"
         self.stop = "PENDING"
@@ -32,6 +34,10 @@ class NativeTransport:
         self.external_parked = False
         self.external_margin = False
         self.lose_ack = False
+
+    @property
+    def entry_filled(self) -> int:
+        return self.quantity if self.filled else self.partial_fill
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/v2/")
@@ -58,10 +64,10 @@ class NativeTransport:
                         "exchangeSegment": "NSE_FNO",
                         "securityId": CONTRACT.security_id,
                         "productType": "INTRADAY",
-                        "netQty": self.quantity,
+                        "netQty": self.entry_filled,
                     }
                 ]
-                if self.filled and not self.native_target_filled
+                if self.entry_filled and not self.native_target_filled
                 else []
             )
             if self.external_margin:
@@ -110,16 +116,24 @@ class NativeTransport:
                         "transactionType": "BUY",
                         "orderType": "LIMIT",
                         "legName": "ENTRY_LEG",
-                        "filledQty": self.quantity if self.filled else 0,
+                        "filledQty": self.entry_filled,
                         "price": 96.6,
                         "quantity": self.quantity,
-                        "orderStatus": "TRADED" if self.filled else "PENDING",
+                        "orderStatus": (
+                            "EXPIRED"
+                            if self.entry_expired
+                            else "TRADED"
+                            if self.filled
+                            else "PART_TRADED"
+                            if self.entry_filled
+                            else "PENDING"
+                        ),
                         "legDetails": [
                             {
                                 "orderId": "1001",
                                 "legName": name,
                                 "transactionType": "SELL",
-                                "totalQuatity": self.quantity if self.filled else 0,
+                                "totalQuatity": self.entry_filled,
                                 "orderStatus": status,
                                 "price": 119.60 if name == "TARGET_LEG" else 75.25,
                                 "trailingJump": 0,
@@ -151,7 +165,7 @@ class NativeTransport:
                     )
             return httpx.Response(200, json=rows)
         if path == "trades/1001":
-            rows = [self.trade("BUY", "entry", 96.1)] if self.filled else []
+            rows = [self.trade("BUY", "entry", 96.1)] if self.entry_filled else []
             if self.native_target_filled:
                 rows.append(
                     {**self.trade("SELL", "exit", 119.65), "legName": "TARGET_LEG"}
@@ -180,7 +194,7 @@ class NativeTransport:
             "orderId": "1001",
             "exchangeTradeId": identity,
             "tradedPrice": price,
-            "tradedQuantity": self.quantity,
+            "tradedQuantity": self.entry_filled,
             "transactionType": side,
             "securityId": CONTRACT.security_id,
             "exchangeSegment": "NSE_FNO",
@@ -199,17 +213,26 @@ class NativeTransport:
         "restart",
         "startup",
         "multi_target",
+        "unfilled_close",
+        "partial_expiry",
     ],
 )
 def test_native_engine_production_transport_is_scoped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, external_or_target: str
 ) -> None:
-    monkeypatch.setattr("ares.execution.datetime", Clock)
+    class SessionClock(Clock):
+        current = NOW
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr("ares.execution.datetime", SessionClock)
     path = tmp_path / "native.sqlite3"
     fixture = make_engine(path)
     fixture.ledger.db.close()
     scoped = external_or_target in {"parked", "margin", "multi_target"}
-    lots = 2 if external_or_target == "multi_target" else 1
+    lots = 2 if external_or_target in {"multi_target", "partial_expiry"} else 1
     quantity = lots * CONTRACT.lot
     config = replace(
         fixture.settings,
@@ -284,6 +307,53 @@ def test_native_engine_production_transport_is_scoped(
         assert engine.ingest(delayed) == "entry prepared"
         await engine.dispatch_once()
         assert remote.mutations == ["super/orders"]
+        if external_or_target == "unfilled_close":
+            assert (
+                engine.ingest(replay_message(FIXTURES[-1], 2, NOW))
+                == "full exit requested"
+            )
+            await engine.reconcile_once()
+            assert "entry remainder still working" in engine.ledger.setting(
+                "native_protection"
+            )
+            assert not engine.live_ready()
+            assert remote.mutations == ["super/orders"]
+            return
+        if external_or_target == "partial_expiry":
+            remote.partial_fill = CONTRACT.lot
+            await engine.reconcile_once()
+            assert engine.live_ready()
+            assert engine.protection is not None
+            assert engine.protection.protection(remote.correlation) == (
+                "protected",
+                CONTRACT.lot,
+            )
+
+            SessionClock.current = NOW + timedelta(seconds=config.max_age + 1)
+            await engine.reconcile_once()
+            assert "entry remainder still working" in engine.ledger.setting(
+                "native_protection"
+            )
+            assert not engine.live_ready()
+            assert engine.ledger.trade(TRADE)["remaining"] == CONTRACT.lot
+            assert remote.mutations == ["super/orders"]
+
+            SessionClock.current = NOW + timedelta(days=1)
+            await engine.reconcile_once()
+            assert "Prior-session native exposure" in engine.ledger.setting(
+                "native_protection"
+            )
+            assert not engine.live_ready()
+            assert remote.mutations == ["super/orders"]
+
+            remote.entry_expired = True
+            remote.native_target_filled = True
+            remote.target, remote.stop = "TRADED", "CANCELLED"
+            await engine.reconcile_once()
+            assert engine.ledger.trade(TRADE)["remaining"] == 0
+            assert engine.ledger.trade(TRADE)["sold"] == CONTRACT.lot
+            assert remote.mutations == ["super/orders"]
+            return
         if remote.lose_ack:
             assert engine.ledger.active()[0]["status"] == "UNCERTAIN"
             engine.ledger.db.close()
