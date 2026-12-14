@@ -20,7 +20,14 @@ from ares.statistics import distribution
 
 DEMO = os.environ.get("ARES_DASHBOARD_DEMO") == "1"
 CONNECTED = os.environ.get("ARES_CONNECTED_SHADOW") == "1"
-PATH = ROOT / ("data/demo.sqlite3" if DEMO else "data/ares.sqlite3")
+NATIVE_LIVE_VIEW = os.environ.get("ARES_NATIVE_LIVE_DASHBOARD") == "1"
+PATH = ROOT / (
+    "data/demo.sqlite3"
+    if DEMO
+    else "data/ares-native.sqlite3"
+    if NATIVE_LIVE_VIEW
+    else "data/ares.sqlite3"
+)
 TABS = (
     "Overview",
     "Trades",
@@ -716,8 +723,8 @@ def display_latency(timing: dict[str, dict[str, float | int]], mode: str) -> Non
     )
 
 
-def controls(path: Path) -> None:
-    if CONNECTED:
+def controls(path: Path, native_ready: bool = False) -> None:
+    if (CONNECTED or NATIVE_LIVE_VIEW) and not native_ready:
         st.info("LIVE is disabled in connected SHADOW.")
         return
     secret = load_secrets().control
@@ -840,7 +847,14 @@ def monitor(path: Path) -> None:
                     "SELECT action,result FROM commands ORDER BY rowid DESC LIMIT 20",
                 )
                 db.rollback()
-                controls(path)
+                if NATIVE_LIVE_VIEW and status.get("native_protection"):
+                    st.caption(status["native_protection"])
+                controls(
+                    path,
+                    NATIVE_LIVE_VIEW
+                    and online
+                    and status.get("native_live_enabled") == "yes",
+                )
                 if commands:
                     st.subheader("Recent commands")
                     table(

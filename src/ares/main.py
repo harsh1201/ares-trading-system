@@ -8,7 +8,7 @@ import logging
 import sys
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 from decimal import InvalidOperation
 from pathlib import Path
@@ -18,11 +18,12 @@ from ares.config import PRIVATE, ROOT, load_secrets, load_settings
 from ares.execution import Engine
 from ares.ingestion import client_for, run_telegram
 from ares.instruments import Instruments
-from ares.ledger import ACTIVE, Ledger, utc
+from ares.ledger import ACTIVE, Ledger, connect_db, utc
 from ares.market_data import Quotes
 from ares.market_stream import market_stream
 from ares.models import IST
 from ares.replay import benchmark, demo_engine, replay_demo, seed_quote
+from ares.super_orders import SuperOrderAdapter
 
 
 @contextmanager
@@ -223,10 +224,17 @@ async def independent_market_data(engine: Engine, broker: Dhan) -> None:
             await market_stream(engine, broker.client_id, broker.token)
 
 
-async def run(demo: bool, connected: bool = False) -> None:
-    path = ROOT / ("data/demo.sqlite3" if demo else "data/ares.sqlite3")
+async def run(demo: bool, connected: bool = False, native_live: bool = False) -> None:
+    path = ROOT / (
+        "data/demo.sqlite3"
+        if demo
+        else "data/ares-native.sqlite3"
+        if native_live
+        else "data/ares.sqlite3"
+    )
     secrets = load_secrets()
     broker: Dhan | None = None
+    native: SuperOrderAdapter | None = None
     capture_reason = ""
     master_status = ""
     if demo:
@@ -234,6 +242,32 @@ async def run(demo: bool, connected: bool = False) -> None:
         engine.secret = secrets.control
     else:
         settings = load_settings()
+        if native_live and not (
+            connected
+            and settings.native_live_verified
+            and settings.live
+            and settings.live.independent_exit
+            and secrets.control
+            and secrets.dhan_token
+            and secrets.dhan_id == settings.native_live_account
+        ):
+            raise ValueError(
+                "native LIVE requires explicit verification of its dedicated Dhan account"
+            )
+        shadow_ledger = ROOT / "data/ares.sqlite3"
+        if native_live and shadow_ledger.is_file():
+            with closing(connect_db(shadow_ledger, read_only=True)) as shadow_db:
+                prior = shadow_db.execute(
+                    "SELECT value FROM status WHERE key='dhan_account'"
+                ).fetchone()
+            if (
+                prior
+                and prior["value"]
+                == hashlib.sha256(secrets.dhan_id.encode()).hexdigest()
+            ):
+                raise ValueError(
+                    "the existing shared-account ledger cannot be promoted to native LIVE"
+                )
         master = ROOT / "data/instruments.csv"
         if not master.is_file() and not connected:
             raise ValueError("data/instruments.csv is missing; see the README")
@@ -264,8 +298,25 @@ async def run(demo: bool, connected: bool = False) -> None:
                     secrets.dhan_id,
                     secrets.dhan_token,
                     settings.order_rps,
-                    read_only=connected or settings.shadow.independent_exit,
+                    read_only=not native_live,
                 )
+        if native_live:
+            if broker is None:
+                ledger.db.close()
+                raise ValueError(
+                    "native LIVE ledger account does not match the dedicated account"
+                )
+            try:
+                await broker.verify_profile()
+            except BrokerError:
+                await broker.http.aclose()
+                ledger.db.close()
+                raise ValueError(
+                    "dedicated Dhan profile could not be verified"
+                ) from None
+            native = SuperOrderAdapter(
+                broker, approved_account=settings.native_live_account
+            )
         if connected:
             expiry = settings.shadow.expiry
             reasons = []
@@ -287,15 +338,17 @@ async def run(demo: bool, connected: bool = False) -> None:
             ledger,
             instruments,
             Quotes(settings.quote_age, settings.quote_batch),
-            None if connected else broker,
+            broker if native else None,
             secrets.control,
             capture_only=bool(capture_reason),
             lock_shadow_expiry=connected,
+            native=native,
         )
     db = engine.ledger
     try:
         engine.recover()
         db.status("runtime", "fixture replay" if demo else "running")
+        db.status("native_live_enabled", "yes" if native else "no")
         db.replace_market_marks({})
         db.status("quotes_observed_at", "")
         db.status("instrument_master", master_status or "fixture")
@@ -312,7 +365,7 @@ async def run(demo: bool, connected: bool = False) -> None:
             if engine.settings.shadow_provider_max_age is not None
             else "Strict provider and Telegram freshness",
         )
-        if connected:
+        if connected and not native:
             db.status(
                 "reconciliation",
                 "LIVE disabled in connected SHADOW; shared-account ownership unverified",
@@ -329,7 +382,7 @@ async def run(demo: bool, connected: bool = False) -> None:
         db.status(
             "order_stream",
             "disabled in read-only SHADOW"
-            if connected or engine.settings.shadow.independent_exit
+            if (connected or engine.settings.shadow.independent_exit) and not native
             else "starting"
             if broker
             else "not configured",
@@ -346,8 +399,9 @@ async def run(demo: bool, connected: bool = False) -> None:
             elif broker and connected:
                 group.create_task(connected_market_data(engine, broker))
             elif broker:
-                group.create_task(reconcile(engine))
                 group.create_task(refresh_quotes(engine, broker))
+            if broker and engine.broker:
+                group.create_task(reconcile(engine))
                 group.create_task(
                     broker.order_updates(
                         engine.reconcile_wakeup.set,
@@ -361,7 +415,7 @@ async def run(demo: bool, connected: bool = False) -> None:
         db.db.close()
 
 
-async def connected_runtime() -> None:
+async def connected_runtime(native_live: bool = False) -> None:
     paths = (
         ROOT / ".env",
         PRIVATE / ".env",
@@ -377,7 +431,9 @@ async def connected_runtime() -> None:
 
     while True:
         initial = fingerprint()
-        current = asyncio.create_task(run(False, connected=True))
+        current = asyncio.create_task(
+            run(False, connected=True, native_live=native_live)
+        )
         try:
             while fingerprint() == initial:
                 done, _ = await asyncio.wait((current,), timeout=2)
@@ -404,7 +460,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=["run", "connected-shadow", "demo", "benchmark", "telegram-login"],
+        choices=[
+            "run",
+            "connected-shadow",
+            "connected-native",
+            "demo",
+            "benchmark",
+            "telegram-login",
+        ],
     )
     parser.add_argument("--samples", type=int, default=200)
     args = parser.parse_args()
@@ -425,8 +488,10 @@ def main() -> None:
             with exclusive(ROOT / "data" / lock):
                 if args.action == "telegram-login":
                     asyncio.run(login())
-                elif args.action == "connected-shadow":
-                    asyncio.run(connected_runtime())
+                elif args.action in {"connected-shadow", "connected-native"}:
+                    asyncio.run(
+                        connected_runtime(native_live=args.action == "connected-native")
+                    )
                 else:
                     asyncio.run(run(args.action == "demo"))
     except KeyboardInterrupt:

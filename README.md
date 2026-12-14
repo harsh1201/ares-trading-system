@@ -30,7 +30,9 @@ The project-only Windows recovery task (`scripts/connected.ps1 -Action schedule-
 
 `scripts/connected.ps1 -Action schedule-market` registers the ARES-only weekday 08:30 IST master refresh and SHADOW startup beginning the next weekday. The existing minute recovery task still requires an interactive Windows session. Use a fresh Dhan token and an explicit current expiry for each session.
 
-The Super Order validation path reuses managed SHADOW entry tickets and an isolated instance of the ARES ledger. It validates one-lot Dhan payloads and journals mocked parent and leg evidence. It has no broker mutation route. Broker-confirmed leg identities, fill reconciliation, and broker-enforced ownership isolation are prerequisites for connecting it to LIVE. An early exit requires terminal entry and linked-leg evidence before a separate sell can even be reserved.
+The scheduled `connected-shadow` runtime stays read-only. The separate `connected-native` entry point exists for an explicitly approved, verified dedicated Dhan account and uses an account-bound ARES ledger. It refuses promotion of the recorded SHADOW account. It starts in SHADOW and requires the protected dashboard command for new LIVE entries. The native dashboard view reads only that account-bound ledger. Dhan verification, matched account exposure and orders, current contracts and quotes, and a dated managed LIVE policy gate admission. The local defaults leave the native path disabled.
+
+Native recovery uses the original correlation ID and verifies fills against Dhan's trade book. Early provider closure and square-off use fresh ownership and quote checks and cancel the verified entry remainder, target and stop in that order, observing terminal status before authorizing a separate owned sell. Ambiguous child fills or lost responses block automation. Dhan's broker-side protection and cancellation transitions remain unverified on a real account. The interval between terminal stop cancellation and the separate exit is not broker-protected. Keep native LIVE disabled until the dedicated account and that transition have been independently approved and verified.
 
 ### Standalone configuration
 

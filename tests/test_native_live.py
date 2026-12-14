@@ -1,0 +1,278 @@
+import asyncio
+import json
+from dataclasses import replace
+from datetime import time
+from pathlib import Path
+
+import httpx
+import pytest
+from test_independent_shadow import CONTRACT, NOW, TRADE, Clock, book, make_engine
+from test_representative_replay import FIXTURES, replay_message
+
+from ares.broker import BrokerError, Dhan
+from ares.execution import Engine
+from ares.ledger import Ledger, enqueue_command
+from ares.market_data import Quotes
+from ares.models import Mode
+from ares.replay import SOURCE
+from ares.super_orders import SuperOrderAdapter
+
+
+class NativeTransport:
+    def __init__(self):
+        self.correlation = ""
+        self.filled = False
+        self.native_target_filled = False
+        self.target = "PENDING"
+        self.stop = "PENDING"
+        self.mutations: list[str] = []
+        self.external = False
+        self.lose_ack = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/v2/")
+        if request.method == "POST" and path == "super/orders":
+            data = json.loads(request.content)
+            self.correlation = data["correlationId"]
+            assert (
+                data["price"],
+                data["targetPrice"],
+                data["stopLossPrice"],
+                data["trailingJump"],
+                data["quantity"],
+            ) == (96.6, 119.6, 75.25, 0, 65)
+            self.mutations.append(path)
+            if self.lose_ack:
+                raise httpx.ReadTimeout("mock response lost", request=request)
+            return httpx.Response(
+                200, json={"orderId": "1001", "orderStatus": "PENDING"}
+            )
+        if path == "positions":
+            rows = (
+                [
+                    {
+                        "exchangeSegment": "NSE_FNO",
+                        "securityId": CONTRACT.security_id,
+                        "productType": "INTRADAY",
+                        "netQty": 65,
+                    }
+                ]
+                if self.filled and not self.native_target_filled
+                else []
+            )
+            return httpx.Response(200, json=rows)
+        if path == "orders" and request.method == "GET":
+            rows = (
+                [
+                    {
+                        "exchangeSegment": "NSE_FNO",
+                        "orderStatus": "PENDING",
+                        "orderId": "8000",
+                    }
+                ]
+                if self.external
+                else []
+            )
+            return httpx.Response(200, json=rows)
+        if path == "super/orders" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "orderId": "1001",
+                        "dhanClientId": "9901",
+                        "correlationId": self.correlation,
+                        "securityId": CONTRACT.security_id,
+                        "productType": "INTRADAY",
+                        "exchangeSegment": "NSE_FNO",
+                        "transactionType": "BUY",
+                        "orderType": "LIMIT",
+                        "legName": "ENTRY_LEG",
+                        "filledQty": 65 if self.filled else 0,
+                        "price": 96.6,
+                        "quantity": 65,
+                        "orderStatus": "TRADED" if self.filled else "PENDING",
+                        "legDetails": [
+                            {
+                                "orderId": "1001",
+                                "legName": name,
+                                "transactionType": "SELL",
+                                "totalQuatity": 65 if self.filled else 0,
+                                "orderStatus": status,
+                                "price": 119.60 if name == "TARGET_LEG" else 75.25,
+                                "trailingJump": 0,
+                            }
+                            for name, status in (
+                                ("TARGET_LEG", self.target),
+                                ("STOP_LOSS_LEG", self.stop),
+                            )
+                        ],
+                    }
+                ],
+            )
+        if path == "trades/1001":
+            rows = [self.trade("BUY", "entry", 96.1)] if self.filled else []
+            if self.native_target_filled:
+                rows.append(
+                    {**self.trade("SELL", "exit", 119.65), "legName": "TARGET_LEG"}
+                )
+            return httpx.Response(200, json=rows)
+        if request.method == "DELETE" and path.startswith("super/orders/1001/"):
+            self.mutations.append(path)
+            if path.endswith("TARGET_LEG"):
+                self.target = "CANCELLED"
+            elif path.endswith("STOP_LOSS_LEG"):
+                self.stop = "CANCELLED"
+            else:
+                raise AssertionError(path)
+            return httpx.Response(204)
+        if request.method == "POST" and path == "orders":
+            assert json.loads(request.content)["transactionType"] == "SELL"
+            self.mutations.append("standalone exit")
+            return httpx.Response(
+                200, json={"orderId": "2001", "orderStatus": "PENDING"}
+            )
+        raise AssertionError((request.method, path))
+
+    def trade(self, side: str, identity: str, price: float) -> dict:
+        return {
+            "dhanClientId": "9901",
+            "orderId": "1001",
+            "exchangeTradeId": identity,
+            "tradedPrice": price,
+            "tradedQuantity": 65,
+            "transactionType": side,
+            "securityId": CONTRACT.security_id,
+            "exchangeSegment": "NSE_FNO",
+            "productType": "INTRADAY",
+        }
+
+
+@pytest.mark.parametrize(
+    "external_or_target", ["early", "external", "target", "restart"]
+)
+def test_native_engine_production_transport_is_scoped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, external_or_target: str
+) -> None:
+    monkeypatch.setattr("ares.execution.datetime", Clock)
+    path = tmp_path / "native.sqlite3"
+    fixture = make_engine(path)
+    fixture.ledger.db.close()
+    config = replace(
+        fixture.settings,
+        live=replace(
+            fixture.settings.shadow,
+            confirmed=True,
+            dedicated_account=True,
+            session_day=NOW.date(),
+            session_start=time(9, 15),
+            session_end=time(15),
+            entry_buffer_inr=None,
+        ),
+        native_live_account="9901",
+        native_live_verified=True,
+        trusted_senders={SOURCE: frozenset({SOURCE})},
+    )
+    remote = NativeTransport()
+    remote.lose_ack = external_or_target == "restart"
+    broker = Dhan("9901", "mock-token", 1000, httpx.MockTransport(remote))
+    engine = Engine(
+        config,
+        Ledger(path),
+        fixture.instruments,
+        Quotes(3, 8),
+        broker,
+        "controls",
+        native=SuperOrderAdapter(broker, approved_account="9901"),
+    )
+
+    async def run() -> None:
+        nonlocal engine
+        engine.recover()
+        engine.telegram_ready = True
+        engine.market_state(True)
+        book(engine, "95.95", "96.10", 65)
+        await engine.reconcile_once()
+        enqueue_command(path, "live", "incorrect")
+        engine.control()
+        assert engine.mode == Mode.SHADOW
+        enqueue_command(path, "live", "controls")
+        engine.control()
+        assert engine.mode == Mode.LIVE
+        assert engine.ingest(replay_message(FIXTURES[0], 1, NOW)) == "entry prepared"
+        await engine.dispatch_once()
+        assert remote.mutations == ["super/orders"]
+        if remote.lose_ack:
+            assert engine.ledger.active()[0]["status"] == "UNCERTAIN"
+            engine.ledger.db.close()
+            engine = Engine(
+                config,
+                Ledger(path),
+                fixture.instruments,
+                Quotes(3, 8),
+                broker,
+                "controls",
+                native=SuperOrderAdapter(broker, approved_account="9901"),
+            )
+            engine.recover()
+            assert engine.mode == Mode.SHADOW
+            book(engine, "95.95", "96.10", 65)
+        remote.filled = True
+        await engine.reconcile_once()
+        assert engine.ledger.trade(TRADE)["remaining"] == 65
+        if external_or_target in {"target", "restart"}:
+            remote.native_target_filled = True
+            remote.target, remote.stop = "TRADED", "CANCELLED"
+            await engine.reconcile_once()
+            await engine.reconcile_once()
+            assert engine.ledger.trade(TRADE)["remaining"] == 0
+            assert engine.ledger.trade(TRADE)["exit_trigger"] == "option T1"
+            assert remote.mutations == ["super/orders"]
+            return
+        assert (
+            engine.ingest(replay_message(FIXTURES[-1], 2, NOW)) == "full exit requested"
+        )
+        remote.external = external_or_target == "external"
+        await engine.dispatch_once()
+        assert remote.mutations == ["super/orders"]
+        for _ in range(3):
+            await engine.reconcile_once()
+            await engine.dispatch_once()
+        if remote.external:
+            assert remote.mutations == ["super/orders"] and not engine.live_ready()
+        else:
+            assert remote.mutations == [
+                "super/orders",
+                "super/orders/1001/TARGET_LEG",
+                "super/orders/1001/STOP_LOSS_LEG",
+                "standalone exit",
+            ]
+
+    try:
+        asyncio.run(run())
+    finally:
+        asyncio.run(broker.http.aclose())
+        engine.ledger.db.close()
+
+
+def test_read_only_and_mismatched_account_cannot_mutate() -> None:
+    def fail(_: httpx.Request) -> httpx.Response:
+        raise AssertionError("gated transport reached the network boundary")
+
+    async def run() -> None:
+        for read_only, approved in ((True, "9901"), (False, "9902")):
+            broker = Dhan(
+                "9901",
+                "mock-token",
+                1000,
+                httpx.MockTransport(fail),
+                read_only=read_only,
+            )
+            try:
+                adapter = SuperOrderAdapter(broker, approved_account=approved)
+                with pytest.raises(BrokerError, match="disabled"):
+                    await adapter.submit({}, lambda: True)
+            finally:
+                await broker.http.aclose()
+
+    asyncio.run(run())

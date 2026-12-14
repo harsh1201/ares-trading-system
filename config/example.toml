@@ -16,6 +16,9 @@ estimated_fee = "0"
 [runtime]
 # For connected SHADOW, change only after validating provider-authorized examples.
 provider_format_confirmed = false
+# Native LIVE requires a separately verified dedicated account and explicit approval.
+# native_live_account = "<dedicated Dhan client ID>"
+# native_live_verified = false
 # Provisional managed SHADOW research setting. Telegram freshness remains max_age.
 # shadow_provider_max_age = 180
 max_age = 8.0

@@ -27,6 +27,13 @@ from ares.models import (
     elapsed_ms,
 )
 from ares.parsers import PARSERS
+from ares.super_orders import (
+    LegName,
+    NativeSnapshot,
+    SuperOrderAdapter,
+    SuperOrderJournal,
+    payload,
+)
 
 MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL, Kind.STOP})
 OUTSIDE_ENTRY_BRACKET = "executable quote outside option SL/T1 bracket"
@@ -44,12 +51,17 @@ class Engine:
         secret: str = "",
         capture_only: bool = False,
         lock_shadow_expiry: bool = False,
+        native: SuperOrderAdapter | None = None,
     ):
         self.settings = settings
         self.ledger = ledger
         self.instruments = instruments
         self.quotes = quotes
-        self.broker = None if settings.shadow.independent_exit else broker
+        self.broker = (
+            None if settings.shadow.independent_exit and native is None else broker
+        )
+        self.native = native
+        self.protection = SuperOrderJournal(ledger) if native else None
         self.secret = secret
         self.capture_only = capture_only
         self.lock_shadow_expiry = lock_shadow_expiry
@@ -231,6 +243,12 @@ class Engine:
             reason = "new entries paused"
         elif policy and policy.independent_exit:
             reason = self.managed_entry_block()
+            if (
+                not reason
+                and self.mode == Mode.LIVE
+                and (not event.signal or not event.provider_at)
+            ):
+                reason = "native LIVE entry requires provider timestamp and explicit signal ID"
             if not reason and (
                 policy.entry_cutoff is not None
                 and now.astimezone(IST).time() >= policy.entry_cutoff
@@ -257,13 +275,15 @@ class Engine:
         elif self.mode == Mode.LIVE and not self.trusted(msg):
             reason = "unverified LIVE signal sender"
         elif (
-            self.mode == Mode.SHADOW
-            and self.lock_shadow_expiry
+            (
+                self.lock_shadow_expiry
+                or (self.mode == Mode.LIVE and self.native is not None)
+            )
             and policy
             and event.expiry is not None
             and event.expiry != policy.expiry
         ):
-            reason = "signal expiry conflicts with the configured SHADOW expiry"
+            reason = f"signal expiry conflicts with the configured {self.mode} expiry"
         elif not policy or not contract:
             reason = "exact expiry or contract unavailable"
         elif db.one(
@@ -423,6 +443,7 @@ class Engine:
             db.write("UPDATE trades SET last_stop=? WHERE id=?", (str(event.stop), key))
         if (
             row["option_sl"] is not None
+            and row["mode"] == Mode.SHADOW
             and event.active_option_stop is not None
             and not row["close_all"]
             and Decimal(row["option_sl"])
@@ -544,6 +565,17 @@ class Engine:
             self.exit_receipts[row["id"]] = perf_counter_ns()
             self.wakeup.set()
 
+        live = self.settings.live
+        if self.native and live and live.square_off and local.time() >= live.square_off:
+            for row in db.all(
+                f"SELECT id FROM trades WHERE mode='LIVE' AND option_sl IS NOT NULL AND state IN {ACTIVE} AND close_all=0 AND day=?",
+                (local.date().isoformat(),),
+            ):
+                with db.db:
+                    self.request_close(row["id"], "intraday square-off")
+                self.exit_receipts[row["id"]] = perf_counter_ns()
+                self.reconcile_wakeup.set()
+
     def emergency(self) -> None:
         db = self.ledger
         self.paused = True
@@ -567,6 +599,15 @@ class Engine:
             and self.secret
             and policy
             and policy.confirmed
+            and (
+                not policy.independent_exit
+                or (
+                    self.native is not None
+                    and self.settings.native_live_verified
+                    and self.native.approved_account
+                    == self.settings.native_live_account
+                )
+            )
             and self.telegram_ready
             and bool(self.settings.sources)
             and all(
@@ -581,6 +622,12 @@ class Engine:
         return bool(
             self.live_configured(now)
             and self.account_fresh()
+            and (
+                not self.native
+                or not self.ledger.one(
+                    "SELECT 1 FROM trades WHERE mode='LIVE' AND close_all=1 AND state IN ('ENTRY','EXIT') LIMIT 1"
+                )
+            )
             and age is not None
             and age <= self.settings.quote_age * 1000
         )
@@ -637,6 +684,12 @@ class Engine:
                      ORDER BY close_all DESC, opened_at"""
             ):
                 row = db.trade(candidate["id"])
+                if (
+                    row["mode"] == Mode.LIVE
+                    and row["option_sl"] is not None
+                    and not self.native_exit_confirmed(row)
+                ):
+                    continue
                 quantity = (
                     row["remaining"]
                     if row["close_all"]
@@ -666,7 +719,12 @@ class Engine:
             ):
                 return None, "retire"
             if trade["option_sl"] is not None:
-                cutoff = self.settings.shadow.entry_cutoff
+                policy = (
+                    self.settings.live
+                    if trade["mode"] == Mode.LIVE
+                    else self.settings.shadow
+                )
+                cutoff = policy.entry_cutoff if policy else None
                 if cutoff is None or now.astimezone(IST).time() >= cutoff:
                     return None, "retire"
                 if blocked := self.managed_entry_block():
@@ -684,6 +742,11 @@ class Engine:
                 and trade["day"] != now.astimezone(IST).date().isoformat()
             ):
                 return None, "prior-session LIVE exposure requires ownership review"
+            if trade["option_sl"] is not None and (
+                not self.native
+                or (side == Side.SELL and not self.native_exit_confirmed(trade))
+            ):
+                return None, "linked order state must be verified before LIVE exit"
             if not self.account_fresh():
                 return None, "account reconciliation required"
             if db.one(
@@ -700,16 +763,18 @@ class Engine:
             return None, "awaiting fresh executable quote"
         managed_buy = (
             side == Side.BUY
-            and trade["mode"] == Mode.SHADOW
             and trade["option_sl"] is not None
-            and self.settings.shadow_provider_max_age is not None
+            and (
+                trade["mode"] == Mode.LIVE
+                or self.settings.shadow_provider_max_age is not None
+            )
         )
         if managed_buy and not Decimal(
             trade["option_sl"]
         ) < quote.bid <= quote.ask < Decimal(trade["option_t1"]):
             return None, OUTSIDE_ENTRY_BRACKET
         depth = quote.ask_qty if side == Side.BUY else quote.bid_qty
-        if trade["mode"] == Mode.SHADOW and depth < (
+        if (trade["mode"] == Mode.SHADOW or managed_buy) and depth < (
             order["quantity"] if managed_buy else trade["lot"]
         ):
             return None, "awaiting sufficient simulated book depth"
@@ -730,7 +795,7 @@ class Engine:
                 quote,
                 trade["buffer_ticks"],
                 entry_buffer_inr=self.settings.shadow.entry_buffer_inr
-                if trade["mode"] == Mode.SHADOW
+                if trade["mode"] == Mode.SHADOW or managed_buy
                 else None,
             )
         except (DecimalException, ValueError):
@@ -826,9 +891,45 @@ class Engine:
         if not self.broker:
             return
         try:
-            remote = await self.broker.submit(
-                ticket, lambda: self.mark_dispatch(order, ticket)
-            )
+            trade = db.trade(order["trade"])
+            if (
+                self.native
+                and self.protection
+                and ticket.side == Side.BUY
+                and trade["option_sl"] is not None
+            ):
+                quote = self.quotes.get(ticket.security_id)
+                buffer = self.settings.shadow.entry_buffer_inr
+                if quote is None or buffer is None:
+                    return
+                try:
+                    body = payload(
+                        ticket,
+                        self.instruments.by_id[ticket.security_id],
+                        quote,
+                        Decimal(trade["option_sl"]),
+                        Decimal(trade["option_t1"]),
+                        buffer,
+                        self.settings.quote_age,
+                    )
+                except ValueError as exc:
+                    db.status("native_protection", str(exc))
+                    return
+
+                def before_native() -> bool:
+                    if not self.mark_dispatch(order, ticket):
+                        return False
+                    if not self.protection or not self.protection.begin(key):
+                        raise BrokerError(
+                            "Native entry already has a recorded submission attempt"
+                        )
+                    return True
+
+                remote = await self.native.submit(body, before_native)
+            else:
+                remote = await self.broker.submit(
+                    ticket, lambda: self.mark_dispatch(order, ticket)
+                )
         except BrokerError as exc:
             with db.db:
                 db.write(
@@ -973,16 +1074,169 @@ class Engine:
             self.wakeup.set()
             break
 
+    def native_exit_confirmed(self, trade: sqlite3.Row) -> bool:
+        if not self.protection:
+            return False
+        attempt = self.ledger.one(
+            """SELECT a.entry FROM super_order_attempts a JOIN orders o ON o.id=a.entry
+               WHERE o.trade=?""",
+            (trade["id"],),
+        )
+        if not attempt or not self.protection.terminal(attempt["entry"]):
+            return False
+        _, native_owned = self.protection.protection(attempt["entry"])
+        return trade["close_all"] and 0 < trade["remaining"] <= native_owned
+
+    def apply_native_snapshot(
+        self, order: sqlite3.Row, snapshot: NativeSnapshot
+    ) -> None:
+        db = self.ledger
+        entry = next(leg for leg in snapshot.legs if leg.name == "ENTRY_LEG")
+        for leg in snapshot.legs:
+            if leg.name == "ENTRY_LEG":
+                continue
+            key = f"{order['id']}/{leg.name}"
+            incoming = {f.id: (f.quantity, f.price) for f in snapshot.fills[leg.name]}
+            if any(
+                incoming.get(r["fill_id"]) != (r["quantity"], Decimal(r["price"]))
+                for r in db.all("SELECT * FROM fills WHERE order_id=?", (key,))
+            ):
+                raise BrokerError("Confirmed native exit fills changed")
+        self.apply_snapshot(
+            order, Snapshot(entry.broker_id, entry.status, snapshot.fills["ENTRY_LEG"])
+        )
+        with db.db:
+            for leg in snapshot.legs:
+                if leg.name == "ENTRY_LEG" or not leg.filled:
+                    continue
+                key = f"{order['id']}/{leg.name}"
+                db.write(
+                    """INSERT INTO orders(id,trade,side,quantity,status,broker_status,created_at)
+                       VALUES (?,?,'SELL',?,'TRADED',?,?) ON CONFLICT(id) DO UPDATE SET
+                       quantity=excluded.quantity,broker_status=excluded.broker_status""",
+                    (
+                        key,
+                        order["trade"],
+                        leg.filled,
+                        leg.status,
+                        datetime.now(UTC).isoformat(),
+                    ),
+                )
+                for fill in snapshot.fills[leg.name]:
+                    db.write(
+                        "INSERT OR IGNORE INTO fills VALUES (?,?,?,?,?)",
+                        (
+                            key,
+                            fill.id,
+                            fill.quantity,
+                            str(fill.price),
+                            datetime.now(UTC).isoformat(),
+                        ),
+                    )
+                trigger = "option T1" if leg.name == "TARGET_LEG" else "option SL"
+                db.write(
+                    "UPDATE trades SET exit_trigger=? WHERE id=?",
+                    (trigger, order["trade"]),
+                )
+            db.finalize(order["trade"])
+
+    async def reconcile_native(
+        self,
+    ) -> tuple[set[str], list[tuple[Ticket, str, LegName]], str]:
+        if not self.native or not self.protection:
+            return set(), [], ""
+        db = self.ledger
+        linked: set[str] = set()
+        cancellations: list[tuple[Ticket, str, LegName]] = []
+        problem = ""
+        for order in db.all("""SELECT o.*,t.mode,t.security,t.product,t.option_sl,t.option_t1,t.close_all,t.day
+            FROM orders o JOIN trades t ON t.id=o.trade
+            WHERE t.mode='LIVE' AND t.option_sl IS NOT NULL AND o.side='BUY'
+            AND (o.status IN ('OPEN','UNCERTAIN') OR EXISTS (
+                SELECT 1 FROM super_order_attempts a WHERE a.entry=o.id
+                AND (t.state IN ('ENTRY','OPEN','EXIT') OR 3<>(SELECT count(*) FROM super_order_legs l
+                WHERE l.entry=o.id AND l.status IN ('TRADED','CANCELLED','REJECTED','EXPIRED')))))"""):
+            if not db.one(
+                "SELECT 1 FROM super_order_attempts WHERE entry=?", (order["id"],)
+            ):
+                problem = "native submission journal missing; operator reconciliation required"
+                continue
+            ticket = Ticket(
+                order["id"],
+                order["security"],
+                Side.BUY,
+                order["quantity"],
+                Decimal(order["price"]),
+                order["product"],
+            )
+            try:
+                snapshot = await self.native.snapshot(ticket, order["broker_id"])
+                if (snapshot.target_price, snapshot.stop_price) != (
+                    Decimal(order["option_t1"]),
+                    Decimal(order["option_sl"]),
+                ):
+                    raise BrokerError(
+                        "Native target or stop differs from the owned policy"
+                    )
+                self.protection.reconcile(ticket.correlation, snapshot.legs)
+                self.apply_native_snapshot(order, snapshot)
+            except (BrokerError, ValueError, sqlite3.IntegrityError):
+                problem = "native Super Order or fills unresolved"
+                continue
+            entry, target, stop = snapshot.legs
+            linked.update(
+                leg.broker_id for leg in snapshot.legs if leg.status not in TERMINAL
+            )
+            status, remaining = self.protection.protection(ticket.correlation)
+            trade = db.trade(order["trade"])
+            if remaining and status != "protected" and not trade["close_all"]:
+                problem = "native protection is not verified"
+            if (trade["close_all"] or (entry.filled > 0 and not remaining)) and order[
+                "day"
+            ] == datetime.now(IST).date().isoformat():
+                # Keep the stop working until the entry remainder and target are terminal.
+                next_leg = next(
+                    (
+                        leg
+                        for leg in (entry, target, stop)
+                        if leg.status not in TERMINAL
+                    ),
+                    None,
+                )
+                quote = self.quotes.get(order["security"])
+                if (
+                    next_leg
+                    and next_leg.status in {"PENDING", "PART_TRADED", "OPEN"}
+                    and (
+                        next_leg.name == "ENTRY_LEG"
+                        or not remaining
+                        or (quote and quote.bid_qty >= trade["lot"])
+                    )
+                ):
+                    cancellations.append((ticket, entry.broker_id, next_leg.name))
+        db.status(
+            "native_protection", problem or "owned native leg evidence reconciled"
+        )
+        return linked, cancellations, problem
+
     async def reconcile_once(self) -> None:
         if not self.broker:
             return
         db = self.ledger
-        problem = ""
+        if self.native:
+            self.ready_ns = 0
+        linked, cancellations, problem = await self.reconcile_native()
         for order in db.active():
             if order["mode"] != Mode.LIVE or order["status"] not in {
                 "OPEN",
                 "UNCERTAIN",
             }:
+                continue
+            if (
+                self.native
+                and order["side"] == Side.BUY
+                and db.trade(order["trade"])["option_sl"] is not None
+            ):
                 continue
             ticket = Ticket(
                 order["id"],
@@ -1048,7 +1302,10 @@ class Engine:
                        WHERE t.mode='LIVE' AND o.status='OPEN' AND o.broker_id IS NOT NULL"""
                 )
             }
-            if broker_net != own or broker_orders != known_orders:
+            if (
+                broker_net != own
+                or not known_orders - linked <= broker_orders <= known_orders | linked
+            ):
                 problem = "broker exposure or pending orders differ from tracked LIVE ownership"
             if db.one(
                 """SELECT 1 FROM orders o JOIN trades t ON t.id=o.trade
@@ -1057,4 +1314,30 @@ class Engine:
                 problem = "tracked LIVE submission unresolved"
             self.ready_ns = 0 if problem else perf_counter_ns()
             db.status("reconciliation", problem or "verified")
+            if not problem and self.native and self.protection and cancellations:
+                self.ready_ns = 0
+                ticket, parent, name = cancellations[0]
+
+                def before_cancel(remaining: int) -> bool:
+                    quote = self.quotes.get(ticket.security_id)
+                    if (
+                        name != "ENTRY_LEG"
+                        and remaining
+                        and (quote is None or quote.bid_qty < ticket.quantity)
+                    ):
+                        return False
+                    if not self.protection or not self.protection.record_cancel_attempt(
+                        ticket.correlation, name
+                    ):
+                        return False
+                    self.ready_ns = 0
+                    return True
+
+                try:
+                    await self.native.cancel(ticket, parent, name, before_cancel)
+                except BrokerError:
+                    db.status(
+                        "native_protection",
+                        "Native cancel uncertain; read-only reconciliation pending",
+                    )
         self.wakeup.set()

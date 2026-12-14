@@ -115,6 +115,8 @@ class Settings:
     trusted_senders: dict[int, frozenset[int]] = field(default_factory=dict)
     provider_format_confirmed: bool = False
     shadow_provider_max_age: int | None = None
+    native_live_account: str = ""
+    native_live_verified: bool = False
 
     def __post_init__(self) -> None:
         if type(self.provider_format_confirmed) is not bool:
@@ -129,9 +131,35 @@ class Settings:
             )
         if self.live and self.live.entry_buffer_inr is not None:
             raise ValueError("entry_buffer_inr is available only in SHADOW")
-        if self.live and (self.live.independent_exit or self.shadow.independent_exit):
+        if (
+            type(self.native_live_verified) is not bool
+            or not isinstance(self.native_live_account, str)
+            or (self.native_live_account and not self.native_live_account.isascii())
+            or (self.native_live_account and not self.native_live_account.isdecimal())
+        ):
+            raise ValueError("invalid native LIVE account approval settings")
+        if (
+            self.live
+            and (self.live.independent_exit or self.shadow.independent_exit)
+            and not (
+                self.native_live_account
+                and self.live.independent_exit
+                and self.shadow.independent_exit
+                and self.live.confirmed
+                and self.live.dedicated_account
+                and self.live.lots == 1
+                and self.live.expiry is not None
+                and self.shadow.entry_buffer_inr is not None
+            )
+        ):
             raise ValueError(
-                "independent exits are SHADOW-only while shared-account protection is unverified"
+                "managed LIVE requires a dedicated native Super Order account and a dated one-lot policy"
+            )
+        if self.native_live_verified and not (
+            self.native_live_account and self.live and self.live.independent_exit
+        ):
+            raise ValueError(
+                "native LIVE verification requires managed dedicated-account settings"
             )
         if any(
             not math.isfinite(x) or x <= 0

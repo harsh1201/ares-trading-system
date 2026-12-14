@@ -1,19 +1,23 @@
-"""Dhan Super Order payload and durable protection checks for isolated validation."""
+"""Dhan Super Order transport and durable protection checks."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, DecimalException
 from time import perf_counter_ns
-from typing import Literal
+from typing import Any, Literal
 
+from ares.broker import ABORTED, BrokerError, Dhan, order_id
 from ares.ledger import Ledger
 from ares.market_data import limit_price
-from ares.models import MAX_OPTION_PRICE_INR, Contract, Quote, Side, Ticket
+from ares.models import MAX_OPTION_PRICE_INR, Contract, Fill, Quote, Side, Ticket
 
 LegName = Literal["ENTRY_LEG", "TARGET_LEG", "STOP_LOSS_LEG"]
 LEGS: tuple[LegName, ...] = ("ENTRY_LEG", "TARGET_LEG", "STOP_LOSS_LEG")
 TERMINAL = frozenset({"TRADED", "CANCELLED", "REJECTED", "EXPIRED"})
-WORKING = frozenset({"PENDING", "OPEN", "PART_TRADED"})
+WORKING = frozenset(
+    {"TRANSIT", "PENDING", "OPEN", "PART_TRADED", "TRIGGERED", "INACTIVE"}
+)
 
 
 def payload(
@@ -90,6 +94,205 @@ class Leg:
     filled: int
 
 
+@dataclass(frozen=True)
+class NativeSnapshot:
+    legs: tuple[Leg, ...]
+    fills: dict[LegName, tuple[Fill, ...]]
+    target_price: Decimal
+    stop_price: Decimal
+
+
+class SuperOrderAdapter:
+    """Use the v2 API only on an explicitly permitted, account-bound transport."""
+
+    def __init__(self, dhan: Dhan, *, approved_account: str):
+        self.dhan = dhan
+        self.approved_account = approved_account
+
+    def require_permission(self) -> None:
+        if (
+            self.dhan.read_only
+            or not self.approved_account
+            or self.dhan.client_id != self.approved_account
+        ):
+            raise BrokerError(
+                "Native Super Order mutation is disabled for this account"
+            )
+
+    async def submit(
+        self, body: dict[str, str | int | float], before: Callable[[], bool]
+    ) -> str | None:
+        self.require_permission()
+        result = await self.dhan.request("POST", "super/orders", body, before=before)
+        return None if result is ABORTED else order_id(result)
+
+    async def snapshot(self, ticket: Ticket, parent: str | None) -> NativeSnapshot:
+        """Recover by original correlation and confirm fills from the trade book."""
+        ordered = await self.dhan.request("GET", "super/orders")
+        try:
+            if not isinstance(ordered, list):
+                raise ValueError
+            matches = [
+                row
+                for row in ordered
+                if isinstance(row, dict)
+                and row.get("correlationId") == ticket.correlation
+            ]
+            if len(matches) != 1:
+                raise ValueError
+            entry = matches[0]
+            remote = order_id(entry)
+            if (
+                (parent and parent != remote)
+                or str(entry["dhanClientId"]) != self.dhan.client_id
+                or str(entry["securityId"]) != ticket.security_id
+                or entry["productType"] != ticket.product
+                or entry["exchangeSegment"] != "NSE_FNO"
+                or entry["orderType"] != "LIMIT"
+                or entry["transactionType"] != "BUY"
+                or entry["legName"] != "ENTRY_LEG"
+                or int(entry["quantity"]) != ticket.quantity
+                or Decimal(str(entry["price"])) != ticket.price
+                or not isinstance(entry["legDetails"], list)
+            ):
+                raise ValueError
+            rows: dict[LegName, dict[str, Any]] = {"ENTRY_LEG": entry}
+            for leg in entry["legDetails"]:
+                if (
+                    leg["legName"] not in LEGS[1:]
+                    or leg["legName"] in rows
+                    or leg["transactionType"] != "SELL"
+                ):
+                    raise ValueError
+                rows[leg["legName"]] = leg
+            if set(rows) != set(LEGS):
+                raise ValueError
+            target_price = Decimal(str(rows["TARGET_LEG"]["price"]))
+            stop_price = Decimal(str(rows["STOP_LOSS_LEG"]["price"]))
+            if (
+                not target_price.is_finite()
+                or not stop_price.is_finite()
+                or not 0
+                < stop_price
+                < ticket.price
+                < target_price
+                <= MAX_OPTION_PRICE_INR
+                or Decimal(str(rows["STOP_LOSS_LEG"]["trailingJump"])) != 0
+            ):
+                raise ValueError
+            ids = {name: order_id(row) for name, row in rows.items()}
+            collected: dict[LegName, list[Fill]] = {name: [] for name in LEGS}
+            seen: set[str] = set()
+            for broker_id in sorted(set(ids.values())):
+                trades = await self.dhan.request("GET", f"trades/{broker_id}")
+                if not isinstance(trades, list):
+                    raise ValueError
+                for fill in trades:
+                    side = fill["transactionType"]
+                    candidates = [
+                        name
+                        for name, identity in ids.items()
+                        if identity == broker_id
+                        and side == ("BUY" if name == "ENTRY_LEG" else "SELL")
+                    ]
+                    if fill.get("legName") not in (None, "NA"):
+                        candidates = [
+                            name for name in candidates if name == fill["legName"]
+                        ]
+                    if len(candidates) > 1 and fill.get("exchangeOrderId"):
+                        candidates = [
+                            name
+                            for name in candidates
+                            if rows[name].get("exchangeOrderId")
+                            and str(rows[name]["exchangeOrderId"])
+                            == str(fill["exchangeOrderId"])
+                        ]
+                    identity = str(fill["exchangeTradeId"])
+                    price = Decimal(str(fill["tradedPrice"]))
+                    qty = int(fill["tradedQuantity"])
+                    if (
+                        len(candidates) != 1
+                        or str(fill["orderId"]) != broker_id
+                        or str(fill.get("dhanClientId", self.dhan.client_id))
+                        != self.dhan.client_id
+                        or str(fill["securityId"]) != ticket.security_id
+                        or fill["productType"] != ticket.product
+                        or fill["exchangeSegment"] != "NSE_FNO"
+                        or identity in {"", "None"}
+                        or identity in seen
+                        or qty <= 0
+                        or not price.is_finite()
+                        or price <= 0
+                        or (side == "BUY" and price > ticket.price)
+                    ):
+                        raise ValueError
+                    collected[candidates[0]].append(Fill(identity, qty, price))
+                    seen.add(identity)
+            legs = []
+            entry_filled = sum(f.quantity for f in collected["ENTRY_LEG"])
+            if entry_filled != int(entry["filledQty"]):
+                raise ValueError
+            for name in LEGS:
+                row = rows[name]
+                filled = sum(f.quantity for f in collected[name])
+                status = row["orderStatus"]
+                if (
+                    status == "CLOSED"
+                    and name == "ENTRY_LEG"
+                    and filled == ticket.quantity
+                ):
+                    status = "TRADED"
+                if (
+                    status == "TRIGGERED"
+                    and name != "ENTRY_LEG"
+                    and filled == entry_filled
+                    and filled
+                ):
+                    status = "TRADED"
+                quantity = (
+                    ticket.quantity
+                    if name == "ENTRY_LEG"
+                    else int(
+                        row.get("totalQuatity", row.get("totalQuantity", entry_filled))
+                    )
+                )
+                legs.append(Leg(name, ids[name], status, quantity, filled))
+            return NativeSnapshot(
+                tuple(legs),
+                {name: tuple(items) for name, items in collected.items()},
+                target_price,
+                stop_price,
+            )
+        except (KeyError, TypeError, ValueError, DecimalException) as exc:
+            raise BrokerError(
+                "Super Order identities or confirmed fills are unresolved"
+            ) from exc
+
+    async def cancel(
+        self, ticket: Ticket, parent: str, name: LegName, before: Callable[[int], bool]
+    ) -> None:
+        self.require_permission()
+        latest = await self.snapshot(ticket, parent)
+        leg = next(leg for leg in latest.legs if leg.name == name)
+        earlier = LEGS.index(name)
+        if any(prior.status not in TERMINAL for prior in latest.legs[:earlier]):
+            raise BrokerError(
+                "Earlier Super Order legs must be terminal before cancellation"
+            )
+        if leg.status not in {"PENDING", "PART_TRADED", "OPEN"}:
+            raise BrokerError("Super Order leg is not verified cancellable")
+        entry, target, stop = latest.legs
+        remaining = entry.filled - target.filled - stop.filled
+        if remaining < 0:
+            raise BrokerError("Super Order sell fills exceed its entry")
+        await self.dhan.request(
+            "DELETE",
+            f"super/orders/{parent}/{name}",
+            empty=True,
+            before=lambda: before(remaining),
+        )
+
+
 class SuperOrderJournal:
     """Own only native legs attached to a durable local BUY intent."""
 
@@ -102,8 +305,12 @@ class SuperOrderJournal:
             );
             CREATE TABLE IF NOT EXISTS super_order_legs (
                 entry TEXT NOT NULL REFERENCES super_order_attempts(entry),
-                name TEXT NOT NULL, broker_id TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL, broker_id TEXT NOT NULL,
                 status TEXT NOT NULL, quantity INTEGER NOT NULL, filled INTEGER NOT NULL,
+                PRIMARY KEY(entry,name)
+            );
+            CREATE TABLE IF NOT EXISTS super_order_cancellations (
+                entry TEXT NOT NULL REFERENCES super_order_attempts(entry), name TEXT NOT NULL,
                 PRIMARY KEY(entry,name)
             );
         """)
@@ -120,6 +327,25 @@ class SuperOrderJournal:
             )
         return cursor.rowcount == 1
 
+    def record_cancel_attempt(self, correlation: str, name: LegName) -> bool:
+        """A lost cancel acknowledgement requires observation, never an automatic retry."""
+        with self.ledger.db:
+            cursor = self.ledger.db.execute(
+                """INSERT OR IGNORE INTO super_order_cancellations
+                   SELECT entry,name FROM super_order_legs WHERE entry=? AND name=?
+                   AND status IN ('PENDING','PART_TRADED','OPEN')""",
+                (correlation, name),
+            )
+        return cursor.rowcount == 1
+
+    def terminal(self, correlation: str) -> bool:
+        row = self.ledger.one(
+            """SELECT count(*) AS n FROM super_order_legs WHERE entry=?
+               AND status IN ('TRADED','CANCELLED','REJECTED','EXPIRED')""",
+            (correlation,),
+        )
+        return row is not None and row["n"] == 3
+
     def reconcile(self, correlation: str, legs: tuple[Leg, ...]) -> None:
         db = self.ledger
         by_name = {leg.name: leg for leg in legs}
@@ -127,7 +353,8 @@ class SuperOrderJournal:
             raise ValueError("missing owned Super Order attempt or legs")
         entry, target, stop = (by_name[name] for name in LEGS)
         if (
-            len({leg.broker_id for leg in legs}) != 3
+            len({leg.broker_id for leg in legs if leg.broker_id != entry.broker_id})
+            != sum(leg.broker_id != entry.broker_id for leg in legs)
             or target.filled + stop.filled > entry.filled
             or any(
                 not leg.broker_id
@@ -159,7 +386,15 @@ class SuperOrderJournal:
                     (correlation, leg.name),
                 )
                 if old and (
-                    old["broker_id"] != leg.broker_id
+                    (
+                        old["broker_id"] != leg.broker_id
+                        and not (
+                            leg.name != "ENTRY_LEG"
+                            and old["broker_id"] == entry.broker_id
+                            and old["filled"] == 0
+                            and old["status"] not in TERMINAL
+                        )
+                    )
                     or old["filled"] > leg.filled
                     or (
                         old["status"] in TERMINAL
@@ -171,7 +406,7 @@ class SuperOrderJournal:
                     )
                 db.write(
                     """INSERT INTO super_order_legs VALUES (?,?,?,?,?,?)
-                       ON CONFLICT(entry,name) DO UPDATE SET status=excluded.status,
+                       ON CONFLICT(entry,name) DO UPDATE SET broker_id=excluded.broker_id,status=excluded.status,
                        quantity=excluded.quantity,filled=excluded.filled""",
                     (
                         correlation,
@@ -202,7 +437,8 @@ class SuperOrderJournal:
         if all(row["status"] in TERMINAL for row in rows.values()):
             return ("flat" if remaining == 0 else "unprotected"), remaining
         if remaining and all(
-            r["status"] in WORKING and r["quantity"] - r["filled"] == remaining
+            r["status"] in {"PENDING", "OPEN", "PART_TRADED"}
+            and r["quantity"] - r["filled"] == remaining
             for r in exits
         ):
             return "protected", remaining
@@ -219,12 +455,7 @@ class SuperOrderJournal:
             status, remaining = self.protection(correlation)
             if status != "unprotected" or not remaining:
                 return 0
-            terminal = self.ledger.one(
-                """SELECT count(*) AS n FROM super_order_legs WHERE entry=?
-                   AND status IN ('TRADED','CANCELLED','REJECTED','EXPIRED')""",
-                (correlation,),
-            )
-            if terminal is None or terminal["n"] != 3:
+            if not self.terminal(correlation):
                 return 0
             result = self.ledger.db.execute(
                 "UPDATE super_order_attempts SET early_exit_reserved=1 WHERE entry=? AND early_exit_reserved=0",

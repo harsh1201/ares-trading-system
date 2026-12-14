@@ -82,7 +82,8 @@ async def stream_session(socket: ClientConnection, engine: Engine) -> None:
             active = {
                 row["security"]
                 for row in engine.ledger.all(
-                    f"SELECT DISTINCT security FROM trades WHERE mode='SHADOW' AND state IN {ACTIVE}"
+                    f"SELECT DISTINCT security FROM trades WHERE (mode='SHADOW' OR ?) AND state IN {ACTIVE}",
+                    (engine.native is not None,),
                 )
             }
             room = max(0, engine.settings.quote_batch - len(active))
