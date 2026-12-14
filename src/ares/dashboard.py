@@ -112,6 +112,10 @@ def admission(
         return "Unavailable", "Engine heartbeat is missing or stale."
     if status.get("paused") == "true":
         return "Paused", "New entries are paused."
+    if status.get("startup_live_pending") == "yes":
+        return "Waiting for LIVE", status.get(
+            "native_order_access", "Waiting for broker, market data and reconciliation."
+        )
     if plan.startswith("capture only"):
         return "Capture only", plan.removeprefix("capture only: ").capitalize()
     local = now.astimezone(IST)

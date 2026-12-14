@@ -40,6 +40,8 @@ Native recovery uses the original correlation ID and reconciles fills against Dh
 
 Recurring startup and recovery use the weekday 08:30–15:35 IST window. The recovery task checks exposure at 15:30 and checks again before stopping at or after 15:35. ARES checks ledger ownership, pending intents and linked legs. A deployed native account also requires a read-only broker flatness check. Uncertain results preserve processes, and the manual stop marker prevents automatic recovery until an explicit start.
 
+An explicit `native_startup_live` request makes the native collector wait for LIVE eligibility without admitting SHADOW entries. Initial deployment runs `python -m ares.native_preflight` for the protected account and source IP. An unsuccessful preflight leaves the native collector stopped. After startup, ARES also checks the dated session, Telegram, current quotes and broker reconciliation before admitting LIVE entries. An authenticated switch to SHADOW overrides the startup request for that session, including across recovery.
+
 ### Standalone configuration
 
 1. Copy `.env.example` to `.env` and `config/example.toml` to `config/local.toml`. Enter Telegram API ID and hash, Dhan client ID and token with Data API access, and a strong random dashboard control secret locally.

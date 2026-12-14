@@ -1,0 +1,100 @@
+"""Read-only ARES native deployment checks. Never starts a service."""
+
+import asyncio
+import hashlib
+import sqlite3
+
+from ares.broker import BrokerError, Dhan
+from ares.config import ROOT, load_secrets, load_settings
+from ares.instruments import Instruments
+from ares.session import ledger_state
+from ares.super_orders import SuperOrderAdapter
+
+
+async def preflight() -> list[str]:
+    settings = load_settings(native=True)
+    secrets = load_secrets(native=True)
+    policy = settings.live
+    blockers: list[str] = []
+    if not policy or not settings.native_live_verified:
+        blockers.append("Protected native LIVE deployment has not been verified.")
+    if not settings.native_startup_live:
+        blockers.append(
+            "LIVE startup has not been explicitly requested in the native profile."
+        )
+    if not secrets.control:
+        blockers.append("Dashboard control secret is unavailable.")
+    if (
+        not policy
+        or not policy.expiry
+        or not any(
+            row.expiry == policy.expiry
+            for row in Instruments.load(ROOT / "data/instruments.csv").by_id.values()
+        )
+    ):
+        blockers.append(
+            "The configured LIVE expiry is unavailable in the instrument master."
+        )
+    native = ledger_state(ROOT / "data/ares-native.sqlite3")
+    shadow = ledger_state(ROOT / "data/ares.sqlite3")
+    expected = hashlib.sha256(settings.native_live_account.encode()).hexdigest()
+    if not native.flat or not shadow.flat or shadow.has_live_orders:
+        blockers.append("ARES has outstanding exposure, orders or ownership evidence.")
+    if native.binding != expected or shadow.binding == expected:
+        blockers.append("The native ledger is not isolated to its configured account.")
+        return blockers
+    if (
+        not secrets.dhan_token
+        or not secrets.dhan_id
+        or secrets.dhan_id != settings.native_live_account
+    ):
+        blockers.append(
+            "Dhan order-access and source-IP checks could not run: the native connection is unavailable."
+        )
+        return blockers
+    if not policy:
+        return blockers
+    broker = Dhan(
+        secrets.dhan_id,
+        secrets.dhan_token,
+        settings.order_rps,
+        read_only=True,
+        account_read=True,
+    )
+    try:
+        await broker.verify_profile()
+        await broker.verify_order_access()
+        scoped = policy.exclusive_intraday
+        positions, orders = await broker.account(intraday_only=scoped)
+        adapter = SuperOrderAdapter(
+            broker, approved_account=settings.native_live_account, intraday_only=scoped
+        )
+        if positions or orders or await adapter.active_parents():
+            blockers.append(
+                "The configured broker scope has open positions or working orders."
+            )
+    except BrokerError as exc:
+        blockers.append(str(exc))
+    finally:
+        await broker.http.aclose()
+    return blockers
+
+
+def main() -> None:
+    try:
+        blockers = asyncio.run(preflight())
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        blockers = [
+            f"ARES could not complete local deployment checks ({type(exc).__name__})."
+        ]
+    for blocker in blockers:
+        print(blocker)
+    if blockers:
+        raise SystemExit(1)
+    print(
+        "Native deployment preflight passed: ledger ownership, account scope and Dhan source IP."
+    )
+
+
+if __name__ == "__main__":
+    main()

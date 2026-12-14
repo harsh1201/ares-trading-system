@@ -72,6 +72,21 @@ async def reconcile(engine: Engine) -> None:
             pass
 
 
+async def native_order_access(engine: Engine, broker: Dhan) -> None:
+    while True:
+        try:
+            await broker.verify_order_access()
+        except BrokerError as exc:
+            engine.native_order_access = False
+            engine.ledger.status("native_order_access", str(exc))
+        else:
+            engine.native_order_access = True
+            engine.ledger.status(
+                "native_order_access", "Dhan confirmed order access and source IP"
+            )
+        await asyncio.sleep(60 if engine.native_order_access else 10)
+
+
 async def controls(engine: Engine, demo: bool, connected: bool = False) -> None:
     next_purge = 0.0
     next_market = 0.0
@@ -406,6 +421,8 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                 group.create_task(refresh_quotes(engine, broker))
             if broker and engine.broker:
                 group.create_task(reconcile(engine))
+                if native:
+                    group.create_task(native_order_access(engine, broker))
                 group.create_task(
                     broker.order_updates(
                         engine.reconcile_wakeup.set,

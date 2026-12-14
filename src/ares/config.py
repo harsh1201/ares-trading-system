@@ -127,6 +127,7 @@ class Settings:
     shadow_provider_max_age: int | None = None
     native_live_account: str = ""
     native_live_verified: bool = False
+    native_startup_live: bool = False
     native_provider_max_age: int | None = None
 
     def __post_init__(self) -> None:
@@ -144,6 +145,7 @@ class Settings:
             raise ValueError("entry_buffer_inr is available only in SHADOW")
         if (
             type(self.native_live_verified) is not bool
+            or type(self.native_startup_live) is not bool
             or not isinstance(self.native_live_account, str)
             or (self.native_live_account and not self.native_live_account.isascii())
             or (self.native_live_account and not self.native_live_account.isdecimal())
@@ -165,11 +167,11 @@ class Settings:
             raise ValueError(
                 "managed LIVE requires a scoped native Super Order account and a dated policy"
             )
-        if self.native_live_verified and not (
+        if (self.native_live_verified or self.native_startup_live) and not (
             self.native_live_account and self.live and self.live.independent_exit
         ):
             raise ValueError(
-                "native LIVE verification requires a managed native account policy"
+                "native LIVE verification or startup intent requires a managed native account policy"
             )
         if self.native_provider_max_age is not None and not (
             type(self.native_provider_max_age) is int

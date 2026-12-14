@@ -188,7 +188,8 @@ class NativeTransport:
 
 
 @pytest.mark.parametrize(
-    "external_or_target", ["early", "external", "parked", "margin", "target", "restart"]
+    "external_or_target",
+    ["early", "external", "parked", "margin", "target", "restart", "startup"],
 )
 def test_native_engine_production_transport_is_scoped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, external_or_target: str
@@ -212,6 +213,7 @@ def test_native_engine_production_transport_is_scoped(
         ),
         native_live_account="9901",
         native_live_verified=True,
+        native_startup_live=external_or_target == "startup",
         native_provider_max_age=180,
         trusted_senders={SOURCE: frozenset({SOURCE})},
     )
@@ -239,7 +241,18 @@ def test_native_engine_production_transport_is_scoped(
         enqueue_command(path, "live", "incorrect")
         engine.control()
         assert engine.mode == Mode.SHADOW
-        enqueue_command(path, "live", "controls")
+        if external_or_target == "startup":
+            blocked = replay_message(FIXTURES[0], 22, NOW)
+            assert (
+                engine.ingest(blocked)
+                == "LIVE startup requested; waiting for runtime safety checks"
+            )
+        else:
+            enqueue_command(path, "live", "controls")
+            engine.control()
+            assert engine.mode == Mode.SHADOW
+            enqueue_command(path, "live", "controls")
+        engine.native_order_access = True
         engine.control()
         assert engine.mode == Mode.LIVE
         stale = replay_message(
@@ -273,7 +286,14 @@ def test_native_engine_production_transport_is_scoped(
         remote.filled = True
         await engine.reconcile_once()
         assert engine.ledger.trade(TRADE)["remaining"] == 65
-        if external_or_target in {"target", "restart"}:
+        if external_or_target in {"target", "restart", "startup"}:
+            if external_or_target == "startup":
+                enqueue_command(path, "shadow", "controls")
+                engine.control()
+                assert engine.mode == Mode.SHADOW
+                engine.recover()
+                engine.control()
+                assert engine.mode == Mode.SHADOW and not engine.startup_live_pending
             remote.native_target_filled = True
             remote.target, remote.stop = "TRADED", "CANCELLED"
             await engine.reconcile_once()
@@ -337,6 +357,50 @@ def test_read_only_and_mismatched_account_cannot_mutate() -> None:
                     await adapter.submit({}, lambda: True)
             finally:
                 await broker.http.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("allowed", "detected", "passes"),
+    [
+        (True, "2001:db8::1", True),
+        (True, "2001:db8::2", False),
+        (False, "2001:db8::1", False),
+        (None, "2001:db8::1", False),
+    ],
+)
+def test_order_access_requires_broker_verdict_and_ip_match(
+    allowed: bool | None, detected: str, passes: bool
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET" and request.url.path == "/v2/ip/getIP"
+        return httpx.Response(
+            200,
+            json={
+                "detectedIP": detected,
+                "primaryIP": "2001:0db8::1",
+                "ordersAllowed": allowed,
+            },
+        )
+
+    async def run() -> None:
+        broker = Dhan(
+            "9901",
+            "test",
+            1000,
+            httpx.MockTransport(respond),
+            read_only=True,
+            account_read=True,
+        )
+        try:
+            if passes:
+                await broker.verify_order_access()
+            else:
+                with pytest.raises(BrokerError):
+                    await broker.verify_order_access()
+        finally:
+            await broker.http.aclose()
 
     asyncio.run(run())
 

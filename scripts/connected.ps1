@@ -113,7 +113,10 @@ function Get-AresSessionState([string]$Profile, [string]$Phase, [DateTimeOffset]
 }
 
 if ($Action -in 'schedule','schedule-market','schedule-recovery') {
-    if ($Native) { Assert-NativeProfile }
+    if ($Native) {
+        & $aresPython -c "from ares.config import load_settings; raise SystemExit(0 if load_settings(native=True).native_startup_live else 1)"
+        if ($LASTEXITCODE) { throw 'The ARES native profile has no explicit LIVE startup request.' }
+    }
     $recovery = $Action -eq 'schedule-recovery'
     $weekdays = $Action -eq 'schedule-market'
     $at = [DateTimeOffset]::Parse('2026-12-14T08:30:00+05:30').LocalDateTime
@@ -184,6 +187,7 @@ try {
             $now.TimeOfDay -ge [TimeSpan]::FromHours(8.5) -and
             $now.TimeOfDay -lt [TimeSpan]::FromMinutes(935)
         $running = (Get-AresProcess $state.Collector) -or (Get-AresProcess $state.Dashboard)
+        if ($Native -and $currentProfile -ne 'native' -and -not $inWindow) { return }
         if ($inWindow -and $now.TimeOfDay -ge [TimeSpan]::FromMinutes(930)) {
             $previous = if (Test-Path -LiteralPath $aresReconciliation) {
                 Get-Content -LiteralPath $aresReconciliation -Raw | ConvertFrom-Json
@@ -220,6 +224,14 @@ try {
         Remove-Item -LiteralPath $aresStopped
     }
     if ($Action -in 'start','recover','monday-start','market-start' -and -not (Test-Path -LiteralPath $aresStopped)) {
+        if ($Native -and $currentProfile -ne 'native') {
+            $preflight = & $aresPython -m ares.native_preflight
+            $passed = $LASTEXITCODE -eq 0
+            $preflight | Set-Content -LiteralPath (Join-Path $aresLog 'native-startup-preflight.log') -Encoding utf8
+            if (-not $passed) {
+                throw 'Native startup blocked by the ARES preflight. See the project startup log.'
+            }
+        }
         $state.Profile = $profile
         if (-not (Get-AresProcess $state.Collector)) {
             if ($Native) { Assert-NativeProfile }

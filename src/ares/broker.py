@@ -5,6 +5,7 @@ import json
 from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from ipaddress import ip_address
 from time import perf_counter_ns
 from typing import Any, Protocol
 
@@ -74,7 +75,7 @@ class Dhan:
             and not (
                 self.account_read
                 and method == "GET"
-                and path in {"positions", "orders", "super/orders"}
+                and path in {"positions", "orders", "super/orders", "ip/getIP"}
             )
         ):
             raise BrokerError(
@@ -250,6 +251,27 @@ class Dhan:
             or str(profile.get("dhanClientId")) != self.client_id
         ):
             raise BrokerError("Dhan profile identity could not be verified")
+
+    async def verify_order_access(self) -> None:
+        """Require Dhan's own source-IP and order-admission verdict."""
+        result = await self.request("GET", "ip/getIP")
+        if not isinstance(result, dict) or result.get("ordersAllowed") is not True:
+            raise BrokerError(
+                "Dhan has not confirmed API orders are allowed from this source"
+            )
+        try:
+            source = ip_address(result["detectedIP"])
+            registered = {
+                ip_address(value)
+                for key in ("primaryIP", "secondaryIP")
+                if isinstance(value := result.get(key), str) and value
+            }
+        except (KeyError, TypeError, ValueError):
+            raise BrokerError(
+                "Dhan source-IP response is incomplete or invalid"
+            ) from None
+        if source not in registered:
+            raise BrokerError("Dhan detected an unregistered source IP")
 
     async def quotes(
         self, security_ids: list[str], trade_age: float

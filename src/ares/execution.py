@@ -72,6 +72,16 @@ class Engine:
             None if settings.shadow.independent_exit and native is None else broker
         )
         self.native = native
+        self.native_order_access = False
+        self.startup_live_pending = False
+        self.native_expiry_available = bool(
+            native
+            and settings.live
+            and any(
+                contract.expiry == settings.live.expiry
+                for contract in instruments.by_id.values()
+            )
+        )
         self.protection = SuperOrderJournal(ledger) if native else None
         self.secret = secret
         self.capture_only = capture_only
@@ -114,6 +124,17 @@ class Engine:
             for row in db.all(f"SELECT id FROM trades WHERE state IN {ACTIVE}"):
                 db.finalize(row["id"])
         db.status("mode", self.mode)
+        if self.native and self.settings.native_startup_live:
+            policy = self.settings.live
+            self.startup_live_pending = bool(
+                policy
+                and policy.session_day
+                and db.setting("native_startup_shadow_day")
+                != policy.session_day.isoformat()
+            )
+            db.status(
+                "startup_live_pending", "yes" if self.startup_live_pending else "no"
+            )
         db.status("lot_controls", "enabled")
         db.status("paused", str(self.paused).lower())
         db.status(
@@ -254,6 +275,8 @@ class Engine:
             reason = "edited or stale entry"
         elif self.paused:
             reason = "new entries paused"
+        elif self.startup_live_pending:
+            reason = "LIVE startup requested; waiting for runtime safety checks"
         elif policy and policy.independent_exit:
             reason = self.managed_entry_block()
             if (
@@ -621,6 +644,7 @@ class Engine:
         return bool(
             self.broker
             and self.secret
+            and not self.capture_only
             and policy
             and policy.confirmed
             and (
@@ -628,6 +652,8 @@ class Engine:
                 or (
                     self.native is not None
                     and self.settings.native_live_verified
+                    and self.native_order_access
+                    and self.native_expiry_available
                     and self.native.approved_account
                     == self.settings.native_live_account
                     and self.native.intraday_only == policy.exclusive_intraday
@@ -696,6 +722,18 @@ class Engine:
             elif action in {"shadow", "live"}:
                 self.mode = Mode(action.upper())
                 db.status("mode", self.mode)
+                self.startup_live_pending = False
+                if (
+                    self.native
+                    and self.settings.live
+                    and self.settings.live.session_day
+                ):
+                    day = self.settings.live.session_day
+                    db.status(
+                        "native_startup_shadow_day",
+                        day.isoformat() if self.mode == Mode.SHADOW else "",
+                    )
+                    db.status("startup_live_pending", "no")
             elif action in {"pause", "resume"}:
                 self.paused = action == "pause"
                 db.status("paused", str(self.paused).lower())
@@ -709,6 +747,14 @@ class Engine:
                 result = "unknown command"
             with db.db:
                 db.write("UPDATE commands SET result=? WHERE id=?", (result, key))
+        if self.startup_live_pending and not self.paused and self.live_ready():
+            self.mode = Mode.LIVE
+            self.startup_live_pending = False
+            with db.db:
+                db.write("UPDATE status SET value=? WHERE key='mode'", (self.mode,))
+                db.write(
+                    "UPDATE status SET value='no' WHERE key='startup_live_pending'"
+                )
         self.wakeup.set()
 
     def apply_lot_request(self, action: str) -> str:

@@ -19,6 +19,7 @@ provider_format_confirmed = false
 # Put native [runtime] overrides and [live] into data/private/native.toml.
 # native_live_account = "<verified Dhan client ID>"
 # native_live_verified = false
+# native_startup_live = false  # Explicit request. Account, protection and runtime gates still apply.
 # native_provider_max_age = 180  # Optional native LIVE policy. Telegram freshness remains max_age.
 # Provisional managed SHADOW research setting. Telegram freshness remains max_age.
 # shadow_provider_max_age = 180
