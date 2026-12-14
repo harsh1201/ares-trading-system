@@ -555,23 +555,36 @@ def pill(label: str, kind: str | None = None) -> str:
     return f'<span class="ares-pill {escape(state)}"><i></i>{escape(label)}</span>'
 
 
-def header(status: dict[str, str], mode: str, online: bool, now: datetime) -> None:
+def header(
+    status: dict[str, str],
+    mode: str,
+    online: bool,
+    now: datetime,
+    *,
+    live_startup_requested: bool = False,
+) -> None:
     local = now.astimezone(IST)
     market_open = local.weekday() < 5 and time(9, 15) <= local.time() < time(15, 30)
     runtime = "Collector online" if online else "Collector offline"
     last_update = clock(status.get("heartbeat"), "%H:%M:%S")
     reported = (
-        mode
+        f"Runtime mode · {mode}"
         if mode != "—" and online
         else f"Last reported mode · {mode}"
         if mode != "—"
         else "No reported mode"
+    )
+    startup = (
+        "<span>Startup request · LIVE at 08:30 IST weekdays</span>"
+        if live_startup_requested
+        else ""
     )
     st.html(
         f"""<section class="ares-runtime" aria-label="Runtime status">
             {pill(runtime, "connected" if online else "offline")}
             {pill("Market open" if market_open else "Market closed", "connected" if market_open else "offline")}
             <span title="Last collector heartbeat: {last_update} IST">{escape(reported)}</span>
+            {startup}
         </section>"""
     )
 
@@ -689,6 +702,7 @@ def overview(
     session = session_metrics(db, mode, window)
     pnl = session["gross"] or 0
     closed = session["closed"]
+    open_count = sum(row[16][0] == mode for row in positions)
     win_rate = f"{session['wins'] / closed:.1%}" if closed else "—"
     with st.container(key="pnl_surface"):
         stats, equity = st.columns([1.05, 2.2], vertical_alignment="center")
@@ -698,7 +712,7 @@ def overview(
                 <strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong>
                 <small>{now.astimezone(IST):%d %b %Y} · {escape(mode)}</small></div>
                 <section class="ares-summary" aria-label="Session overview">
-                <div><span>Open trades</span><strong>{exposure.positions}</strong></div>
+                <div><span>Open trades</span><strong>{open_count}</strong></div>
                 <div><span>Closed trades</span><strong>{closed}</strong><small>{session["wins"]}W · {session["losses"]}L</small></div>
                 <div><span>Win rate</span><strong>{win_rate}</strong></div>
                 </section>"""
@@ -770,7 +784,7 @@ def health_panel(title: str, rows: list[tuple[str, str, str]]) -> None:
 
 def display_exposure(exposure: Exposure) -> None:
     text = (
-        f"{exposure.positions} owned positions · {exposure.units:,} units · "
+        f"Account exposure · {exposure.positions} owned positions · {exposure.units:,} units · "
         f"{exposure.pending_orders} pending orders"
     )
     if exposure.working_legs or exposure.unresolved_parents:
@@ -1427,7 +1441,7 @@ def analytics(
     series = realized_equity(realized_fills(db, selected_mode, window))
     total = series[-1]["Cumulative"] if series else 0.0
     summary = (
-        ("Gross P&L", money(total, signed=True) if daily else "—"),
+        ("Gross P&L", money(total, signed=True)),
         (
             "Maximum drawdown",
             money(min(row["Drawdown"] for row in series), signed=True)
@@ -1522,11 +1536,6 @@ def monitor() -> None:
         else SHADOW_PATH
     )
     now = datetime.now(UTC)
-    if not path.is_file():
-        with runtime_col:
-            header({}, "—", False, now)
-        st.info("Waiting for the ARES ledger.")
-        return
     settings = None
     config_error = ""
     if not DEMO:
@@ -1534,6 +1543,14 @@ def monitor() -> None:
             settings = load_settings(native=native_view)
         except (OSError, ValueError) as exc:
             config_error = str(exc)
+    live_startup_requested = bool(
+        native_view and settings and settings.native_startup_live
+    )
+    if not path.is_file():
+        with runtime_col:
+            header({}, "—", False, now, live_startup_requested=live_startup_requested)
+        st.info("Waiting for the ARES ledger.")
+        return
     quote_age = settings.quote_age if settings else 3.0
     index = None if DEMO else load_index()
     with closing(connect_db(path, read_only=True)) as db:
@@ -1552,9 +1569,7 @@ def monitor() -> None:
             if settings and online and mode in {"SHADOW", "LIVE"}
             else None
         )
-        overview_mode = (
-            mode if mode in {"SHADOW", "LIVE"} else "LIVE" if native_view else "SHADOW"
-        )
+        performance_mode = "LIVE" if native_view else "SHADOW"
         exposure = account_exposure(db)
         marks = fresh_marks(db, now, quote_age, online)
         entry_state = admission(status, online, now, running_policy)
@@ -1593,7 +1608,9 @@ def monitor() -> None:
             "SELECT action,result,created FROM commands ORDER BY rowid DESC LIMIT 20",
         )
         with runtime_col:
-            header(status, mode, online, now)
+            header(
+                status, mode, online, now, live_startup_requested=live_startup_requested
+            )
         with settings_col:
             with st.popover("Settings"):
                 st.subheader(
@@ -1645,7 +1662,11 @@ def monitor() -> None:
                     live_blocker = "LIVE locked · MOM LIVE configuration unavailable."
                 elif not settings.native_live_verified:
                     live_blocker = "LIVE locked · Verify protected early exit and 15:10 IST square-off."
-                elif online and status.get("live_ready") != "yes":
+                elif not online:
+                    live_blocker = (
+                        "LIVE readiness pending · Runtime checks run at startup."
+                    )
+                elif status.get("live_ready") != "yes":
                     order_access = status.get("native_order_access", "")
                     detail = (
                         order_access
@@ -1654,6 +1675,8 @@ def monitor() -> None:
                         else "Waiting for runtime readiness checks."
                     )
                     live_blocker = f"LIVE locked · {detail}"
+                else:
+                    live_blocker = "LIVE readiness checks passed."
             controls(
                 path,
                 mode=mode,
@@ -1681,7 +1704,7 @@ def monitor() -> None:
                 st.warning(status["native_protection"])
             overview(
                 db,
-                overview_mode,
+                performance_mode,
                 window,
                 health,
                 online,
@@ -1689,11 +1712,16 @@ def monitor() -> None:
                 now,
                 trade_rows(db, status, marks, index, open_only=True),
                 trade_rows(
-                    db, status, marks, index, closed_window=window, mode=overview_mode
+                    db,
+                    status,
+                    marks,
+                    index,
+                    closed_window=window,
+                    mode=performance_mode,
                 ),
             )
         with tabs[1]:
-            analytics(db, now, overview_mode, status, marks, index, path.stem)
+            analytics(db, now, performance_mode, status, marks, index, path.stem)
 
 
 st.set_page_config(page_title="ARES Trading System", layout="wide")

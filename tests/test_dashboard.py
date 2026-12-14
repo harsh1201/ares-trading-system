@@ -98,7 +98,11 @@ def test_account_mode_pending_entry_and_exit_evidence(
         session_end=time(15),
     )
     native_settings = replace(
-        settings, shadow=shadow, live=live, native_live_account="9901"
+        settings,
+        shadow=shadow,
+        live=live,
+        native_live_account="9901",
+        native_startup_live=True,
     )
     monkeypatch.setattr(
         config,
@@ -116,7 +120,11 @@ def test_account_mode_pending_entry_and_exit_evidence(
         assert "No native Super Orders recorded." in [item.value for item in app.info]
         assert "Dhan Super Order" in body
         assert "Terminal" not in body
-        assert "Collector offline" in body
+        assert "Collector offline" in body and "Runtime mode · LIVE" not in body
+        assert "Startup request · LIVE at 08:30 IST weekdays" in body
+        assert "₹0.00" in body
+        perf = next(radio for radio in app.radio if radio.label == "Execution records")
+        assert perf.value == "LIVE"
         assert "ares-connections" not in " ".join(
             item.proto.body
             for item in app.get("html")
@@ -177,12 +185,17 @@ def test_account_mode_pending_entry_and_exit_evidence(
         )
         assert app.number_input[0].value == 2
         assert "Confirmed: 1 lot" in " ".join(item.value for item in app.caption)
-        assert "Simulated acknowledgement" in body
-        perf = next(radio for radio in app.radio if radio.label == "Execution records")
-        perf.set_value("LIVE").run()
-        body = " ".join(item.proto.body for item in app.get("html"))
+        assert "Runtime mode · SHADOW" in body
         assert (
             "Broker acknowledgement" in body and "Simulated acknowledgement" not in body
+        )
+        perf = next(radio for radio in app.radio if radio.label == "Execution records")
+        assert perf.value == "LIVE"
+        perf.set_value("SHADOW").run()
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert (
+            "Simulated acknowledgement" in body
+            and "Broker acknowledgement</td>" not in body
         )
         assert "Active configuration · SHADOW" in [item.value for item in app.subheader]
 

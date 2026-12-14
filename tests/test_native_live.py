@@ -20,7 +20,8 @@ from ares.super_orders import SuperOrderAdapter
 
 
 class NativeTransport:
-    def __init__(self):
+    def __init__(self, quantity: int):
+        self.quantity = quantity
         self.correlation = ""
         self.filled = False
         self.native_target_filled = False
@@ -43,7 +44,7 @@ class NativeTransport:
                 data["stopLossPrice"],
                 data["trailingJump"],
                 data["quantity"],
-            ) == (96.6, 119.6, 75.25, 0, 65)
+            ) == (96.6, 119.6, 75.25, 0, self.quantity)
             self.mutations.append(path)
             if self.lose_ack:
                 raise httpx.ReadTimeout("mock response lost", request=request)
@@ -57,7 +58,7 @@ class NativeTransport:
                         "exchangeSegment": "NSE_FNO",
                         "securityId": CONTRACT.security_id,
                         "productType": "INTRADAY",
-                        "netQty": 65,
+                        "netQty": self.quantity,
                     }
                 ]
                 if self.filled and not self.native_target_filled
@@ -109,16 +110,16 @@ class NativeTransport:
                         "transactionType": "BUY",
                         "orderType": "LIMIT",
                         "legName": "ENTRY_LEG",
-                        "filledQty": 65 if self.filled else 0,
+                        "filledQty": self.quantity if self.filled else 0,
                         "price": 96.6,
-                        "quantity": 65,
+                        "quantity": self.quantity,
                         "orderStatus": "TRADED" if self.filled else "PENDING",
                         "legDetails": [
                             {
                                 "orderId": "1001",
                                 "legName": name,
                                 "transactionType": "SELL",
-                                "totalQuatity": 65 if self.filled else 0,
+                                "totalQuatity": self.quantity if self.filled else 0,
                                 "orderStatus": status,
                                 "price": 119.60 if name == "TARGET_LEG" else 75.25,
                                 "trailingJump": 0,
@@ -179,7 +180,7 @@ class NativeTransport:
             "orderId": "1001",
             "exchangeTradeId": identity,
             "tradedPrice": price,
-            "tradedQuantity": 65,
+            "tradedQuantity": self.quantity,
             "transactionType": side,
             "securityId": CONTRACT.security_id,
             "exchangeSegment": "NSE_FNO",
@@ -189,7 +190,16 @@ class NativeTransport:
 
 @pytest.mark.parametrize(
     "external_or_target",
-    ["early", "external", "parked", "margin", "target", "restart", "startup"],
+    [
+        "early",
+        "external",
+        "parked",
+        "margin",
+        "target",
+        "restart",
+        "startup",
+        "multi_target",
+    ],
 )
 def test_native_engine_production_transport_is_scoped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, external_or_target: str
@@ -198,7 +208,9 @@ def test_native_engine_production_transport_is_scoped(
     path = tmp_path / "native.sqlite3"
     fixture = make_engine(path)
     fixture.ledger.db.close()
-    scoped = external_or_target in {"parked", "margin"}
+    scoped = external_or_target in {"parked", "margin", "multi_target"}
+    lots = 2 if external_or_target == "multi_target" else 1
+    quantity = lots * CONTRACT.lot
     config = replace(
         fixture.settings,
         live=replace(
@@ -217,7 +229,7 @@ def test_native_engine_production_transport_is_scoped(
         native_provider_max_age=180,
         trusted_senders={SOURCE: frozenset({SOURCE})},
     )
-    remote = NativeTransport()
+    remote = NativeTransport(quantity)
     remote.lose_ack = external_or_target == "restart"
     remote.external_margin = external_or_target == "margin"
     broker = Dhan("9901", "mock-token", 1000, httpx.MockTransport(remote))
@@ -236,7 +248,7 @@ def test_native_engine_production_transport_is_scoped(
         engine.recover()
         engine.telegram_ready = True
         engine.market_state(True)
-        book(engine, "95.95", "96.10", 65)
+        book(engine, "95.95", "96.10", quantity)
         await engine.reconcile_once()
         enqueue_command(path, "live", "incorrect")
         engine.control()
@@ -255,6 +267,10 @@ def test_native_engine_production_transport_is_scoped(
         engine.native_order_access = True
         engine.control()
         assert engine.mode == Mode.LIVE
+        if lots > 1:
+            enqueue_command(path, f"lots:LIVE:{lots}", "controls")
+            engine.control()
+            assert engine.ledger.setting("lots_override_LIVE") == str(lots)
         stale = replay_message(
             FIXTURES[0], 20, NOW - timedelta(seconds=9), observed=NOW
         )
@@ -282,11 +298,11 @@ def test_native_engine_production_transport_is_scoped(
             )
             engine.recover()
             assert engine.mode == Mode.SHADOW
-            book(engine, "95.95", "96.10", 65)
+            book(engine, "95.95", "96.10", quantity)
         remote.filled = True
         await engine.reconcile_once()
-        assert engine.ledger.trade(TRADE)["remaining"] == 65
-        if external_or_target in {"target", "restart", "startup"}:
+        assert engine.ledger.trade(TRADE)["remaining"] == quantity
+        if external_or_target in {"target", "restart", "startup", "multi_target"}:
             if external_or_target == "startup":
                 enqueue_command(path, "shadow", "controls")
                 engine.control()
@@ -300,6 +316,7 @@ def test_native_engine_production_transport_is_scoped(
             await engine.reconcile_once()
             assert engine.ledger.trade(TRADE)["remaining"] == 0
             assert engine.ledger.trade(TRADE)["exit_trigger"] == "option T1"
+            assert engine.ledger.trade(TRADE)["sold"] == quantity
             assert remote.mutations == ["super/orders"]
             return
         assert (
@@ -320,7 +337,7 @@ def test_native_engine_production_transport_is_scoped(
             assert remote.mutations == ["super/orders"] and not engine.live_ready()
         else:
             assert remote.mutations == ["super/orders"]
-            assert engine.ledger.trade(TRADE)["remaining"] == 65
+            assert engine.ledger.trade(TRADE)["remaining"] == quantity
             assert "protective legs remain" in engine.ledger.setting(
                 "native_protection"
             )
