@@ -284,6 +284,8 @@ def test_entry_parses_packed_time_spot_and_trade() -> None:
     ("action", "kind"),
     [
         ("Initial option-premium SL hit. Trade Closed (Score: 6).", Kind.EXIT),
+        ("Index Stop Loss Hit before T1. 100% Closed (Score: 4).", Kind.EXIT),
+        ("Index Stop Loss Hit before T1. 75% Closed (Score: 4).", Kind.UNSUPPORTED),
         (
             "Trailing Stop Loss Hit at Entry. Remaining 35% Closed (Score: 6 retained).",
             Kind.EXIT,

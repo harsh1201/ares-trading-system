@@ -43,6 +43,9 @@ RUNNER_CLOSED = re.compile(
 INITIAL_OPTION_STOP_CLOSED = re.compile(
     r"Initial option-premium SL hit\. Trade Closed \(Score: [0-9]+\)\.", re.I
 )
+INDEX_STOP_BEFORE_T1_CLOSED = re.compile(
+    r"Index Stop Loss Hit before T1\. 100% Closed \(Score: [0-9]+\)\.", re.I
+)
 TRAILING_AT_ENTRY_CLOSED = re.compile(
     r"Trailing Stop Loss Hit at Entry\. Remaining ([1-9][0-9]{0,2})% Closed"
     r" \(Score: [0-9]+ retained\)\.",
@@ -195,6 +198,7 @@ def update(fields: dict[str, str], base: Event) -> Event:
     if status == "CLOSED" and (
         action.casefold() in CLOSED
         or INITIAL_OPTION_STOP_CLOSED.fullmatch(action)
+        or INDEX_STOP_BEFORE_T1_CLOSED.fullmatch(action)
         or (runner and int(runner[1]) <= 100)
     ):
         return replace(base, kind=Kind.EXIT)
