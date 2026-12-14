@@ -1,0 +1,108 @@
+"""Exercise data recovery without a Telegram connection or live orders."""
+
+import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from test_independent_shadow import NOW, TRADE, Clock, book, make_engine
+from test_representative_replay import FIXTURES, replay_message
+
+from ares.ingestion import recover_messages
+from ares.replay import SOURCE
+
+
+class History:
+    def __init__(self, *messages: SimpleNamespace) -> None:
+        self.messages = messages
+        self.requested: list[int] = []
+
+    async def iter_messages(
+        self, source: int, *, min_id: int, reverse: bool, limit: int
+    ) -> AsyncIterator[SimpleNamespace]:
+        assert source == SOURCE and reverse and limit == 100
+        self.requested.append(min_id)
+        for message in self.messages:
+            if message.id > min_id:
+                yield message
+
+
+def raw_signal(text: str, message: int, *, age: int = 0) -> SimpleNamespace:
+    sent = NOW - timedelta(seconds=age)
+    event = replay_message(text, message, sent)
+    return SimpleNamespace(
+        chat_id=event.source,
+        id=message,
+        date=sent,
+        edit_date=None,
+        raw_text=event.text,
+        fwd_from=None,
+        sender_id=SOURCE,
+    )
+
+
+def test_history_gap_accounts_for_fresh_and_stale_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ares.ingestion.datetime", Clock)
+    monkeypatch.setattr("ares.execution.datetime", Clock)
+    engine = make_engine(tmp_path / "gap.sqlite3")
+    engine.market_state(True)
+    old = raw_signal(FIXTURES[0].replace("LAB-472", "LAB-470"), 2, age=12)
+    fresh = raw_signal(FIXTURES[0], 5)
+    history = History(old, fresh)
+
+    async def run() -> None:
+        engine.ledger.status(f"telegram_cursor_{SOURCE}", "1")
+        await recover_messages(engine, history, SOURCE, (3600, False))
+        await recover_messages(engine, history, SOURCE, (3600, False))
+        assert history.requested == [1, 5]
+        assert engine.ledger.setting("telegram_recovered_count") == "2"
+        assert [
+            tuple(row)
+            for row in engine.ledger.all(
+                "SELECT message,outcome FROM messages ORDER BY message"
+            )
+        ] == [
+            (2, "stale recovered entry; audit only"),
+            (5, "entry prepared"),
+        ]
+
+    try:
+        asyncio.run(run())
+    finally:
+        engine.ledger.db.close()
+
+
+def test_recovered_authenticated_close_survives_prior_audit_and_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ares.execution.datetime", Clock)
+    engine = make_engine(tmp_path / "closure.sqlite3")
+    engine.settings = replace(
+        engine.settings, trusted_senders={SOURCE: frozenset({SOURCE})}
+    )
+    engine.market_state(True)
+    book(engine, "95.95", "96.10")
+
+    async def run() -> None:
+        assert engine.ingest(replay_message(FIXTURES[0], 1, NOW)) == "entry prepared"
+        await engine.dispatch_once()
+        assert engine.ledger.trade(TRADE)["remaining"] > 0
+        engine.paused = True
+        engine.capture_only = True
+        close = replay_message(FIXTURES[-1], 10, NOW, historical=True)
+        assert engine.ingest(close) == "historical; audit only"
+        recovered = replace(close, recovered=True)
+        assert engine.ingest(recovered) == "full exit requested"
+        assert engine.ingest(recovered) == "duplicate revision"
+        await engine.dispatch_once()
+        assert engine.ledger.trade(TRADE)["remaining"] == 0
+
+    try:
+        asyncio.run(run())
+    finally:
+        engine.ledger.db.close()

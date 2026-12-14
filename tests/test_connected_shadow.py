@@ -273,7 +273,9 @@ def test_connected_realtime_delivers_only_target_metadata(
             pass
 
         async def disconnect(self) -> None:
-            pass
+            if hasattr(self, "delivery_task"):
+                self.delivery_task.cancel()
+                await asyncio.gather(self.delivery_task, return_exceptions=True)
 
         async def is_user_authorized(self) -> bool:
             return True
@@ -286,8 +288,9 @@ def test_connected_realtime_delivers_only_target_metadata(
             pass
 
         @property
-        def disconnected(self) -> Awaitable[None]:
-            return self.push_updates()
+        def disconnected(self) -> asyncio.Task[None]:
+            self.delivery_task = asyncio.create_task(self.push_updates())
+            return self.delivery_task
 
         async def push_updates(self) -> None:
             new_message = self.handlers[0][0]

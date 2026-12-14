@@ -23,6 +23,7 @@ from ares.market_data import Quotes
 from ares.market_stream import market_stream
 from ares.models import IST
 from ares.replay import benchmark, demo_engine, replay_demo, seed_quote
+from ares.runtime_log import configure, lifecycle, runtime_identity
 from ares.super_orders import SuperOrderAdapter
 
 
@@ -54,10 +55,15 @@ def exclusive(path: Path) -> Iterator[None]:
 
 
 async def dispatcher(engine: Engine) -> None:
+    loop = asyncio.get_running_loop()
+    next_report = 0.0
     while True:
         await engine.wakeup.wait()
         engine.wakeup.clear()
         await engine.dispatch_once()
+        if (now := loop.time()) >= next_report:
+            engine.ledger.status("dispatcher_at", utc())
+            next_report = now + 1
 
 
 async def reconcile(engine: Engine) -> None:
@@ -367,6 +373,17 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
     db = engine.ledger
     try:
         engine.recover()
+        if connected:
+            for label, value in runtime_identity().items():
+                db.status(f"runtime_{label}", str(value))
+            day = datetime.now(IST).date().isoformat()
+            db.status("runtime_session", day)
+            lifecycle(
+                "runtime_started",
+                session=day,
+                profile="native" if native else "shadow",
+                unresolved=len(db.active()),
+            )
         db.status("runtime", "fixture replay" if demo else "running")
         db.status("native_live_enabled", "yes" if native else "no")
         db.replace_market_marks({})
@@ -409,6 +426,11 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
         )
         if demo:
             await replay_demo(engine)
+
+        def order_update_received() -> None:
+            engine.reconcile_wakeup.set()
+            db.status("order_stream_observed_at", utc())
+
         async with asyncio.TaskGroup() as group:
             group.create_task(dispatcher(engine))
             group.create_task(controls(engine, demo, connected))
@@ -426,12 +448,21 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                     group.create_task(native_order_access(engine, broker))
                 group.create_task(
                     broker.order_updates(
-                        engine.reconcile_wakeup.set,
+                        order_update_received,
                         lambda text: db.status("order_stream", text),
                     )
                 )
+    except Exception as exc:
+        if connected:
+            lifecycle("runtime_failed", logging.ERROR, error=type(exc).__name__)
+            raise RuntimeError(
+                f"ARES runtime interrupted ({type(exc).__name__})"
+            ) from None
+        raise
     finally:
         db.status("runtime", "stopped")
+        if connected:
+            lifecycle("runtime_stopped")
         if broker:
             await broker.http.aclose()
         db.db.close()
@@ -496,6 +527,9 @@ def main() -> None:
     parser.add_argument("--samples", type=int, default=200)
     args = parser.parse_args()
     logging.basicConfig(level=logging.CRITICAL)
+    if args.action in {"connected-shadow", "connected-native"}:
+        configure()
+        runtime_identity()
     try:
         if args.action == "benchmark":
             if args.samples < 1:

@@ -348,12 +348,18 @@ class Dhan:
                             }
                         )
                     )
-                    status("connected")
+                    status("connected; awaiting a broker order update")
+                    observed = False
                     async for message in socket:
                         data = json.loads(message)
                         if isinstance(data, dict) and data.get("Type") == "order_alert":
+                            if not observed:
+                                status("receiving broker order updates")
+                                observed = True
                             notify()
             except (OSError, TimeoutError, WebSocketException, ValueError):
+                pass
+            finally:
                 status("disconnected; REST reconciliation continues")
             await asyncio.sleep(3)
 

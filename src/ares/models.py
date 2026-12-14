@@ -46,6 +46,7 @@ class Message:
     sender: int | None = None
     erase_at: datetime | None = None
     content_protected: bool = False
+    recovered: bool = False
 
 
 @dataclass(frozen=True)

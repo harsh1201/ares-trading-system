@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS trades (
     option_sl TEXT, option_t1 TEXT, exit_trigger TEXT,
     normal_order INTEGER NOT NULL DEFAULT 0,
     option_t2 TEXT, t1_quantity INTEGER, runner_stop TEXT,
+    exit_retry_at TEXT, exit_retries INTEGER NOT NULL DEFAULT 0, unprotected_since TEXT,
     UNIQUE(source, message), UNIQUE(source, signal, day)
 );
 CREATE INDEX IF NOT EXISTS trades_state ON trades(state);
@@ -40,7 +41,7 @@ CREATE TABLE IF NOT EXISTS orders (
     quantity INTEGER NOT NULL, price TEXT, status TEXT NOT NULL DEFAULT 'PREPARED',
     broker_id TEXT UNIQUE, broker_status TEXT, cancel_sent INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', trigger_price TEXT,
-    t1_tranche INTEGER NOT NULL DEFAULT 0
+    t1_tranche INTEGER NOT NULL DEFAULT 0, cancel_requested_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_pending_order ON orders(trade)
     WHERE status IN ('PREPARED','SENDING','OPEN','UNCERTAIN');
@@ -140,6 +141,8 @@ class Ledger:
             "exit_trigger",
             "option_t2",
             "runner_stop",
+            "exit_retry_at",
+            "unprotected_since",
         ):
             if column not in trade_columns:
                 self.write(f"ALTER TABLE trades ADD COLUMN {column} TEXT")
@@ -149,7 +152,13 @@ class Ledger:
             )
         if "t1_quantity" not in trade_columns:
             self.write("ALTER TABLE trades ADD COLUMN t1_quantity INTEGER")
+        if "exit_retries" not in trade_columns:
+            self.write(
+                "ALTER TABLE trades ADD COLUMN exit_retries INTEGER NOT NULL DEFAULT 0"
+            )
         order_columns = {row["name"] for row in self.all("PRAGMA table_info(orders)")}
+        if "cancel_requested_at" not in order_columns:
+            self.write("ALTER TABLE orders ADD COLUMN cancel_requested_at TEXT")
         if "trigger_price" not in order_columns:
             self.write("ALTER TABLE orders ADD COLUMN trigger_price TEXT")
         if "t1_tranche" not in order_columns:

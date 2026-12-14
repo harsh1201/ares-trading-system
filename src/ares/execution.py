@@ -3,6 +3,7 @@
 import asyncio
 import hmac
 import json
+import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from datetime import time as clock_time
@@ -19,6 +20,7 @@ from ares.ledger import (
     Ledger,
     command_proof,
     lot_override,
+    utc,
 )
 from ares.market_data import Quotes, limit_price
 from ares.models import (
@@ -35,6 +37,7 @@ from ares.models import (
     elapsed_ms,
 )
 from ares.parsers import PARSERS
+from ares.runtime_log import lifecycle
 from ares.super_orders import (
     LegName,
     NativeSnapshot,
@@ -46,6 +49,9 @@ from ares.super_orders import (
 MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL, Kind.STOP})
 OUTSIDE_ENTRY_BRACKET = "executable quote outside option SL/T1 bracket"
 ENTRY_LIMIT_AT_TARGET = "entry limit reaches or exceeds option T1"
+CANCEL_RETRY_SECONDS = 10
+MAX_CANCEL_ATTEMPTS = 3
+MAX_EXIT_RETRIES = 2
 NATIVE_EXIT_BLOCKED = (
     "Native exit requested. Protected early exit is not verified. "
     "Existing protective legs remain in place; review the owned Super Order in Dhan."
@@ -178,19 +184,39 @@ class Engine:
             elif self.native and self.native_authorized:
                 provider_age = self.settings.native_provider_max_age
         with db.db:
+            recovered_close = (
+                msg.recovered
+                and event.kind == Kind.EXIT
+                and event.signal is not None
+                and self.trusted(msg)
+            )
             record = db.message(msg, event)
+            if record is None and recovered_close:
+                prior = db.one(
+                    """SELECT id FROM messages WHERE source=? AND message=? AND revision=?
+                       AND outcome='historical; audit only'""",
+                    (msg.source, msg.message_id, msg.revision),
+                )
+                record = prior["id"] if prior else None
             if record is None:
                 return "duplicate revision"
             if event.kind in {Kind.IGNORED, Kind.UNSUPPORTED}:
                 outcome = event.reason
-            elif msg.historical:
+            elif msg.historical and not recovered_close:
                 outcome = "historical; audit only"
+            elif (
+                msg.recovered
+                and event.kind == Kind.ENTRY
+                and (msg.observed_at - msg.sent_at).total_seconds()
+                > self.settings.max_age
+            ):
+                outcome = "stale recovered entry; audit only"
             elif event.signal and event.signal.partition("-")[0] in {
                 "SAMPLE",
                 "REPLAY",
             }:
                 outcome = "sample or replay signal; audit only"
-            elif self.capture_only:
+            elif self.capture_only and event.kind != Kind.EXIT:
                 outcome = "capture only; SHADOW execution settings incomplete"
             elif provider_age is not None and (
                 event.provider_at is None or not event.signal
@@ -258,6 +284,17 @@ class Engine:
         self.wakeup.set()
         if outcome == "full exit requested":
             self.reconcile_wakeup.set()
+        lifecycle(
+            "signal_decision",
+            signal=event.signal,
+            kind=event.kind,
+            mode=mode,
+            message=msg.message_id,
+            outcome=outcome,
+            trade=trade,
+            correlation=order,
+            recovered=msg.recovered,
+        )
         return outcome
 
     def admit_entry(
@@ -572,7 +609,7 @@ class Engine:
         db = self.ledger
         remaining = db.trade(key)["remaining"]
         db.write(
-            "UPDATE trades SET close_all=1,exit_block=0,state='EXIT',note='', "
+            "UPDATE trades SET close_all=1,exit_block=0,exit_retry_at=NULL,exit_retries=0,state='EXIT',note='', "
             "exit_trigger=COALESCE(exit_trigger,?) WHERE id=?",
             (trigger, key),
         )
@@ -589,6 +626,7 @@ class Engine:
             self.forget(row["id"])
         db.finalize(key)
         self.subscriptions_changed.set()
+        lifecycle("exit_requested", trade=key, trigger=trigger, remaining=remaining)
 
     def market_state(self, connected: bool) -> None:
         self.market_connected = connected
@@ -1142,6 +1180,16 @@ class Engine:
         sent = perf_counter_ns()
         key = ticket.correlation
         self.sent[key] = sent
+        lifecycle(
+            "order_dispatch",
+            correlation=key,
+            trade=order["trade"],
+            mode=order["mode"],
+            side=ticket.side,
+            quantity=ticket.quantity,
+            limit=ticket.price,
+            trigger=ticket.trigger,
+        )
         return True
 
     def record_dispatch(self, order: sqlite3.Row, ticket: Ticket) -> None:
@@ -1232,6 +1280,12 @@ class Engine:
                     ticket, lambda: self.mark_dispatch(order, ticket)
                 )
         except BrokerError as exc:
+            lifecycle(
+                "submission_uncertain",
+                logging.WARNING,
+                correlation=key,
+                error=type(exc).__name__,
+            )
             with db.db:
                 db.write(
                     "UPDATE orders SET status='UNCERTAIN',note=? WHERE id=? AND status='SENDING'",
@@ -1288,7 +1342,7 @@ class Engine:
                 )
             db.write(
                 """UPDATE orders SET status=?,broker_status=?,broker_id=?,
-                   note=CASE WHEN cancel_sent=1 AND ?='OPEN'
+                   note=CASE WHEN cancel_sent>0 AND ?='OPEN'
                        THEN 'order cancel awaiting terminal broker status'
                        WHEN ?<>'' THEN ?
                        WHEN ? IN ('CANCELLED','EXPIRED') AND ?=0 THEN 'broker ended order without a fill'
@@ -1340,13 +1394,21 @@ class Engine:
                            note=? WHERE id=?""",
                         (
                             runner_stop,
-                            int(not total),
+                            int(status == "REJECTED"),
                             ""
                             if total
-                            else "T1 order ended without a fill; restoring protection for review",
+                            else "T1 unfilled; restoring protection before another eligible target",
                             trade,
                         ),
                     )
+                    if runner_stop:
+                        lifecycle(
+                            "t1_confirmed",
+                            trade=trade,
+                            booked=row["sold"],
+                            remaining=row["remaining"],
+                            runner_stop=runner_stop,
+                        )
                     if row["remaining"]:
                         self.exit_receipts.pop(trade, None)
                     else:
@@ -1372,9 +1434,27 @@ class Engine:
                     and total
                 )
             ):
+                owned = db.trade(trade)
+                retry_at = (
+                    (
+                        datetime.now(UTC)
+                        + timedelta(seconds=max(3, self.settings.quote_age))
+                    ).isoformat()
+                    if owned["normal_order"]
+                    and owned["close_all"]
+                    and status in {"CANCELLED", "EXPIRED"}
+                    and owned["exit_retries"] < MAX_EXIT_RETRIES
+                    else None
+                )
                 db.write(
-                    "UPDATE trades SET exit_block=1,note='exit incomplete; operator action required' WHERE id=?",
-                    (trade,),
+                    "UPDATE trades SET exit_block=1,exit_retry_at=?,note=? WHERE id=?",
+                    (
+                        retry_at,
+                        "exit incomplete; restoring protection before retry"
+                        if retry_at
+                        else "exit incomplete; operator action required",
+                        trade,
+                    ),
                 )
             db.finalize(trade)
             if (
@@ -1414,6 +1494,21 @@ class Engine:
                     mode,
                     elapsed_ms(self.exit_receipts.pop(trade), now),
                 )
+        previous_fill_ids = {row["fill_id"] for row in known}
+        if snapshot.status != order["broker_status"] or len(incoming) > len(known):
+            lifecycle(
+                "broker_snapshot",
+                correlation=key,
+                order=snapshot.order_id,
+                trade=trade,
+                status=snapshot.status,
+                fills=[
+                    {"id": fill.id, "units": fill.quantity, "price": fill.price}
+                    for fill in snapshot.fills
+                    if fill.id not in previous_fill_ids
+                ],
+                filled=sum(fill.quantity for fill in snapshot.fills),
+            )
         if status in TERMINAL:
             self.forget(key)
             self.subscriptions_changed.set()
@@ -1448,7 +1543,37 @@ class Engine:
                     row["runner_stop"] or row["option_sl"],
                 )
 
+    def resume_normal_exits(self) -> None:
+        """Resume a terminal IOC residual after a fresh, scoped account check."""
+        if not self.normal_native or not self.account_fresh():
+            return
+        now = datetime.now(IST)
+        policy = self.settings.live
+        if (
+            not policy
+            or policy.session_start is None
+            or not policy.session_start <= now.time() < clock_time(15, 30)
+        ):
+            return
+        db = self.ledger
+        with db.db:
+            rows = db.all(
+                """SELECT * FROM ownership WHERE normal_order=1 AND day=? AND close_all=1
+                   AND exit_block=1 AND remaining>0 AND exit_retry_at<=?""",
+                (now.date().isoformat(), now.astimezone(UTC).isoformat()),
+            )
+            for row in rows:
+                quote = self.quotes.get(row["security"])
+                if quote is not None and quote.bid_qty > 0:
+                    db.write(
+                        """UPDATE trades SET exit_block=0,exit_retry_at=NULL,
+                           exit_retries=exit_retries+1,note='retrying reconciled exit residual' WHERE id=?""",
+                        (row["id"],),
+                    )
+                    self.reconcile_wakeup.set()
+
     async def dispatch_once(self) -> None:
+        self.resume_normal_exits()
         self.prepare_normal_stops()
         self.prepare_exits()
         db = self.ledger
@@ -1684,10 +1809,57 @@ class Engine:
         )
         return linked, owned_parents, cancellations, problem
 
+    def observe_native_protection(self) -> None:
+        if not self.normal_native:
+            return
+        db = self.ledger
+        now = datetime.now(UTC)
+        unprotected = 0
+        rows = db.all(
+            """SELECT t.id,t.remaining,t.unprotected_since,EXISTS (
+                SELECT 1 FROM orders o WHERE o.trade=t.id AND o.trigger_price IS NOT NULL
+                  AND o.status='OPEN' AND o.broker_status IN ('PENDING','PART_TRADED')
+                  AND o.cancel_sent=0 AND o.quantity-COALESCE(
+                      (SELECT sum(f.quantity) FROM fills f WHERE f.order_id=o.id),0)=t.remaining
+                ) AS protected FROM ownership t
+                WHERE t.normal_order=1 AND (t.remaining>0 OR t.unprotected_since IS NOT NULL)"""
+        )
+        with db.db:
+            for row in rows:
+                gap = row["remaining"] > 0 and not row["protected"]
+                unprotected += int(gap)
+                started = row["unprotected_since"]
+                if gap and not started:
+                    db.write(
+                        "UPDATE trades SET unprotected_since=? WHERE id=?",
+                        (now.isoformat(), row["id"]),
+                    )
+                    lifecycle(
+                        "protection_unconfirmed",
+                        logging.WARNING,
+                        trade=row["id"],
+                        remaining=row["remaining"],
+                    )
+                elif not gap and started:
+                    db.write(
+                        "UPDATE trades SET unprotected_since=NULL WHERE id=?",
+                        (row["id"],),
+                    )
+                    lifecycle(
+                        "protection_gap_ended",
+                        trade=row["id"],
+                        flat=row["remaining"] == 0,
+                        observed_seconds=round(
+                            (now - datetime.fromisoformat(started)).total_seconds(), 3
+                        ),
+                    )
+        db.status("unprotected_positions", str(unprotected))
+
     async def reconcile_once(self) -> None:
         if not self.broker:
             return
         db = self.ledger
+        previous = db.setting("reconciliation")
         if self.native:
             self.ready_ns = 0
         linked, owned_parents, cancellations, problem = await self.reconcile_native()
@@ -1730,9 +1902,15 @@ class Engine:
                         local - datetime.fromisoformat(row["opened_at"])
                     ).total_seconds()
                     quote = self.quotes.get(ticket.security_id)
+                    cancel_at = order["cancel_requested_at"]
+                    eligible_cancel = order["cancel_sent"] < MAX_CANCEL_ATTEMPTS and (
+                        not cancel_at
+                        or (local - datetime.fromisoformat(cancel_at)).total_seconds()
+                        >= CANCEL_RETRY_SECONDS
+                    )
                     if (
                         snapshot.status not in TERMINAL
-                        and not order["cancel_sent"]
+                        and eligible_cancel
                         and row["day"] == local.date().isoformat()
                         and (
                             (
@@ -1772,6 +1950,15 @@ class Engine:
                         )
                     ):
                         normal_cancels.append((ticket, snapshot.order_id))
+                    if (
+                        snapshot.status not in TERMINAL
+                        and order["cancel_sent"] >= MAX_CANCEL_ATTEMPTS
+                    ):
+                        with db.db:
+                            db.write(
+                                "UPDATE orders SET note='cancel attempts exhausted; broker order still working' WHERE id=?",
+                                (order["id"],),
+                            )
                 elif (
                     snapshot.status not in TERMINAL
                     and order["side"] == Side.BUY
@@ -1845,6 +2032,9 @@ class Engine:
                 problem = "tracked LIVE submission unresolved"
             self.ready_ns = 0 if problem else perf_counter_ns()
             db.status("reconciliation", problem or "verified")
+            if not problem:
+                db.status("reconciliation_verified_at", utc())
+                self.observe_native_protection()
             if (
                 not problem
                 and normal_cancels
@@ -1865,13 +2055,24 @@ class Engine:
                 ):
                     with db.db:
                         db.write(
-                            "UPDATE orders SET cancel_sent=1 WHERE id=?",
-                            (ticket.correlation,),
+                            """UPDATE orders SET cancel_sent=cancel_sent+1,cancel_requested_at=?
+                               WHERE id=?""",
+                            (datetime.now(UTC).isoformat(), ticket.correlation),
                         )
                     self.ready_ns = 0
+                    lifecycle(
+                        "cancel_requested", correlation=ticket.correlation, order=remote
+                    )
                     try:
                         await self.broker.cancel(remote)
-                    except BrokerError:
+                    except BrokerError as exc:
+                        lifecycle(
+                            "cancel_uncertain",
+                            logging.WARNING,
+                            correlation=ticket.correlation,
+                            order=remote,
+                            error=type(exc).__name__,
+                        )
                         db.status(
                             "native_protection",
                             "Owned order cancellation uncertain; awaiting terminal state",
@@ -1897,4 +2098,11 @@ class Engine:
                         "native_protection",
                         "Native cancel uncertain; read-only reconciliation pending",
                     )
+        current = db.setting("reconciliation")
+        if current != previous:
+            lifecycle(
+                "reconciliation",
+                logging.INFO if current == "verified" else logging.WARNING,
+                status=current,
+            )
         self.wakeup.set()

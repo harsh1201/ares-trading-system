@@ -1683,6 +1683,65 @@ def monitor() -> None:
                 with st.expander("Signals and diagnostics"):
                     display_signals(db, status, window)
                     health_panel("Execution diagnostics", health)
+                    progress = [
+                        ("Runtime revision", status.get("runtime_revision", "—")),
+                        (
+                            "PID / session",
+                            f"{status.get('runtime_pid', '—')} / {status.get('runtime_session', '—')}",
+                        ),
+                        (
+                            "Last Telegram push (IST)",
+                            clock(status.get("telegram_last_delivery")),
+                        ),
+                        (
+                            "Telegram recovery",
+                            status.get(
+                                "telegram_gap_check", "No history probe observed"
+                            ),
+                        ),
+                        ("Order updates", status.get("order_stream", "—")),
+                        (
+                            "Last order update (IST)",
+                            clock(status.get("order_stream_observed_at")),
+                        ),
+                        (
+                            "Last verified reconciliation (IST)",
+                            clock(status.get("reconciliation_verified_at")),
+                        ),
+                        (
+                            "Last dispatcher pass (IST)",
+                            clock(status.get("dispatcher_at")),
+                        ),
+                        (
+                            "Unconfirmed native protection",
+                            status.get("unprotected_positions", "Unknown"),
+                        ),
+                    ]
+                    table(
+                        ("Evidence", "Value"),
+                        [[(label, ""), (value, "")] for label, value in progress],
+                        "",
+                    )
+                    pending_exits = read(
+                        db,
+                        """SELECT signal, security, remaining, note FROM ownership
+                           WHERE (close_all=1 OR exit_target>sold) AND remaining>0
+                           ORDER BY opened_at""",
+                    )
+                    if pending_exits:
+                        table(
+                            ("Outstanding exit", "Contract", "Units", "Recovery"),
+                            [
+                                [
+                                    (str(row["signal"] or "—"), ""),
+                                    (str(row["security"]), ""),
+                                    (str(row["remaining"]), "num"),
+                                    (row["note"] or "Awaiting broker confirmation", ""),
+                                ]
+                                for row in pending_exits
+                            ],
+                            "",
+                        )
                 with st.expander("Order details"):
                     display_orders(db, native_view=native_view)
         tabs = st.tabs(TABS)

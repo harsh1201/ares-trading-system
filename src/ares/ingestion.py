@@ -1,20 +1,27 @@
-"""Telethon message ingestion; startup backfill is audit-only."""
+"""Telethon push delivery with bounded, cursor-based recovery."""
 
 import asyncio
 import hashlib
 import json
+import logging
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from time import perf_counter_ns
-from typing import Any
+from typing import Any, Protocol
 
-from telethon import TelegramClient, events, utils
+from telethon import TelegramClient, errors, events, utils
 from telethon.tl import functions, types
 
 from ares.config import PRIVATE, ROOT, Secrets
 from ares.execution import Engine
+from ares.ledger import utc
 from ares.models import Message
+from ares.runtime_log import lifecycle
 
 CAPTURE_RETENTION = 86_400
+HISTORY_INTERVAL = 5
+HISTORY_BATCH = 100
+REQUEST_TIMEOUT = 12
 
 
 def connected_channel_title(source: int | None = None) -> str | None:
@@ -55,7 +62,12 @@ def client_for(secrets: Secrets, *, private: bool = False) -> TelegramClient:
 
 
 def envelope(
-    raw: Any, historical: bool, retention: int | None = None, protected: bool = False
+    raw: Any,
+    historical: bool,
+    retention: int | None = None,
+    protected: bool = False,
+    *,
+    recovered: bool = False,
 ) -> Message:
     received, wall = perf_counter_ns(), datetime.now(UTC)
     protected = protected or (
@@ -86,6 +98,7 @@ def envelope(
         raw.sender_id,
         erase_at,
         protected,
+        recovered and not omitted and raw.fwd_from is None,
     )
 
 
@@ -128,6 +141,46 @@ async def connected_policy(
     )
 
 
+class HistoryReader(Protocol):
+    def iter_messages(
+        self, source: int, *, min_id: int, reverse: bool, limit: int
+    ) -> AsyncIterator[Any]: ...
+
+
+async def recover_messages(
+    engine: Engine,
+    client: HistoryReader,
+    source: int,
+    policy: tuple[int, bool],
+) -> None:
+    """Advance only over messages enumerated from Telegram and handled by the ledger."""
+    db = engine.ledger
+    key = f"telegram_cursor_{source}"
+    cursor = int(db.setting(key, "0"))
+    examined = recovered = 0
+    async with asyncio.timeout(REQUEST_TIMEOUT):
+        async for raw in client.iter_messages(
+            source, min_id=cursor, reverse=True, limit=HISTORY_BATCH
+        ):
+            outcome = engine.ingest(envelope(raw, False, *policy, recovered=True))
+            if outcome != "duplicate revision":
+                recovered += 1
+            cursor = raw.id
+            db.status(key, str(cursor))
+            examined += 1
+    if recovered:
+        count = int(db.setting("telegram_recovered_count", "0")) + recovered
+        db.status("telegram_recovered_count", str(count))
+        lifecycle(
+            "telegram_delivery_gap", logging.WARNING, recovered=recovered, cursor=cursor
+        )
+    db.status(
+        "telegram_gap_check",
+        f"History checked {utc()} · {examined} examined · {recovered} recovered"
+        + (" · batch limit reached" if examined == HISTORY_BATCH else ""),
+    )
+
+
 async def run_telegram(
     engine: Engine, secrets: Secrets, *, connected: bool = False
 ) -> None:
@@ -143,6 +196,7 @@ async def run_telegram(
             "telegram", "connected SHADOW requires exactly one verified ARES source"
         )
         return
+    retry_delay = 3
     while True:
         client = client_for(secrets, private=connected)
         if connected:
@@ -156,12 +210,14 @@ async def run_telegram(
             if connected and event.chat_id not in policies:
                 return
             stamp = event.message.edit_date or event.message.date
-            historical = live_since is None or stamp <= live_since
+            historical = live_since is None or stamp < live_since
+            db.status("telegram_last_delivery", utc())
             engine.ingest(
                 envelope(
                     event.message,
                     historical,
                     *policies.get(event.chat_id, (None, False)),
+                    recovered=connected and historical,
                 )
             )
 
@@ -195,13 +251,15 @@ async def run_telegram(
         client.add_event_handler(incoming, events.MessageEdited(chats=chats))
         client.add_event_handler(deleted, events.MessageDeleted(chats=chats))
         try:
-            await client.connect()
-            if not await client.is_user_authorized():
+            await asyncio.wait_for(client.connect(), REQUEST_TIMEOUT)
+            if not await asyncio.wait_for(client.is_user_authorized(), REQUEST_TIMEOUT):
                 db.status("telegram", "session unauthorized; run Telegram login")
                 return
             if connected:
                 source = next(iter(engine.settings.sources))
-                ttl, protected, descriptor = await connected_policy(client, source)
+                ttl, protected, descriptor = await asyncio.wait_for(
+                    connected_policy(client, source), REQUEST_TIMEOUT
+                )
                 policies[source] = ttl, protected
                 db.status("channel", descriptor)
                 db.status(
@@ -227,28 +285,67 @@ async def run_telegram(
                     )
                     return
             for source in engine.settings.sources:
-                count = 0
-                async for raw in client.iter_messages(
-                    source, limit=engine.settings.startup_history
-                ):
-                    engine.ingest(
-                        envelope(raw, True, *policies.get(source, (None, False)))
-                    )
-                    count += 1
+                key = f"telegram_cursor_{source}"
+                if connected and db.setting(key):
+                    continue
+                count = newest = 0
+                async with asyncio.timeout(REQUEST_TIMEOUT):
+                    async for raw in client.iter_messages(
+                        source, limit=engine.settings.startup_history
+                    ):
+                        engine.ingest(
+                            envelope(
+                                raw,
+                                True,
+                                *policies.get(source, (None, False)),
+                                recovered=connected,
+                            )
+                        )
+                        newest = max(newest, raw.id)
+                        count += 1
                 if connected:
+                    db.status(key, str(newest))
                     db.status(
                         "history",
-                        f"{count} retained messages observed on latest backfill",
+                        f"{count} retained messages observed on initial backfill",
                     )
-            await client.catch_up()
+            await asyncio.wait_for(client.catch_up(), REQUEST_TIMEOUT)
             live_since = datetime.now(UTC).replace(microsecond=0)
             engine.telegram_ready = True
             db.status("telegram", "connected")
-            await client.disconnected
+            if not connected:
+                await client.disconnected
+            else:
+                disconnected = client.disconnected
+                while True:
+                    done, _ = await asyncio.wait(
+                        (disconnected,), timeout=HISTORY_INTERVAL
+                    )
+                    if done:
+                        await disconnected
+                        break
+                    for source, capture_policy in policies.items():
+                        await recover_messages(engine, client, source, capture_policy)
+                    retry_delay = 3
+        except errors.FloodWaitError as exc:
+            retry_delay = max(retry_delay, int(exc.seconds))
+            db.status(
+                "telegram",
+                "history check rate limited; delivery not independently verified",
+            )
         except Exception as exc:
             # Some upstream exceptions contain tokens or message contents.
             db.status("telegram", f"connection interrupted ({type(exc).__name__})")
+            lifecycle("telegram_interrupted", logging.WARNING, error=type(exc).__name__)
         finally:
             engine.telegram_ready = False
-            await client.disconnect()
-        await asyncio.sleep(3)
+            try:
+                await asyncio.wait_for(client.disconnect(), REQUEST_TIMEOUT)
+            except (OSError, TimeoutError) as exc:
+                lifecycle(
+                    "telegram_disconnect_unconfirmed",
+                    logging.WARNING,
+                    error=type(exc).__name__,
+                )
+        await asyncio.sleep(retry_delay)
+        retry_delay = min(retry_delay * 2, 30)

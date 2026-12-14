@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 from dataclasses import replace
 from datetime import time, timedelta
 from pathlib import Path
@@ -14,7 +15,7 @@ from test_representative_replay import FIXTURES, replay_message
 
 from ares.broker import TERMINAL, Dhan
 from ares.execution import Engine
-from ares.ledger import Ledger
+from ares.ledger import Ledger, enqueue_command
 from ares.market_data import Quotes
 from ares.models import Mode
 from ares.replay import SOURCE
@@ -26,6 +27,7 @@ class OrderBook:
         self.scenario = scenario
         self.orders: dict[str, dict[str, Any]] = {}
         self.mutations: list[tuple[str, str]] = []
+        self.account_offline = False
 
     def fill(self, order_id: str, units: int) -> None:
         row = self.orders[order_id]
@@ -62,10 +64,10 @@ class OrderBook:
                     self.orders[identifier]["orderStatus"] = "REJECTED"
             else:
                 assert row["orderType"] == "LIMIT" and row["validity"] == "IOC"
-                if self.scenario == "partial_exit" or (
-                    self.scenario == "partial_t1" and identifier == "3"
-                ):
-                    self.fill(identifier, 65 if self.scenario == "partial_exit" else 20)
+                if (
+                    self.scenario in {"partial_exit", "ioc_retry"} and identifier == "3"
+                ) or (self.scenario == "partial_t1" and identifier == "3"):
+                    self.fill(identifier, 20 if self.scenario == "partial_t1" else 65)
                     self.orders[identifier]["orderStatus"] = "CANCELLED"
                 else:
                     self.fill(identifier, row["quantity"])
@@ -76,6 +78,13 @@ class OrderBook:
             identifier = endpoint.removeprefix("orders/")
             row = self.orders[identifier]
             self.mutations.append(("DELETE", identifier))
+            if (
+                self.scenario == "cancel_lost"
+                and self.mutations.count(("DELETE", identifier)) == 1
+            ):
+                raise httpx.ConnectTimeout(
+                    "cancel never reached broker", request=request
+                )
             if self.scenario == "race" and row["orderType"] == "STOP_LOSS":
                 self.fill(identifier, row["quantity"])
             else:
@@ -86,6 +95,8 @@ class OrderBook:
         if endpoint == "super/orders":
             return httpx.Response(200, json=[])
         if endpoint == "positions":
+            if self.account_offline:
+                return httpx.Response(429)
             net = sum(
                 row["filledQty"] * (1 if row["transactionType"] == "BUY" else -1)
                 for row in self.orders.values()
@@ -177,6 +188,12 @@ class OrderBook:
         ("partial_entry_t1", 3),
         ("supersede_t1", 2),
         ("t1_book_lost", 2),
+        ("cancel_lost", 2),
+        ("ioc_retry", 2),
+        ("entry_restart", 2),
+        ("database_locked", 1),
+        ("pause_inflight", 1),
+        ("overlap", 1),
     ],
 )
 def test_normal_orders_reconcile_owned_stops_and_residual(
@@ -214,7 +231,19 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
 
     async def run() -> None:
         remote = OrderBook(scenario)
-        broker = Dhan("9901", "mock-token", 1000, httpx.MockTransport(remote))
+        submitted, release = asyncio.Event(), asyncio.Event()
+
+        async def transport(request: httpx.Request) -> httpx.Response:
+            if (
+                scenario == "pause_inflight"
+                and request.method == "POST"
+                and json.loads(request.content)["transactionType"] == "BUY"
+            ):
+                submitted.set()
+                await release.wait()
+            return remote(request)
+
+        broker = Dhan("9901", "mock-token", 1000, httpx.MockTransport(transport))
 
         def open_engine() -> Engine:
             engine = Engine(
@@ -272,7 +301,26 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 assert not remote.mutations
                 return
             book(engine, "95.95", "96.10", units=65 if scenario == "partial" else 650)
-            await engine.dispatch_once()
+            if scenario == "database_locked":
+                with sqlite3.connect(path) as writer:
+                    writer.execute("BEGIN IMMEDIATE")
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        await engine.dispatch_once()
+                    assert not remote.mutations
+                    writer.rollback()
+            if scenario == "pause_inflight":
+                dispatch = asyncio.create_task(engine.dispatch_once())
+                try:
+                    await asyncio.wait_for(submitted.wait(), timeout=2)
+                    assert engine.ledger.active()[0]["status"] == "SENDING"
+                    enqueue_command(path, "pause", "controls")
+                    engine.control()
+                    assert engine.paused
+                finally:
+                    release.set()
+                    await dispatch
+            else:
+                await engine.dispatch_once()
             assert (
                 remote.mutations == [("POST", "1")]
                 and remote.orders["1"]["quantity"] == lots * CONTRACT.lot
@@ -294,6 +342,10 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 else lots * CONTRACT.lot
             )
             remote.fill("1", units)
+            if scenario == "entry_restart":
+                engine.ledger.db.close()
+                engine = open_engine()
+                book(engine, "95.95", "96.10")
             await engine.reconcile_once()
             assert not engine.live_ready()
             if scenario in {"partial", "partial_entry_t1"}:
@@ -403,20 +455,57 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 assert engine.ingest(another) == "entry prepared"
                 assert engine.ingest(another) == "duplicate revision"
                 return
+            if scenario == "overlap":
+                other = replay_message(
+                    FIXTURES[0].replace("LAB-472", "LAB-473"), 2, NOW
+                )
+                assert engine.ingest(other) == "entry prepared"
+                await engine.dispatch_once()
+                remote.fill("3", CONTRACT.lot)
+                await engine.reconcile_once()
+                await engine.dispatch_once()
+                await engine.reconcile_once()
+                assert remote.orders["4"]["orderType"] == "STOP_LOSS"
+                assert (
+                    engine.ingest(replay_message(FIXTURES[-1], 3, NOW))
+                    == "full exit requested"
+                )
+                await engine.reconcile_once()
+                await engine.reconcile_once()
+                await engine.dispatch_once()
+                await engine.reconcile_once()
+                assert remote.orders["5"]["quantity"] == CONTRACT.lot
+                assert remote.orders["4"]["orderStatus"] == "PENDING"
+                assert engine.ledger.trade(TRADE)["remaining"] == 0
+                assert engine.ledger.trade(f"{SOURCE}/2")["remaining"] == CONTRACT.lot
+                return
             if scenario == "partial":
                 engine.emergency()
-            elif scenario == "restart":
+            elif scenario in {"restart", "cancel_lost", "entry_restart"}:
                 assert (
                     engine.ingest(replay_message(FIXTURES[-1], 2, NOW))
                     == "full exit requested"
                 )
-            elif scenario == "partial_exit":
+            elif scenario in {"partial_exit", "ioc_retry"}:
                 SessionClock.current = NOW.replace(hour=15, minute=10)
                 engine.intraday_tick(SessionClock.current)
             elif scenario != "reject":
                 book(engine, "119.60", "119.70")
 
             await engine.reconcile_once()
+            if scenario == "cancel_lost":
+                assert remote.mutations.count(("DELETE", "2")) == 1
+                assert remote.orders["2"]["orderStatus"] == "PENDING"
+                engine.ledger.db.close()
+                engine = open_engine()
+                await engine.reconcile_once()
+                await engine.dispatch_once()
+                assert "3" not in remote.orders
+                SessionClock.current += timedelta(seconds=11)
+                book(engine, "119.60", "119.70")
+                await engine.reconcile_once()
+                assert remote.mutations.count(("DELETE", "2")) == 2
+                assert remote.orders["2"]["orderStatus"] == "CANCELLED"
             if scenario != "reject":
                 assert remote.mutations[-1] == ("DELETE", "2")
                 await engine.dispatch_once()
@@ -436,13 +525,32 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
             else:
                 assert remote.orders["3"]["quantity"] == units
                 assert remote.orders["3"]["validity"] == "IOC"
-            if scenario == "partial_exit":
+            if scenario in {"partial_exit", "ioc_retry"}:
                 await engine.dispatch_once()
                 await engine.reconcile_once()
                 assert remote.orders["4"]["orderType"] == "STOP_LOSS"
                 assert remote.orders["4"]["quantity"] == 65
                 assert not engine.live_ready()
                 assert engine.ledger.trade(TRADE)["remaining"] == 65
+                if scenario == "ioc_retry":
+                    engine.ledger.db.close()
+                    engine = open_engine()
+                    SessionClock.current += timedelta(seconds=5)
+                    book(engine, "95.95", "96.10")
+                    remote.account_offline = True
+                    await engine.reconcile_once()
+                    await engine.dispatch_once()
+                    assert remote.mutations[-1] == ("POST", "4")
+                    remote.account_offline = False
+                    await engine.reconcile_once()
+                    await engine.dispatch_once()
+                    await engine.reconcile_once()
+                    assert remote.mutations[-1] == ("DELETE", "4")
+                    await engine.reconcile_once()
+                    await engine.dispatch_once()
+                    await engine.reconcile_once()
+                    assert remote.orders["5"]["quantity"] == 65
+                    assert engine.ledger.trade(TRADE)["remaining"] == 0
             else:
                 assert engine.ledger.trade(TRADE)["remaining"] == 0
         finally:
