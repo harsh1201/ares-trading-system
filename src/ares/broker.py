@@ -185,7 +185,20 @@ class Dhan:
     async def cancel(self, broker_id: str) -> None:
         await self.request("DELETE", f"orders/{broker_id}", empty=True)
 
-    async def account(self) -> tuple[dict[tuple[str, str], int], set[str]]:
+    def in_account_scope(self, row: dict[str, Any], intraday_only: bool) -> bool:
+        if str(row.get("dhanClientId", self.client_id)) != self.client_id:
+            raise ValueError
+        if row["exchangeSegment"] != SEGMENT:
+            return False
+        if not intraday_only:
+            return True
+        if row["productType"] not in {"INTRADAY", "MARGIN"}:
+            raise ValueError
+        return row["productType"] == "INTRADAY"
+
+    async def account(
+        self, *, intraday_only: bool = False
+    ) -> tuple[dict[tuple[str, str], int], set[str]]:
         positions = await self.request("GET", "positions")
         orders = await self.request("GET", "orders")
         try:
@@ -193,18 +206,18 @@ class Dhan:
                 raise ValueError
             net: dict[tuple[str, str], int] = {}
             for row in positions:
-                if row["exchangeSegment"] == SEGMENT and int(row["netQty"]):
+                if self.in_account_scope(row, intraday_only) and int(row["netQty"]):
                     key = str(row["securityId"]), row["productType"]
                     net[key] = net.get(key, 0) + int(row["netQty"])
             active = set()
             for row in orders:
                 if (
-                    row["exchangeSegment"] == SEGMENT
+                    self.in_account_scope(row, intraday_only)
                     and row["orderStatus"] not in TERMINAL
                 ):
                     active.add(order_id(row))
             return net, active
-        except (KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, TypeError, ValueError):
             raise BrokerError("Dhan account snapshot invalid") from None
 
     async def quote_book(self, security_ids: list[str]) -> dict[str, Any]:

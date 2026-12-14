@@ -610,6 +610,7 @@ class Engine:
                     and self.settings.native_live_verified
                     and self.native.approved_account
                     == self.settings.native_live_account
+                    and self.native.intraday_only == policy.exclusive_intraday
                 )
             )
             and self.telegram_ready
@@ -1152,11 +1153,12 @@ class Engine:
 
     async def reconcile_native(
         self,
-    ) -> tuple[set[str], list[tuple[Ticket, str, LegName]], str]:
+    ) -> tuple[set[str], set[str], list[tuple[Ticket, str, LegName]], str]:
         if not self.native or not self.protection:
-            return set(), [], ""
+            return set(), set(), [], ""
         db = self.ledger
         linked: set[str] = set()
+        owned_parents: set[str] = set()
         cancellations: list[tuple[Ticket, str, LegName]] = []
         problem = ""
         for order in db.all("""SELECT o.*,t.mode,t.security,t.product,t.option_sl,t.option_t1,t.close_all,t.day
@@ -1194,9 +1196,12 @@ class Engine:
                 problem = "native Super Order or fills unresolved"
                 continue
             entry, target, stop = snapshot.legs
-            linked.update(
+            working = {
                 leg.broker_id for leg in snapshot.legs if leg.status not in TERMINAL
-            )
+            }
+            if working:
+                linked.update(working)
+                owned_parents.add(entry.broker_id)
             status, remaining = self.protection.protection(ticket.correlation)
             trade = db.trade(order["trade"])
             if remaining and status != "protected" and not trade["close_all"]:
@@ -1227,7 +1232,7 @@ class Engine:
         db.status(
             "native_protection", problem or "owned native leg evidence reconciled"
         )
-        return linked, cancellations, problem
+        return linked, owned_parents, cancellations, problem
 
     async def reconcile_once(self) -> None:
         if not self.broker:
@@ -1235,7 +1240,7 @@ class Engine:
         db = self.ledger
         if self.native:
             self.ready_ns = 0
-        linked, cancellations, problem = await self.reconcile_native()
+        linked, owned_parents, cancellations, problem = await self.reconcile_native()
         for order in db.active():
             if order["mode"] != Mode.LIVE or order["status"] not in {
                 "OPEN",
@@ -1291,7 +1296,15 @@ class Engine:
                         ),
                     )
         try:
-            broker_net, broker_orders = await self.broker.account()
+            if self.native and self.native.intraday_only:
+                broker_net, broker_orders = await self.native.dhan.account(
+                    intraday_only=True
+                )
+                parents = await self.native.active_parents()
+                if not parents <= owned_parents:
+                    problem = "unowned INTRADAY Super Order or linked leg is active"
+            else:
+                broker_net, broker_orders = await self.broker.account()
         except BrokerError:
             self.ready_ns = 0
             db.status("broker", "account read failed")

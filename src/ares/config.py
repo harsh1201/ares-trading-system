@@ -36,6 +36,7 @@ class Policy:
     independent_exit: bool = False
     entry_cutoff: clock | None = None
     square_off: clock | None = None
+    exclusive_intraday: bool = False
 
     def __post_init__(self) -> None:
         if type(self.independent_exit) is not bool:
@@ -61,6 +62,15 @@ class Policy:
         if (
             type(self.confirmed) is not bool
             or type(self.dedicated_account) is not bool
+            or type(self.exclusive_intraday) is not bool
+            or (
+                self.exclusive_intraday
+                and (
+                    self.dedicated_account
+                    or not self.confirmed
+                    or not self.independent_exit
+                )
+            )
             or type(self.lots) is not int
             or self.lots <= 0
             or type(self.buffer_ticks) is not int
@@ -80,10 +90,10 @@ class Policy:
             or self.session_start.tzinfo is not None
             or self.session_end.tzinfo is not None
             or self.session_start >= self.session_end
-            or not self.dedicated_account
+            or not (self.dedicated_account or self.exclusive_intraday)
         ):
             raise ValueError(
-                "confirmed LIVE needs a dated IST session and dedicated account"
+                "confirmed LIVE needs a dated IST session and an exclusive account or INTRADAY scope"
             )
 
     def in_session(self, now: datetime) -> bool:
@@ -147,19 +157,19 @@ class Settings:
                 and self.live.independent_exit
                 and self.shadow.independent_exit
                 and self.live.confirmed
-                and self.live.dedicated_account
+                and (self.live.dedicated_account or self.live.exclusive_intraday)
                 and self.live.expiry is not None
                 and self.shadow.entry_buffer_inr is not None
             )
         ):
             raise ValueError(
-                "managed LIVE requires a dedicated native Super Order account and a dated policy"
+                "managed LIVE requires a scoped native Super Order account and a dated policy"
             )
         if self.native_live_verified and not (
             self.native_live_account and self.live and self.live.independent_exit
         ):
             raise ValueError(
-                "native LIVE verification requires managed dedicated-account settings"
+                "native LIVE verification requires a managed native account policy"
             )
         if self.native_provider_max_age is not None and not (
             type(self.native_provider_max_age) is int
@@ -239,13 +249,21 @@ def policy_from(raw: dict[str, Any]) -> Policy:
     return Policy(**values)
 
 
-def load_settings() -> Settings:
+def load_settings(*, native: bool = False) -> Settings:
     path = ROOT / "config/local.toml"
     if not path.is_file():
         path = ROOT / "config/example.toml"
     try:
         with path.open("rb") as stream:
             raw = tomllib.load(stream)
+        if native:
+            path = PRIVATE / "native.toml"
+            with path.open("rb") as stream:
+                native_raw = tomllib.load(stream)
+            if set(native_raw) != {"live", "runtime"}:
+                raise ValueError("native configuration needs live and runtime tables")
+            raw["live"] = native_raw["live"]
+            raw["runtime"] = raw.get("runtime", {}) | native_raw["runtime"]
         sources: dict[int, str] = {}
         trusted_senders: dict[int, frozenset[int]] = {}
         for source in raw.get("sources", []):
@@ -261,13 +279,13 @@ def load_settings() -> Settings:
             live=policy_from(raw["live"]) if "live" in raw else None,
             **raw.get("runtime", {}),
         )
-    except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+    except (OSError, KeyError, TypeError, ValueError, InvalidOperation) as exc:
         raise ValueError(f"invalid configuration in {path.name}: {exc}") from None
 
 
-def load_secrets() -> Secrets:
+def dotenv(*paths: Path) -> dict[str, str]:
     values: dict[str, str] = {}
-    for path in (ROOT / ".env", PRIVATE / ".env"):
+    for path in paths:
         if not path.is_file():
             continue
         for line in path.read_text(encoding="utf-8-sig").splitlines():
@@ -276,9 +294,18 @@ def load_secrets() -> Secrets:
                 if not sep:
                     raise ValueError("invalid .env line")
                 values[key.strip()] = value.strip()
+    return values
+
+
+def load_secrets(*, native: bool = False) -> Secrets:
+    values = dotenv(ROOT / ".env", PRIVATE / ".env")
+    native_values = dotenv(PRIVATE / ".env.native") if native else {}
 
     def get(key: str) -> str:
         return os.environ.get(key, values.get(key, ""))
+
+    def dhan(key: str) -> str:
+        return native_values.get(key, "") if native else get(key)
 
     api_id = get("ARES_TELEGRAM_API_ID")
     try:
@@ -288,7 +315,7 @@ def load_secrets() -> Secrets:
     return Secrets(
         telegram_id,
         get("ARES_TELEGRAM_API_HASH"),
-        get("ARES_DHAN_CLIENT_ID"),
-        get("ARES_DHAN_ACCESS_TOKEN"),
+        dhan("ARES_DHAN_CLIENT_ID"),
+        dhan("ARES_DHAN_ACCESS_TOKEN"),
         get("ARES_CONTROL_SECRET"),
     )

@@ -232,7 +232,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
         if native_live
         else "data/ares.sqlite3"
     )
-    secrets = load_secrets()
+    secrets = load_secrets(native=native_live)
     broker: Dhan | None = None
     native: SuperOrderAdapter | None = None
     capture_reason = ""
@@ -241,7 +241,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
         engine = demo_engine(path)
         engine.secret = secrets.control
     else:
-        settings = load_settings()
+        settings = load_settings(native=native_live)
         if native_live and not (
             connected
             and settings.native_live_verified
@@ -252,7 +252,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
             and secrets.dhan_id == settings.native_live_account
         ):
             raise ValueError(
-                "native LIVE requires explicit verification of its dedicated Dhan account"
+                "native LIVE requires explicit verification of its scoped Dhan account"
             )
         shadow_ledger = ROOT / "data/ares.sqlite3"
         if native_live and shadow_ledger.is_file():
@@ -279,6 +279,13 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                 raise
             instruments = Instruments([])
             master_status = f"unavailable ({type(exc).__name__})"
+        if native_live:
+            broker = Dhan(secrets.dhan_id, secrets.dhan_token, settings.order_rps)
+            try:
+                await broker.verify_profile()
+            except BrokerError:
+                await broker.http.aclose()
+                raise ValueError("native Dhan profile could not be verified") from None
         ledger = Ledger(path)
         changed_shadow_account = False
         if secrets.dhan_id and secrets.dhan_token:
@@ -293,7 +300,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                 changed_shadow_account = bool(recorded and recorded != account)
                 if not changed_shadow_account:
                     ledger.status("dhan_account", account)
-            if not changed_shadow_account:
+            if broker is None and not changed_shadow_account:
                 broker = Dhan(
                     secrets.dhan_id,
                     secrets.dhan_token,
@@ -301,21 +308,18 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                     read_only=not native_live,
                 )
         if native_live:
-            if broker is None:
+            if broker is None or changed_shadow_account:
+                if broker:
+                    await broker.http.aclose()
                 ledger.db.close()
                 raise ValueError(
-                    "native LIVE ledger account does not match the dedicated account"
+                    "native LIVE ledger account does not match the verified account"
                 )
-            try:
-                await broker.verify_profile()
-            except BrokerError:
-                await broker.http.aclose()
-                ledger.db.close()
-                raise ValueError(
-                    "dedicated Dhan profile could not be verified"
-                ) from None
+            assert settings.live is not None
             native = SuperOrderAdapter(
-                broker, approved_account=settings.native_live_account
+                broker,
+                approved_account=settings.native_live_account,
+                intraday_only=settings.live.exclusive_intraday,
             )
         if connected:
             expiry = settings.shadow.expiry
@@ -416,13 +420,15 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
 
 
 async def connected_runtime(native_live: bool = False) -> None:
-    paths = (
+    paths: tuple[Path, ...] = (
         ROOT / ".env",
         PRIVATE / ".env",
         ROOT / "config/local.toml",
         ROOT / "data/instruments.csv",
         ROOT / "data/channel.json",
     )
+    if native_live:
+        paths += (PRIVATE / ".env.native", PRIVATE / "native.toml")
 
     def fingerprint() -> tuple[int | None, ...]:
         return tuple(

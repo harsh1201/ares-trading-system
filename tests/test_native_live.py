@@ -10,6 +10,7 @@ from test_independent_shadow import CONTRACT, NOW, TRADE, Clock, book, make_engi
 from test_representative_replay import FIXTURES, replay_message
 
 from ares.broker import BrokerError, Dhan
+from ares.config import load_secrets
 from ares.execution import Engine
 from ares.ledger import Ledger, enqueue_command
 from ares.market_data import Quotes
@@ -27,6 +28,8 @@ class NativeTransport:
         self.stop = "PENDING"
         self.mutations: list[str] = []
         self.external = False
+        self.external_parked = False
+        self.external_margin = False
         self.lose_ack = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -60,12 +63,22 @@ class NativeTransport:
                 if self.filled and not self.native_target_filled
                 else []
             )
+            if self.external_margin:
+                rows.append(
+                    {
+                        "exchangeSegment": "NSE_FNO",
+                        "securityId": CONTRACT.security_id,
+                        "productType": "MARGIN",
+                        "netQty": -65,
+                    }
+                )
             return httpx.Response(200, json=rows)
         if path == "orders" and request.method == "GET":
             rows = (
                 [
                     {
                         "exchangeSegment": "NSE_FNO",
+                        "productType": "INTRADAY",
                         "orderStatus": "PENDING",
                         "orderId": "8000",
                     }
@@ -73,11 +86,19 @@ class NativeTransport:
                 if self.external
                 else []
             )
+            if self.external_margin:
+                rows.append(
+                    {
+                        "exchangeSegment": "NSE_FNO",
+                        "productType": "MARGIN",
+                        "orderStatus": "PENDING",
+                        "orderId": "8001",
+                    }
+                )
             return httpx.Response(200, json=rows)
         if path == "super/orders" and request.method == "GET":
-            return httpx.Response(
-                200,
-                json=[
+            rows = (
+                [
                     {
                         "orderId": "1001",
                         "dhanClientId": "9901",
@@ -108,8 +129,26 @@ class NativeTransport:
                             )
                         ],
                     }
-                ],
+                ]
+                if self.correlation
+                else []
             )
+            for active, product in (
+                (self.external_parked, "INTRADAY"),
+                (self.external_margin, "MARGIN"),
+            ):
+                if active:
+                    rows.append(
+                        {
+                            "dhanClientId": "9901",
+                            "exchangeSegment": "NSE_FNO",
+                            "productType": product,
+                            "orderId": "900" + product[0],
+                            "orderStatus": "TRADED",
+                            "legDetails": [{"orderStatus": "INACTIVE"}],
+                        }
+                    )
+            return httpx.Response(200, json=rows)
         if path == "trades/1001":
             rows = [self.trade("BUY", "entry", 96.1)] if self.filled else []
             if self.native_target_filled:
@@ -149,7 +188,7 @@ class NativeTransport:
 
 
 @pytest.mark.parametrize(
-    "external_or_target", ["early", "external", "target", "restart"]
+    "external_or_target", ["early", "external", "parked", "margin", "target", "restart"]
 )
 def test_native_engine_production_transport_is_scoped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, external_or_target: str
@@ -158,12 +197,14 @@ def test_native_engine_production_transport_is_scoped(
     path = tmp_path / "native.sqlite3"
     fixture = make_engine(path)
     fixture.ledger.db.close()
+    scoped = external_or_target in {"parked", "margin"}
     config = replace(
         fixture.settings,
         live=replace(
             fixture.settings.shadow,
             confirmed=True,
-            dedicated_account=True,
+            dedicated_account=not scoped,
+            exclusive_intraday=scoped,
             session_day=NOW.date(),
             session_start=time(9, 15),
             session_end=time(15),
@@ -176,6 +217,7 @@ def test_native_engine_production_transport_is_scoped(
     )
     remote = NativeTransport()
     remote.lose_ack = external_or_target == "restart"
+    remote.external_margin = external_or_target == "margin"
     broker = Dhan("9901", "mock-token", 1000, httpx.MockTransport(remote))
     engine = Engine(
         config,
@@ -184,7 +226,7 @@ def test_native_engine_production_transport_is_scoped(
         Quotes(3, 8),
         broker,
         "controls",
-        native=SuperOrderAdapter(broker, approved_account="9901"),
+        native=SuperOrderAdapter(broker, approved_account="9901", intraday_only=scoped),
     )
 
     async def run() -> None:
@@ -244,12 +286,13 @@ def test_native_engine_production_transport_is_scoped(
             engine.ingest(replay_message(FIXTURES[-1], 2, NOW)) == "full exit requested"
         )
         remote.external = external_or_target == "external"
+        remote.external_parked = external_or_target == "parked"
         await engine.dispatch_once()
         assert remote.mutations == ["super/orders"]
         for _ in range(3):
             await engine.reconcile_once()
             await engine.dispatch_once()
-        if remote.external:
+        if remote.external or remote.external_parked:
             assert remote.mutations == ["super/orders"] and not engine.live_ready()
         else:
             assert remote.mutations == [
@@ -287,3 +330,25 @@ def test_read_only_and_mismatched_account_cannot_mutate() -> None:
                 await broker.http.aclose()
 
     asyncio.run(run())
+
+
+def test_native_dhan_credentials_never_fall_back_to_shadow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    private = tmp_path / "private"
+    private.mkdir()
+    monkeypatch.setattr("ares.config.ROOT", tmp_path)
+    monkeypatch.setattr("ares.config.PRIVATE", private)
+    monkeypatch.setenv("ARES_DHAN_CLIENT_ID", "9901")
+    monkeypatch.setenv("ARES_DHAN_ACCESS_TOKEN", "shadow-token")
+    assert load_secrets().dhan_id == "9901"
+    assert load_secrets(native=True).dhan_id == ""
+    assert load_secrets(native=True).dhan_token == ""
+
+    (private / ".env.native").write_text(
+        "ARES_DHAN_CLIENT_ID=9902\nARES_DHAN_ACCESS_TOKEN=native-token\n",
+        encoding="utf-8",
+    )
+    assert load_secrets(native=True).dhan_id == "9902"
+    assert load_secrets(native=True).dhan_token == "native-token"
+    assert load_secrets().dhan_token == "shadow-token"

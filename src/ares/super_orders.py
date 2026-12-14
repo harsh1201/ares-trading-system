@@ -109,9 +109,12 @@ class NativeSnapshot:
 class SuperOrderAdapter:
     """Use the v2 API only on an explicitly permitted, account-bound transport."""
 
-    def __init__(self, dhan: Dhan, *, approved_account: str):
+    def __init__(
+        self, dhan: Dhan, *, approved_account: str, intraday_only: bool = False
+    ):
         self.dhan = dhan
         self.approved_account = approved_account
+        self.intraday_only = intraday_only
 
     def require_permission(self) -> None:
         if (
@@ -127,11 +130,39 @@ class SuperOrderAdapter:
         self, body: dict[str, str | int | float], before: Callable[[], bool]
     ) -> str | None:
         self.require_permission()
+        if (
+            body.get("productType") != "INTRADAY"
+            or body.get("exchangeSegment") != "NSE_FNO"
+        ):
+            raise BrokerError("Native Super Orders require NSE F&O INTRADAY")
         result = await self.dhan.request("POST", "super/orders", body, before=before)
         return None if result is ABORTED else order_id(result)
 
+    async def active_parents(self) -> set[str]:
+        rows = await self.dhan.request("GET", "super/orders")
+        try:
+            if not isinstance(rows, list):
+                raise ValueError
+            parents = set()
+            terminal = TERMINAL | {"CLOSED"}
+            for row in rows:
+                if not self.dhan.in_account_scope(row, self.intraday_only):
+                    continue
+                legs = row["legDetails"]
+                if not isinstance(legs, list) or not legs:
+                    raise ValueError
+                if row["orderStatus"] not in terminal or any(
+                    leg["orderStatus"] not in terminal for leg in legs
+                ):
+                    parents.add(order_id(row))
+            return parents
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise BrokerError("Dhan Super Order account snapshot invalid") from None
+
     async def snapshot(self, ticket: Ticket, parent: str | None) -> NativeSnapshot:
         """Recover by original correlation and confirm fills from the trade book."""
+        if ticket.product != "INTRADAY":
+            raise BrokerError("Native Super Order ownership requires INTRADAY")
         ordered = await self.dhan.request("GET", "super/orders")
         try:
             if not isinstance(ordered, list):

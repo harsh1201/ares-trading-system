@@ -1,5 +1,6 @@
-"""Interactive local credential entry for the connected SHADOW services."""
+"""Interactive local credential entry for ARES."""
 
+import argparse
 import asyncio
 import csv
 import json
@@ -124,15 +125,31 @@ def configure_channel(channel: dict) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--native-dhan", action="store_true")
+    args = parser.parse_args()
     logging.basicConfig(level=logging.CRITICAL)
     warnings.simplefilter("error", GetPassWarning)
-    print("ARES connected SHADOW setup. Credentials and codes are hidden as you type.")
+    print("ARES credential setup. Credentials and codes are hidden as you type.")
     print(
         "Enter them here in this local window only. Leave an unavailable credential blank."
     )
     try:
         with exclusive(ROOT / "data/onboarding.lock"):
             protect_private()
+            if args.native_dhan:
+                account = load_settings(native=True).native_live_account
+                token = getpass("Native Dhan access token: ").strip()
+                if not account or not re.fullmatch(
+                    r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token
+                ):
+                    raise ValueError("configured native account and JWT are required")
+                atomic_write(
+                    PRIVATE / ".env.native",
+                    f"ARES_DHAN_CLIENT_ID={account}\nARES_DHAN_ACCESS_TOKEN={token}\n",
+                )
+                print("Native Dhan token saved in the local private profile.")
+                return
             creds = load_secrets()
             try:
                 api_id = getpass(
