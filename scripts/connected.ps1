@@ -15,11 +15,13 @@ $aresStopped = Join-Path $aresData 'connected-stopped.lock'
 $aresSessionState = Join-Path $aresData 'connected-session.json'
 $aresReconciliation = Join-Path $aresData 'connected-reconciliation.json'
 $aresPython = Join-Path $aresRoot '.venv/Scripts/python.exe'
+$aresPythonWindowless = Join-Path $aresRoot '.venv/Scripts/pythonw.exe'
 $aresTask = 'ARES Trading System - Connected SHADOW 2026-12-14'
 $aresMarketTask = 'ARES Trading System - Connected SHADOW Weekday Startup'
 $aresRecoveryTask = 'ARES Trading System - Connected SHADOW Recovery'
 $aresDashboardTask = 'ARES Trading System - Dashboard Recovery'
 $aresDashboardPort = 18741
+$aresShutdownTime = [TimeSpan]::FromMinutes(935)
 $env:PYTHONPATH = Join-Path $aresRoot 'src'
 $env:ARES_CONNECTED_SHADOW = '1'
 $env:ARES_NATIVE_LIVE_DASHBOARD = if ($Native) { '1' } else { '0' }
@@ -44,7 +46,7 @@ function Get-AresProcess($Record) {
 
 function Start-AresProcess([string]$Role, [string]$Arguments) {
     $launch = @{
-        FilePath = $aresPython
+        FilePath = $aresPythonWindowless
         ArgumentList = $Arguments
         WorkingDirectory = $aresRoot
         WindowStyle = 'Hidden'
@@ -81,21 +83,83 @@ function Save-AresRuntime($State) {
     Move-Item -LiteralPath $pending -Destination $aresManifest -Force
 }
 
+function Invoke-AresTool([string]$Executable, [string[]]$Arguments) {
+    $start = [Diagnostics.ProcessStartInfo]::new($Executable)
+    $start.WorkingDirectory = $aresRoot
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $global:LASTEXITCODE = $process.ExitCode
+        $errorText = $stderr.GetAwaiter().GetResult()
+        if ($errorText) { Write-Warning $errorText.TrimEnd() }
+        $stdout.GetAwaiter().GetResult().TrimEnd()
+    } finally { $process.Dispose() }
+}
+
+function New-AresTaskAction([string]$Startup, [string]$Shell, [bool]$UseNative, [bool]$Managed) {
+    $script = Join-Path $PSScriptRoot 'connected-task.py'
+    $arguments = '"' + $script + '" "' + $Shell + '" ' + $Startup
+    if ($UseNative) { $arguments += ' --native' }
+    if ($Managed) { $arguments += ' --session-managed' }
+    New-ScheduledTaskAction -Execute $aresPythonWindowless -Argument $arguments -WorkingDirectory $aresRoot
+}
+
 function Assert-NativeProfile {
-    & $aresPython -c "from ares.config import load_secrets,load_settings; s=load_settings(native=True); c=load_secrets(native=True); raise SystemExit(0 if s.normal_live_verified and s.native_live_account and s.native_live_account == c.dhan_id and c.dhan_token and c.control else 1)"
+    Invoke-AresTool $aresPython @('-c', "from ares.config import load_secrets,load_settings; s=load_settings(native=True); c=load_secrets(native=True); raise SystemExit(0 if s.normal_live_verified and s.native_live_account and s.native_live_account == c.dhan_id and c.dhan_token and c.control else 1)")
     if ($LASTEXITCODE) { throw 'Native ARES profile has no verified account configuration.' }
 }
 
 function Stop-AresCollector($State) {
     $process = Get-AresProcess $State.Collector
     if ($process) {
-        & taskkill.exe /PID $process.Id /T /F
+        Invoke-AresTool (Join-Path $env:SystemRoot 'System32/taskkill.exe') @('/PID', [string]$process.Id, '/T', '/F')
         if ($LASTEXITCODE) { throw 'Could not stop the recorded ARES collector process tree.' }
     }
 }
 
+function Get-AresFlatStamp {
+    # Ignore SQLite SHM bookkeeping. Persistent ledger or account config changes invalidate the proof.
+    $paths = @('ares.sqlite3', 'ares.sqlite3-wal', 'ares-native.sqlite3', 'ares-native.sqlite3-wal',
+        'private/native.toml', 'private/.env.native', '../config/local.toml')
+    $parts = foreach ($name in $paths) {
+        $path = Join-Path $aresData $name
+        if (Test-Path -LiteralPath $path) {
+            $item = Get-Item -LiteralPath $path -Force
+            "$($item.Length)/$($item.LastWriteTimeUtc.Ticks)"
+        } else { '-' }
+    }
+    $parts -join '|'
+}
+
+function Test-AresClosedSessionFlat([string]$Profile, [DateTimeOffset]$Now) {
+    if (-not (Test-Path -LiteralPath $aresSessionState)) { return $false }
+    try {
+        $record = Get-Content -LiteralPath $aresSessionState -Raw | ConvertFrom-Json -DateKind String
+        if ($record.Profile -ne $Profile -or $record.ShadowFlat -ne $true -or $record.NativeFlat -ne $true -or
+            -not $record.FlatStamp -or $record.Phase -notin 'shutdown','recovery') { return $false }
+        $checkedAt = [DateTimeOffset]::Parse($record.CheckedAt)
+        $age = $Now - $checkedAt
+        $todayClose = [DateTimeOffset]::new($Now.Date.Add($aresShutdownTime), $Now.Offset)
+        if ($Now.DayOfWeek -notin 'Saturday','Sunday' -and $Now -ge $todayClose -and $checkedAt -lt $todayClose) {
+            return $false
+        }
+        return ($age.TotalSeconds -ge 0 -and $age.TotalHours -lt 18 -and
+            $record.FlatStamp -eq (Get-AresFlatStamp))
+    } catch {
+        return $false
+    }
+}
+
 function Get-AresSessionState([string]$Profile, [string]$Phase, [DateTimeOffset]$Now) {
-    $payload = & $aresPython -m ares.session $Profile
+    $stamp = Get-AresFlatStamp
+    $payload = Invoke-AresTool $aresPython @('-m', 'ares.session', $Profile)
     if ($LASTEXITCODE) { throw 'ARES session exposure could not be verified.' }
     $snapshot = $payload | ConvertFrom-Json
     if ($snapshot.shadow_flat -isnot [bool] -or $snapshot.native_flat -isnot [bool]) {
@@ -105,6 +169,8 @@ function Get-AresSessionState([string]$Profile, [string]$Phase, [DateTimeOffset]
         Date = $Now.ToString('yyyy-MM-dd')
         CheckedAt = $Now.ToString('o')
         Phase = $Phase
+        Profile = $Profile
+        FlatStamp = if ($snapshot.shadow_flat -and $snapshot.native_flat -and $stamp -eq (Get-AresFlatStamp)) { $stamp }
         ShadowFlat = $snapshot.shadow_flat
         NativeFlat = $snapshot.native_flat
     }
@@ -117,9 +183,7 @@ function Get-AresSessionState([string]$Profile, [string]$Phase, [DateTimeOffset]
 
 if ($Action -eq 'schedule-dashboard') {
     $shell = (Get-Process -Id $PID).Path
-    $script = Join-Path $PSScriptRoot 'connected.ps1'
-    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "' + $script + '" -Action dashboard-start'
-    $taskAction = New-ScheduledTaskAction -Execute $shell -Argument $arguments -WorkingDirectory $aresRoot
+    $taskAction = New-AresTaskAction 'dashboard-start' $shell $false $false
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $triggers = @(
         New-ScheduledTaskTrigger -AtLogOn -User $identity
@@ -134,7 +198,7 @@ if ($Action -eq 'schedule-dashboard') {
 
 if ($Action -in 'schedule','schedule-market','schedule-recovery') {
     if ($Native) {
-        & $aresPython -c "from ares.config import load_settings; raise SystemExit(0 if load_settings(native=True).native_startup_live else 1)"
+        Invoke-AresTool $aresPython @('-c', "from ares.config import load_settings; raise SystemExit(0 if load_settings(native=True).native_startup_live else 1)")
         if ($LASTEXITCODE) { throw 'The ARES native profile has no explicit LIVE startup request.' }
     }
     $recovery = $Action -eq 'schedule-recovery'
@@ -148,7 +212,7 @@ if ($Action -in 'schedule','schedule-market','schedule-recovery') {
         $ist = [TimeSpan]::FromMinutes(330)
         $local = [DateTimeOffset]::UtcNow.ToOffset($ist)
         $next = $local.Date.AddHours(8.5).AddMinutes(1)
-        if ($local.TimeOfDay -ge [TimeSpan]::FromMinutes(935)) {
+        if ($local.TimeOfDay -ge $aresShutdownTime) {
             $next = $next.AddDays(1)
         } elseif ($local.DateTime -ge $next) {
             $next = $local.Date.AddMinutes([Math]::Floor($local.TimeOfDay.TotalMinutes) + 1)
@@ -156,12 +220,8 @@ if ($Action -in 'schedule','schedule-market','schedule-recovery') {
         $at = [DateTimeOffset]::new($next, $ist).LocalDateTime
     }
     $shell = (Get-Process -Id $PID).Path
-    $script = Join-Path $PSScriptRoot 'connected.ps1'
     $startup = if ($recovery) { 'recover' } elseif ($weekdays) { 'market-start' } else { 'monday-start' }
-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script + '" -Action ' + $startup
-    if ($Native) { $arguments += ' -Native' }
-    if ($weekdays -or $recovery) { $arguments += ' -SessionManaged' }
-    $taskAction = New-ScheduledTaskAction -Execute $shell -Argument $arguments -WorkingDirectory $aresRoot
+    $taskAction = New-AresTaskAction $startup $shell ([bool]$Native) ($weekdays -or $recovery)
     $trigger = if ($recovery) {
         New-ScheduledTaskTrigger -Once -At $at -RepetitionInterval ([TimeSpan]::FromMinutes(1))
     } elseif ($weekdays) {
@@ -187,7 +247,17 @@ if ($Action -in 'schedule','schedule-market','schedule-recovery') {
     return
 }
 
-$lock = [IO.File]::Open((Join-Path $aresData 'connected-launcher.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+$lockPath = Join-Path $aresData 'connected-launcher.lock'
+$deadline = [DateTime]::UtcNow.AddSeconds(15)
+while ($true) {
+    try {
+        $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+        break
+    } catch [IO.IOException] {
+        if ([DateTime]::UtcNow -ge $deadline) { throw }
+        Start-Sleep -Milliseconds 200
+    }
+}
 try {
     $state = if (Test-Path -LiteralPath $aresManifest) {
         Get-Content -LiteralPath $aresManifest -Raw | ConvertFrom-Json -AsHashtable
@@ -208,7 +278,7 @@ try {
         $weekday = $now.DayOfWeek -notin 'Saturday','Sunday'
         $inWindow = $weekday -and
             $now.TimeOfDay -ge [TimeSpan]::FromHours(8.5) -and
-            $now.TimeOfDay -lt [TimeSpan]::FromMinutes(935)
+            $now.TimeOfDay -lt $aresShutdownTime
         $running = Get-AresProcess $state.Collector
         if ($Native -and $currentProfile -ne 'native' -and -not $inWindow) { return }
         if ($inWindow -and $now.TimeOfDay -ge [TimeSpan]::FromMinutes(930)) {
@@ -221,7 +291,8 @@ try {
         }
         if (-not $inWindow) {
             if (-not ($running -or $Native)) { return }
-            if (-not $weekday -or $now.TimeOfDay -ge [TimeSpan]::FromMinutes(935)) {
+            if (-not $running -and (Test-AresClosedSessionFlat $profile $now)) { return }
+            if (-not $weekday -or $now.TimeOfDay -ge $aresShutdownTime) {
                 if (Get-AresSessionState $profile 'shutdown' $now) {
                     Stop-AresCollector $state
                     'ARES collector stopped after confirming both ledgers flat.'
@@ -238,7 +309,7 @@ try {
         Push-Location $aresRoot
         try {
             $masterLog = if ($Action -eq 'market-start') { 'market-master.log' } else { 'monday-master.log' }
-            & $aresPython -m ares.master > (Join-Path $aresLog $masterLog) 2>&1
+            Invoke-AresTool $aresPython @("-m", "ares.master") *> (Join-Path $aresLog $masterLog)
             if ($LASTEXITCODE) { Write-Warning 'Dhan master refresh failed; using the last verified file if available.' }
         }
         finally { Pop-Location }
@@ -248,7 +319,7 @@ try {
     }
     if ($Action -in 'start','recover','monday-start','market-start' -and -not (Test-Path -LiteralPath $aresStopped)) {
         if ($Native -and $currentProfile -ne 'native') {
-            $preflight = & $aresPython -m ares.native_preflight
+            $preflight = Invoke-AresTool $aresPython @("-m", "ares.native_preflight")
             $passed = $LASTEXITCODE -eq 0
             $preflight | Set-Content -LiteralPath (Join-Path $aresLog 'native-startup-preflight.log') -Encoding utf8
             if (-not $passed) {
