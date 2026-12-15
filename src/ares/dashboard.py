@@ -77,6 +77,13 @@ def fresh(value: str | None, now: datetime, seconds: float) -> bool:
     return parsed is not None and 0 <= (now - parsed).total_seconds() <= seconds
 
 
+def collector_online(status: dict[str, str], now: datetime) -> bool:
+    return fresh(status.get("heartbeat"), now, 5) and status.get("runtime") in {
+        "running",
+        "fixture replay",
+    }
+
+
 def clock(value: str | None, pattern: str = "%d %b %H:%M:%S") -> str:
     parsed = timestamp(value)
     return parsed.astimezone(IST).strftime(pattern) if parsed else "—"
@@ -1586,31 +1593,46 @@ def analytics(
 
 
 @st.fragment(run_every=timedelta(seconds=2))
-def native_execution_details(
-    db: sqlite3.Connection, marks: dict[str, float], broker_fresh: bool
-) -> None:
-    if "parity" not in {row[1] for row in db.execute("PRAGMA table_info(trades)")}:
-        return
-    rows = read(
-        db,
-        """
-        SELECT t.*, s.quantity AS stop_quantity, s.trigger_price AS stop_trigger,
-            s.price AS stop_price, s.pending_quantity, s.pending_price, s.pending_trigger,
-            s.status AS stop_status, s.broker_status AS stop_broker_status, s.cancel_sent,
-            coalesce((SELECT sum(f.quantity) FROM fills f WHERE f.order_id=s.id),0) AS stop_filled,
-            r.status AS regular_status,
-            coalesce((SELECT sum(f.quantity) FROM fills f JOIN orders o ON o.id=f.order_id
-                      WHERE o.trade=t.id AND o.t1_tranche=1),0) AS t1_filled
-        FROM ownership t
-        LEFT JOIN orders s ON s.trade=t.id AND s.trigger_price IS NOT NULL
-            AND s.status IN ('PREPARED','SENDING','OPEN','UNCERTAIN')
-        LEFT JOIN orders r ON r.trade=t.id AND r.trigger_price IS NULL
-            AND r.status IN ('PREPARED','SENDING','OPEN','UNCERTAIN')
-        WHERE t.parity=1 AND (t.remaining<>0 OR s.id IS NOT NULL OR r.id IS NOT NULL)
-        ORDER BY t.opened_at""",
-    )
-    if not rows:
-        return
+def native_execution_details(path: Path, quote_age: float) -> None:
+    # Each fragment rerun owns its connection and reads a fresh snapshot.
+    now = datetime.now(UTC)
+    with closing(connect_db(path, read_only=True)) as db:
+        db.execute("BEGIN")
+        if "parity" not in {row[1] for row in db.execute("PRAGMA table_info(trades)")}:
+            return
+        rows = read(
+            db,
+            """
+            SELECT t.*, s.quantity AS stop_quantity, s.trigger_price AS stop_trigger,
+                s.price AS stop_price, s.pending_quantity, s.pending_price, s.pending_trigger,
+                s.status AS stop_status, s.broker_status AS stop_broker_status, s.cancel_sent,
+                coalesce((SELECT sum(f.quantity) FROM fills f WHERE f.order_id=s.id),0) AS stop_filled,
+                r.status AS regular_status,
+                coalesce((SELECT sum(f.quantity) FROM fills f JOIN orders o ON o.id=f.order_id
+                          WHERE o.trade=t.id AND o.t1_tranche=1),0) AS t1_filled
+            FROM ownership t
+            LEFT JOIN orders s ON s.trade=t.id AND s.trigger_price IS NOT NULL
+                AND s.status IN ('PREPARED','SENDING','OPEN','UNCERTAIN')
+            LEFT JOIN orders r ON r.trade=t.id AND r.trigger_price IS NULL
+                AND r.status IN ('PREPARED','SENDING','OPEN','UNCERTAIN')
+            WHERE t.parity=1 AND (t.remaining<>0 OR s.id IS NOT NULL OR r.id IS NOT NULL)
+            ORDER BY t.opened_at""",
+        )
+        if not rows:
+            return
+        status = dict(
+            db.execute(
+                """SELECT key,value FROM status
+                   WHERE key IN ('heartbeat','runtime','reconciliation','reconciliation_verified_at')"""
+            )
+        )
+        online = collector_online(status, now)
+        broker_fresh = (
+            online
+            and status.get("reconciliation") == "verified"
+            and fresh(status.get("reconciliation_verified_at"), now, 8)
+        )
+        marks = fresh_marks(db, now, quote_age, online)
     with st.expander("TALOS execution", expanded=True):
         details = []
         for row in rows:
@@ -1770,10 +1792,7 @@ def monitor() -> None:
             db.execute("SELECT key,value FROM status WHERE key!='dhan_account'")
         )
         mode = status.get("mode", "—")
-        online = fresh(status.get("heartbeat"), now, 5) and status.get("runtime") in {
-            "running",
-            "fixture replay",
-        }
+        online = collector_online(status, now)
         window = session_window(now)
         running_policy = (
             (settings.live if mode == "LIVE" else settings.shadow)
@@ -2003,13 +2022,7 @@ def monitor() -> None:
                 )
                 if recovery := status.get("talos_session_recovery"):
                     st.error(recovery)
-                native_execution_details(
-                    db,
-                    marks,
-                    online
-                    and status.get("reconciliation") == "verified"
-                    and fresh(status.get("reconciliation_verified_at"), now, 8),
-                )
+                native_execution_details(path, quote_age)
             if native_view and status.get("native_protection", "").startswith(
                 "Native exit requested"
             ):

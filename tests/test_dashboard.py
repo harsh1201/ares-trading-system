@@ -1,9 +1,11 @@
 """Render the dashboard with a real fixture ledger through Streamlit AppTest."""
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, time, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 import streamlit as st
@@ -113,6 +115,23 @@ def test_talos_dashboard_confirmed_and_pending(tmp_path: Path, monkeypatch) -> N
             "get_option",
             lambda key: "127.0.0.1" if key == "server.address" else options(key),
         )
+        rerun = None
+        fragment = st.fragment
+
+        def capture_fragment(*, run_every):
+            def decorate(fn):
+                wrapped = fragment(run_every=run_every)(fn)
+
+                def invoke(*args, **kwargs):
+                    nonlocal rerun
+                    rerun = partial(fn, *args, **kwargs)
+                    return wrapped(*args, **kwargs)
+
+                return invoke
+
+            return decorate
+
+        monkeypatch.setattr(st, "fragment", capture_fragment)
         app = AppTest.from_file(str(script)).run(timeout=15)
         assert not app.exception and app.number_input[0].disabled
         body = " ".join(item.proto.body for item in app.get("html"))
@@ -123,11 +142,28 @@ def test_talos_dashboard_confirmed_and_pending(tmp_path: Path, monkeypatch) -> N
             ledger.write(
                 "UPDATE orders SET pending_quantity=65,pending_trigger='128',pending_price='126' WHERE trigger_price IS NOT NULL"
             )
-        app.run()
-        body = " ".join(item.proto.body for item in app.get("html"))
+        # Run the same fragment arguments after its originating AppTest script
+        # thread has exited, as a later fragment-only rerun can do.
+        output: list[str] = []
+        monkeypatch.setattr(st, "expander", lambda *args, **kwargs: nullcontext())
+        monkeypatch.setattr(st, "html", output.append)
+        assert rerun is not None
+        rerun()
+        body = " ".join(output)
         assert (
             "PUT uncertain · 65 @ 128 / 126" in body and "T2 / T1 floor pending" in body
         )
+        ledger.status("heartbeat", utc())
+        ledger.status("reconciliation_verified_at", "2000-01-01T00:00:00+00:00")
+        with ledger.db:
+            ledger.write(
+                "UPDATE orders SET pending_quantity=NULL,pending_price=NULL,pending_trigger=NULL "
+                "WHERE trigger_price IS NOT NULL"
+            )
+        output.clear()
+        rerun()
+        body = " ".join(output)
+        assert "BE unconfirmed" in body and "T2 / T1 floor pending" in body
     finally:
         ledger.db.close()
 
