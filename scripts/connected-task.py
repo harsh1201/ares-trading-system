@@ -24,6 +24,14 @@ def main() -> int:
         command.append("-Native")
     if args.session_managed:
         command.append("-SessionManaged")
+    marker = None
+    if args.action in {"market-start", "monday-start"}:
+        marker = script.parent.parent / "logs" / "scheduled-startup-state.log"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text(
+            f"{datetime.now().astimezone().isoformat()} {args.action} started\n",
+            encoding="utf-8",
+        )
     try:
         result = subprocess.run(
             command,
@@ -37,6 +45,11 @@ def main() -> int:
         code, output = result.returncode, result.stdout.decode(errors="replace")
     except OSError as exc:
         code, output = 1, f"Unable to start ARES PowerShell ({exc.winerror})."
+    if marker:
+        with marker.open("a", encoding="utf-8") as evidence:
+            evidence.write(
+                f"{datetime.now().astimezone().isoformat()} {args.action} returned {code}\n"
+            )
     if code:
         log = script.parent.parent / "logs" / f"scheduled-{args.action}.err.log"
         log.parent.mkdir(exist_ok=True)

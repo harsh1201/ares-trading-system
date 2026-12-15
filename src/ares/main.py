@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from decimal import InvalidOperation
 from pathlib import Path
+from time import perf_counter_ns
 
 from ares.broker import BrokerError, Dhan
 from ares.config import PRIVATE, ROOT, load_secrets, load_settings
@@ -21,7 +22,7 @@ from ares.instruments import Instruments
 from ares.ledger import ACTIVE, Ledger, connect_db, utc
 from ares.market_data import Quotes
 from ares.market_stream import market_stream
-from ares.models import IST
+from ares.models import IST, elapsed_ms
 from ares.replay import benchmark, demo_engine, replay_demo, seed_quote
 from ares.runtime_log import configure, lifecycle, runtime_identity
 from ares.super_orders import SuperOrderAdapter
@@ -69,7 +70,23 @@ async def dispatcher(engine: Engine) -> None:
 async def reconcile(engine: Engine) -> None:
     while True:
         engine.reconcile_wakeup.clear()
-        await engine.reconcile_once()
+        started_at = utc() if engine.native else None
+        started_ns = perf_counter_ns()
+        completed = False
+        try:
+            await engine.reconcile_once()
+            completed = True
+        finally:
+            if started_at is not None:
+                lifecycle(
+                    "reconciliation_cycle",
+                    reconciliation_started_at=started_at,
+                    duration_ms=elapsed_ms(started_ns, perf_counter_ns()),
+                    completed=completed,
+                    status=engine.ledger.setting("reconciliation")
+                    if completed
+                    else None,
+                )
         try:
             await asyncio.wait_for(
                 engine.reconcile_wakeup.wait(), engine.settings.reconcile_interval
@@ -97,9 +114,25 @@ async def controls(engine: Engine, demo: bool, connected: bool = False) -> None:
     next_purge = 0.0
     next_market = 0.0
     market_version = -1
+    last_blocker = None
+    blocker_since = 0
     while True:
         db = engine.ledger
         engine.control()
+        blocker = engine.live_entry_block()
+        if engine.native and blocker != last_blocker:
+            observed_ns = perf_counter_ns()
+            lifecycle(
+                "live_readiness_transition",
+                blocker=blocker,
+                previous_blocker=last_blocker,
+                previous_duration_ms=elapsed_ms(blocker_since, observed_ns)
+                if blocker_since
+                else None,
+                mode=engine.mode,
+                paused=engine.paused,
+            )
+            last_blocker, blocker_since = blocker, observed_ns
         with db.db:
             engine.ledger.write(
                 "INSERT INTO status VALUES ('heartbeat',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -107,7 +140,11 @@ async def controls(engine: Engine, demo: bool, connected: bool = False) -> None:
             )
             engine.ledger.write(
                 "INSERT INTO status VALUES ('live_ready',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                ("yes" if engine.live_ready() else "blocked",),
+                ("blocked" if blocker else "yes",),
+            )
+            db.write(
+                "INSERT INTO status VALUES ('live_blocker',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (blocker,),
             )
         if demo:
             seed_quote(engine)
@@ -301,7 +338,12 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
             instruments = Instruments([])
             master_status = f"unavailable ({type(exc).__name__})"
         if native_live:
-            broker = Dhan(secrets.dhan_id, secrets.dhan_token, settings.order_rps)
+            broker = Dhan(
+                secrets.dhan_id,
+                secrets.dhan_token,
+                settings.order_rps,
+                account_read_rps=4,
+            )
             try:
                 await broker.verify_profile()
             except BrokerError:

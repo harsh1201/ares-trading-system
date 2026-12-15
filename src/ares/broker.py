@@ -45,13 +45,18 @@ class Dhan:
         *,
         read_only: bool = False,
         account_read: bool = False,
+        account_read_rps: float | None = None,
     ):
         self.client_id = client_id
         self.token = token
         self.read_only = read_only
         self.account_read = account_read
         self.interval = 1 / order_rps
+        self.account_interval = (
+            1 / account_read_rps if account_read_rps else self.interval
+        )
         self.next_request = 0.0
+        self.next_account_read = 0.0
         self.http = httpx.AsyncClient(
             base_url="https://api.dhan.co/v2/",
             headers={"access-token": token, "client-id": client_id},
@@ -89,9 +94,15 @@ class Dhan:
             )
         if not quote:
             loop = asyncio.get_running_loop()
-            while (delay := self.next_request - loop.time()) > 0:
-                await asyncio.sleep(delay)
-            self.next_request = loop.time() + self.interval
+            if method == "GET" and path in {"positions", "orders", "super/orders"}:
+                while (delay := self.next_account_read - loop.time()) > 0:
+                    await asyncio.sleep(delay)
+                # Read-only scope checks have their own conservative request budget.
+                self.next_account_read = loop.time() + self.account_interval
+            else:
+                while (delay := self.next_request - loop.time()) > 0:
+                    await asyncio.sleep(delay)
+                self.next_request = loop.time() + self.interval
         if before and not before():
             return ABORTED
         try:
@@ -157,6 +168,14 @@ class Dhan:
                         or Decimal(str(data["price"])) != ticket.price
                     )
                 )
+                or (
+                    ticket.day_exit
+                    and (
+                        data.get("orderType") != "LIMIT"
+                        or data.get("validity") != "DAY"
+                        or Decimal(str(data.get("price"))) != ticket.price
+                    )
+                )
                 or status not in TERMINAL | PENDING
             ):
                 raise ValueError
@@ -217,8 +236,10 @@ class Dhan:
                 "Dhan order or fills failed ownership validation"
             ) from None
 
-    async def cancel(self, broker_id: str) -> None:
-        await self.request("DELETE", f"orders/{broker_id}", empty=True)
+    async def cancel(
+        self, broker_id: str, *, before: Callable[[], bool] | None = None
+    ) -> None:
+        await self.request("DELETE", f"orders/{broker_id}", empty=True, before=before)
 
     def in_account_scope(self, row: dict[str, Any], intraday_only: bool) -> bool:
         if str(row.get("dhanClientId", self.client_id)) != self.client_id:

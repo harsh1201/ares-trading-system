@@ -6,6 +6,7 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from ares import config
@@ -54,13 +55,34 @@ def test_dashboard_render_and_pause(tmp_path: Path, monkeypatch) -> None:
         assert not any(item.label == "Apply mode request" for item in app.button)
         pause = next(item for item in app.button if item.label == "Pause entries")
         assert pause.disabled
-        app.text_input[0].set_value("fixture-control").run()
+        assert app.number_input[0].disabled
+
+        config_option = st.get_option
+        monkeypatch.setattr(
+            st,
+            "get_option",
+            lambda key: "127.0.0.1" if key == "server.address" else config_option(key),
+        )
+        app.run()
         pause = next(item for item in app.button if item.label == "Pause entries")
         assert not pause.disabled
+        assert next(
+            item for item in app.radio if item.label == "New-entry mode"
+        ).disabled
+        assert next(
+            item for item in app.button if item.label == "Request emergency exit"
+        ).disabled
         pause.click().run()
         assert not app.exception
         engine.control()
         assert engine.paused
+        app.run()
+        resume = next(item for item in app.button if item.label == "Resume entries")
+        assert not resume.disabled
+        resume.click().run()
+        assert not app.exception
+        engine.control()
+        assert not engine.paused
     finally:
         engine.ledger.db.close()
 
@@ -198,8 +220,15 @@ def test_account_mode_pending_entry_and_exit_evidence(
             and "1 unsupported / parser failures" in captions
         )
         assert app.number_input[0].disabled
-        app.text_input[0].set_value("fixture-control").run()
+        config_option = st.get_option
+        monkeypatch.setattr(
+            st,
+            "get_option",
+            lambda key: "127.0.0.1" if key == "server.address" else config_option(key),
+        )
+        app.run()
         assert not app.number_input[0].disabled
+        assert not app.text_input[0].value
         app.number_input[0].set_value(2).run()
         lot_request = db.one("SELECT * FROM commands WHERE action='lots:SHADOW:2'")
         assert lot_request and lot_request["result"] is None
@@ -207,7 +236,7 @@ def test_account_mode_pending_entry_and_exit_evidence(
             lot_request["id"],
             lot_request["action"],
             lot_request["created"],
-            "fixture-control",
+            "",
         )
         assert app.number_input[0].value == 2
         assert "Confirmed: 1 lot" in " ".join(item.value for item in app.caption)

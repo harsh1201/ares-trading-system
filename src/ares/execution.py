@@ -7,7 +7,7 @@ import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from datetime import time as clock_time
-from decimal import ROUND_CEILING, Decimal, DecimalException
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, DecimalException
 from time import perf_counter_ns, time
 
 from ares.broker import TERMINAL, BrokerError, LiveBroker, Shadow
@@ -52,6 +52,11 @@ ENTRY_LIMIT_AT_TARGET = "entry limit reaches or exceeds option T1"
 CANCEL_RETRY_SECONDS = 10
 MAX_CANCEL_ATTEMPTS = 3
 MAX_EXIT_RETRIES = 2
+URGENT_EXIT_WORKING_SECONDS = 3
+URGENT_EXIT_MAX_SLIPPAGE_TICKS = 4
+URGENT_EXIT_FLOOR = "urgent exit bid below the bounded limit"
+URGENT_EXIT_NO_BOOK = "urgent exit book unavailable after stop cancellation"
+T2_BOOK_LOST = "T2 book lost before target dispatch"
 MAX_T1_ATTEMPTS = 3
 NATIVE_EXIT_BLOCKED = (
     "Native exit requested. Protected early exit is not verified. "
@@ -537,7 +542,7 @@ class Engine:
         ):
             return "update precedes entry", key
         if event.kind == Kind.EXIT:
-            if row["close_all"] and not row["exit_block"]:
+            if row["close_all"] and row["exit_trigger"] != "option T2":
                 return "full exit already requested", key
             self.request_close(key, "telegram")
             return "full exit requested", key
@@ -608,8 +613,9 @@ class Engine:
         remaining = db.trade(key)["remaining"]
         db.write(
             "UPDATE trades SET close_all=1,exit_block=0,exit_retry_at=NULL,exit_retries=0,state='EXIT',note='', "
-            "exit_trigger=COALESCE(exit_trigger,?) WHERE id=?",
-            (trigger, key),
+            "exit_trigger=CASE WHEN exit_trigger='option T2' AND ?<>'option T2' THEN ? "
+            "ELSE COALESCE(exit_trigger,?) END WHERE id=?",
+            (trigger, trigger, trigger, key),
         )
         row = db.one(
             """SELECT id FROM orders WHERE trade=? AND status='PREPARED'
@@ -721,7 +727,8 @@ class Engine:
         live = self.settings.live
         if self.native and live and live.square_off and local.time() >= live.square_off:
             for row in db.all(
-                f"SELECT id FROM trades WHERE mode='LIVE' AND option_sl IS NOT NULL AND state IN {ACTIVE} AND close_all=0 AND day=?",
+                f"SELECT id FROM trades WHERE mode='LIVE' AND option_sl IS NOT NULL AND state IN {ACTIVE} "
+                "AND (close_all=0 OR exit_trigger='option T2') AND day=?",
                 (local.date().isoformat(),),
             ):
                 with db.db:
@@ -783,6 +790,11 @@ class Engine:
             return "Dhan order access or source IP is not verified"
         if not self.telegram_ready:
             return "Telegram subscription is not ready"
+        if not self.settings.sources or any(
+            not self.settings.trusted_senders.get(source)
+            for source in self.settings.sources
+        ):
+            return "LIVE Telegram source is missing a verified sender allowlist"
         if not self.live_configured(now):
             return "LIVE authorization, account scope, or instrument prerequisites unavailable"
         if not self.account_fresh():
@@ -852,17 +864,20 @@ class Engine:
             result = "applied"
             if not 0 <= time() - created <= 15:
                 result = "expired"
-            elif (
-                action in {"live", "shadow", "resume", "emergency"}
-                or action.startswith("lots:")
-            ) and not verified:
+            elif action in {"live", "shadow", "emergency"} and not verified:
                 result = "invalid control authorization"
             elif action.startswith("lots:"):
                 with db.db:
                     result = self.apply_lot_request(action)
                     db.write("UPDATE commands SET result=? WHERE id=?", (result, key))
                 continue
-            elif action == "live" and not self.live_ready():
+            elif (
+                action == "live"
+                or (
+                    action == "resume"
+                    and (self.mode == Mode.LIVE or self.startup_live_pending)
+                )
+            ) and not self.live_ready():
                 result = "LIVE readiness blocked"
             elif action in {"shadow", "live"}:
                 self.mode = Mode(action.upper())
@@ -1069,7 +1084,28 @@ class Engine:
             or quote.bid_qty <= 0
         ):
             return None, "T1 book lost before tranche dispatch"
+        t2 = (
+            trade["normal_order"]
+            and side == Side.SELL
+            and trigger is None
+            and trade["exit_trigger"] == "option T2"
+        )
+        urgent = (
+            trade["normal_order"]
+            and side == Side.SELL
+            and trigger is None
+            and trade["close_all"]
+            and not t2
+        )
+        if t2 and (quote is None or quote.bid < Decimal(trade["option_t2"])):
+            return None, T2_BOOK_LOST
         if quote is None:
+            if (
+                urgent
+                and (now - datetime.fromisoformat(order["created_at"])).total_seconds()
+                >= URGENT_EXIT_WORKING_SECONDS
+            ):
+                return None, URGENT_EXIT_NO_BOOK
             return None, "awaiting fresh executable quote"
         managed_buy = (
             side == Side.BUY
@@ -1145,6 +1181,18 @@ class Engine:
             return None, "executable limit invalid: unsupported price arithmetic"
         if order["t1_tranche"]:
             price = max(price, Decimal(trade["option_t1"]))
+        if t2:
+            price = max(price, Decimal(trade["option_t2"]))
+        if urgent:
+            bid_ticks = (quote.bid / contract.tick).to_integral_value(
+                rounding=ROUND_FLOOR
+            )
+            floor = (
+                Decimal(trade["exit_floor"]) if trade["exit_floor"] else contract.tick
+            )
+            price = max(floor, (bid_ticks - 1) * contract.tick)
+            if price > quote.bid:
+                return None, URGENT_EXIT_FLOOR
         if managed_buy and price >= Decimal(trade["option_t1"]):
             return None, ENTRY_LIMIT_AT_TARGET
         if (
@@ -1160,7 +1208,8 @@ class Engine:
             order["quantity"],
             price,
             trade["product"],
-            ioc=bool(trade["normal_order"] and side == Side.SELL),
+            ioc=bool(trade["normal_order"] and side == Side.SELL and not urgent),
+            day_exit=bool(urgent),
         ), ""
 
     def mark_dispatch(self, order: sqlite3.Row, ticket: Ticket) -> bool:
@@ -1181,11 +1230,26 @@ class Engine:
             for item in db.active()
         ):
             return False
+        day_exit = ticket.day_exit
         with db.db:
             db.write(
-                "UPDATE orders SET status='SENDING',price=?,note='' WHERE id=?",
-                (str(ticket.price), ticket.correlation),
+                "UPDATE orders SET status='SENDING',price=?,note='',sent_at=?,day_exit=? WHERE id=?",
+                (
+                    str(ticket.price),
+                    datetime.now(UTC).isoformat(),
+                    day_exit,
+                    ticket.correlation,
+                ),
             )
+            if day_exit:
+                tick = self.instruments.by_id[ticket.security_id].tick
+                floor = max(
+                    tick, ticket.price - (URGENT_EXIT_MAX_SLIPPAGE_TICKS - 1) * tick
+                )
+                db.write(
+                    "UPDATE trades SET exit_floor=COALESCE(exit_floor,?) WHERE id=?",
+                    (str(floor), order["trade"]),
+                )
         sent = perf_counter_ns()
         key = ticket.correlation
         self.sent[key] = sent
@@ -1198,6 +1262,19 @@ class Engine:
             quantity=ticket.quantity,
             limit=ticket.price,
             trigger=ticket.trigger,
+            security=ticket.security_id,
+            validity="IOC" if ticket.ioc else "DAY",
+            quote_age_ms=elapsed_ms(book.received_ns, sent)
+            if (book := self.quotes.get(ticket.security_id))
+            else None,
+            bid_depth=book.bid_qty if book else None,
+            ask_depth=book.ask_qty if book else None,
+            observed_ns=sent,
+            admission_to_dispatch_ms=(
+                elapsed_ms(self.intents[key], sent)
+                if ticket.side == Side.BUY and key in self.intents
+                else None
+            ),
         )
         return True
 
@@ -1426,7 +1503,9 @@ class Engine:
                         )
             if order["trigger_price"] is not None and total:
                 db.write(
-                    "UPDATE trades SET exit_trigger=COALESCE(exit_trigger,'option SL') WHERE id=?",
+                    """UPDATE trades SET exit_trigger=CASE
+                       WHEN (SELECT remaining FROM ownership WHERE id=trades.id)=0 THEN 'option SL'
+                       ELSE COALESCE(exit_trigger,'option SL') END WHERE id=?""",
                     (trade,),
                 )
             if (
@@ -1496,7 +1575,8 @@ class Engine:
                         mode,
                         elapsed_ms(self.receipts[key], now),
                     )
-            if db.trade(trade)["state"] == "CLOSED" and trade in self.exit_receipts:
+            owned = db.trade(trade)
+            if owned["state"] == "CLOSED" and trade in self.exit_receipts:
                 db.latency(
                     "exit_to_flat_observed",
                     mode,
@@ -1510,6 +1590,12 @@ class Engine:
                 order=snapshot.order_id,
                 trade=trade,
                 status=snapshot.status,
+                side=order["side"],
+                quantity=order["quantity"],
+                trigger=order["trigger_price"],
+                t1_tranche=bool(order["t1_tranche"]),
+                residual=owned["remaining"],
+                observed_ns=now,
                 fills=[
                     {"id": fill.id, "units": fill.quantity, "price": fill.price}
                     for fill in snapshot.fills
@@ -1567,12 +1653,25 @@ class Engine:
         with db.db:
             rows = db.all(
                 """SELECT * FROM ownership WHERE normal_order=1 AND day=? AND close_all=1
-                   AND exit_block=1 AND remaining>0 AND exit_retry_at<=?""",
+                   AND exit_block=1 AND remaining>0 AND exit_retry_at<=?
+                   AND EXISTS (SELECT 1 FROM orders o WHERE o.trade=ownership.id
+                      AND o.status='OPEN' AND o.broker_status='PENDING'
+                      AND o.trigger_price=COALESCE(ownership.runner_stop,ownership.option_sl)
+                      AND o.cancel_sent=0 AND o.quantity=ownership.remaining)""",
                 (now.date().isoformat(), now.astimezone(UTC).isoformat()),
             )
             for row in rows:
                 quote = self.quotes.get(row["security"])
-                if quote is not None and quote.bid_qty > 0:
+                floor = (
+                    row["option_t2"]
+                    if row["exit_trigger"] == "option T2"
+                    else row["exit_floor"]
+                )
+                if (
+                    quote is not None
+                    and quote.bid_qty > 0
+                    and (floor is None or quote.bid >= Decimal(floor))
+                ):
                     db.write(
                         """UPDATE trades SET exit_block=0,exit_retry_at=NULL,
                            exit_retries=exit_retries+1,note='retrying reconciled exit residual' WHERE id=?""",
@@ -1590,15 +1689,38 @@ class Engine:
                 continue
             ticket, reason = self.gate(order)
             if ticket is None:
+                retired = reason.startswith("entry retired:") or reason in {
+                    "stop breached before protection was sent",
+                    OUTSIDE_ENTRY_BRACKET,
+                    ENTRY_LIMIT_AT_TARGET,
+                    "invalid native stop price",
+                    "closure superseded unsent protection",
+                    "T1 book lost before tranche dispatch",
+                    T2_BOOK_LOST,
+                    URGENT_EXIT_FLOOR,
+                    URGENT_EXIT_NO_BOOK,
+                }
+                if (
+                    self.native
+                    and order["mode"] == Mode.LIVE
+                    and order["side"] == Side.BUY
+                    and (retired or reason != order["note"])
+                ):
+                    intent_ns = self.intents.get(order["id"])
+                    now = perf_counter_ns()
+                    lifecycle(
+                        "entry_dispatch_wait",
+                        correlation=order["id"],
+                        trade=order["trade"],
+                        blocker=reason,
+                        retired=retired,
+                        observed_ns=now,
+                        admission_to_observation_ms=elapsed_ms(intent_ns, now)
+                        if intent_ns is not None
+                        else None,
+                    )
                 with db.db:
-                    if reason.startswith("entry retired:") or reason in {
-                        "stop breached before protection was sent",
-                        OUTSIDE_ENTRY_BRACKET,
-                        ENTRY_LIMIT_AT_TARGET,
-                        "invalid native stop price",
-                        "closure superseded unsent protection",
-                        "T1 book lost before tranche dispatch",
-                    }:
+                    if retired:
                         db.write(
                             "UPDATE orders SET status='SKIPPED',note=? WHERE id=?",
                             (reason, order["id"]),
@@ -1612,6 +1734,21 @@ class Engine:
                                 (reason, order["trade"]),
                             )
                             self.exit_receipts.pop(order["trade"], None)
+                            self.wakeup.set()
+                        if reason == T2_BOOK_LOST:
+                            db.write(
+                                "UPDATE trades SET close_all=0,exit_trigger=NULL WHERE id=? AND exit_trigger='option T2'",
+                                (order["trade"],),
+                            )
+                        if reason in {URGENT_EXIT_FLOOR, URGENT_EXIT_NO_BOOK}:
+                            db.write(
+                                "UPDATE trades SET exit_block=1,exit_retry_at=NULL,note=? WHERE id=?",
+                                (
+                                    reason
+                                    + "; restoring protection for operator review",
+                                    order["trade"],
+                                ),
+                            )
                             self.wakeup.set()
                         db.finalize(order["trade"])
                         self.forget(order["id"])
@@ -1897,7 +2034,9 @@ class Engine:
                     order["normal_order"]
                     and order["side"] == Side.SELL
                     and not order["trigger_price"]
+                    and not order["day_exit"]
                 ),
+                bool(order["day_exit"]),
             )
             try:
                 snapshot = await self.broker.snapshot(ticket, order["broker_id"])
@@ -1935,6 +2074,14 @@ class Engine:
                                         and local.time() >= policy.entry_cutoff
                                     )
                                 )
+                            )
+                            or (
+                                order["day_exit"]
+                                and order["sent_at"]
+                                and (
+                                    local - datetime.fromisoformat(order["sent_at"])
+                                ).total_seconds()
+                                >= URGENT_EXIT_WORKING_SECONDS
                             )
                             or (
                                 ticket.trigger is not None
@@ -2050,41 +2197,61 @@ class Engine:
                 and self.native_order_access
             ):
                 ticket, remote = normal_cancels[0]
-                quote = self.quotes.get(ticket.security_id)
-                owned = db.one(
-                    "SELECT trade FROM orders WHERE id=?", (ticket.correlation,)
-                )
-                trade = db.trade(owned["trade"]) if owned else None
-                if ticket.trigger is None or (
-                    quote is not None
-                    and quote.bid_qty > 0
-                    and trade is not None
-                    and (trade["close_all"] or quote.bid >= Decimal(trade["option_t1"]))
-                ):
+                assert self.native
+
+                def before_cancel_normal() -> bool:
+                    if ticket.trigger is not None:
+                        quote = self.quotes.get(ticket.security_id)
+                        owned = db.one(
+                            "SELECT trade FROM orders WHERE id=?", (ticket.correlation,)
+                        )
+                        if not owned or not quote or quote.bid_qty <= 0:
+                            return False
+                        if quote.bid <= ticket.trigger:
+                            with db.db:
+                                db.write(
+                                    "UPDATE trades SET note='bid through active stop; waiting for broker stop evidence' WHERE id=?",
+                                    (owned["trade"],),
+                                )
+                            return False
+                        trade = db.trade(owned["trade"])
+                        floor = (
+                            trade["option_t2"]
+                            if trade["exit_trigger"] == "option T2"
+                            else trade["exit_floor"]
+                            if trade["close_all"]
+                            else trade["option_t1"]
+                        )
+                        if trade["exit_block"] or (
+                            floor is not None and quote.bid < Decimal(floor)
+                        ):
+                            return False
                     with db.db:
                         db.write(
                             """UPDATE orders SET cancel_sent=cancel_sent+1,cancel_requested_at=?
                                WHERE id=?""",
                             (datetime.now(UTC).isoformat(), ticket.correlation),
                         )
-                    self.ready_ns = 0
                     lifecycle(
                         "cancel_requested", correlation=ticket.correlation, order=remote
                     )
-                    try:
-                        await self.broker.cancel(remote)
-                    except BrokerError as exc:
-                        lifecycle(
-                            "cancel_uncertain",
-                            logging.WARNING,
-                            correlation=ticket.correlation,
-                            order=remote,
-                            error=type(exc).__name__,
-                        )
-                        db.status(
-                            "native_protection",
-                            "Owned order cancellation uncertain; awaiting terminal state",
-                        )
+                    return True
+
+                self.ready_ns = 0
+                try:
+                    await self.native.dhan.cancel(remote, before=before_cancel_normal)
+                except BrokerError as exc:
+                    lifecycle(
+                        "cancel_uncertain",
+                        logging.WARNING,
+                        correlation=ticket.correlation,
+                        order=remote,
+                        error=type(exc).__name__,
+                    )
+                    db.status(
+                        "native_protection",
+                        "Owned order cancellation uncertain; awaiting terminal state",
+                    )
             elif not problem and self.native and self.protection and cancellations:
                 self.ready_ns = 0
                 ticket, parent, name = cancellations[0]

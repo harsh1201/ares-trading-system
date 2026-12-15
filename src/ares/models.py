@@ -111,6 +111,7 @@ class Ticket:
     product: str
     trigger: Decimal | None = None
     ioc: bool = False
+    day_exit: bool = False
 
 
 @dataclass(frozen=True)

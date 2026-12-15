@@ -66,7 +66,7 @@ class OrderBook:
                 if self.scenario == "reject":
                     self.orders[identifier]["orderStatus"] = "REJECTED"
             else:
-                assert row["orderType"] == "LIMIT" and row["validity"] == "IOC"
+                assert row["orderType"] == "LIMIT" and row["validity"] in {"IOC", "DAY"}
                 if (
                     self.scenario in {"partial_exit", "ioc_retry"} and identifier == "3"
                 ) or (self.scenario == "partial_t1" and identifier == "3"):
@@ -74,8 +74,17 @@ class OrderBook:
                     self.orders[identifier]["orderStatus"] = "CANCELLED"
                 elif self.scenario == "t1_zero_fill":
                     self.orders[identifier]["orderStatus"] = "CANCELLED"
+                elif self.scenario == "day_zero_and_retry":
+                    assert row["validity"] == "DAY"
+                elif self.scenario == "day_partial_cancel" and identifier == "3":
+                    assert row["validity"] == "DAY"
+                    self.fill(identifier, 65)
                 else:
                     self.fill(identifier, row["quantity"])
+            if self.scenario == "entry_ack_lost" and row["transactionType"] == "BUY":
+                raise httpx.ReadTimeout(
+                    "entry accepted before response loss", request=request
+                )
             if self.scenario == "stop_ack" and row["orderType"] == "STOP_LOSS":
                 raise httpx.ReadTimeout("stop response lost", request=request)
             return httpx.Response(200, json={"orderId": identifier})
@@ -96,6 +105,10 @@ class OrderBook:
                 self.fill(identifier, row["quantity"])
             else:
                 row["orderStatus"] = "CANCELLED"
+            if self.scenario == "day_zero_and_retry" and identifier == "3":
+                raise httpx.ReadTimeout(
+                    "DAY cancel accepted before response loss", request=request
+                )
             if self.scenario == "restart" and row["orderType"] == "STOP_LOSS":
                 raise httpx.ReadTimeout("cancel response lost", request=request)
             return httpx.Response(204)
@@ -294,6 +307,11 @@ def test_dhan_order_snapshot_shape_and_ownership(shape: str, valid: bool) -> Non
         ("ioc_retry", 2),
         ("entry_restart", 2),
         ("snapshot_close_recovery", 2),
+        ("day_zero_and_retry", 2),
+        ("day_partial_cancel", 2),
+        ("entry_ack_lost", 2),
+        ("t2_book_lost", 2),
+        ("stop_through_bid", 2),
         ("snapshot_manual_close", 2),
         ("database_locked", 1),
         ("pause_inflight", 1),
@@ -311,6 +329,11 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
             return cls.current.astimezone(tz)
 
     monkeypatch.setattr("ares.execution.datetime", SessionClock)
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "ares.execution.lifecycle",
+        lambda name, *_args, **fields: events.append((name, fields)),
+    )
     path = tmp_path / "normal.sqlite3"
     fixture = make_engine(path, lots=lots)
     fixture.ledger.db.close()
@@ -393,6 +416,14 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
             assert not remote.mutations
             prepared = engine.ledger.active()[0]
             assert prepared["note"] == "awaiting fresh executable quote"
+            wait = next(
+                fields for event, fields in events if event == "entry_dispatch_wait"
+            )
+            assert wait["correlation"] == prepared["id"]
+            assert (
+                wait["blocker"] == prepared["note"]
+                and wait["admission_to_observation_ms"] >= 0
+            )
             if scenario == "expired_without_quote":
                 SessionClock.current = NOW + timedelta(seconds=settings.max_age + 1)
                 await engine.dispatch_once()
@@ -429,6 +460,14 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 remote.mutations == [("POST", "1")]
                 and remote.orders["1"]["quantity"] == lots * CONTRACT.lot
             )
+            dispatched = next(
+                fields for event, fields in events if event == "order_dispatch"
+            )
+            assert dispatched["correlation"] == prepared["id"]
+            assert (
+                dispatched["admission_to_dispatch_ms"]
+                >= wait["admission_to_observation_ms"]
+            )
             if scenario == "funds":
                 await engine.reconcile_once()
                 rejected = engine.ledger.one("SELECT status,note FROM orders")
@@ -446,6 +485,20 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 else lots * CONTRACT.lot
             )
             remote.fill("1", units)
+            if scenario == "entry_ack_lost":
+                order = engine.ledger.active()[0]
+                assert order["status"] == "UNCERTAIN" and order["broker_id"] is None
+                engine.ledger.db.close()
+                engine = open_engine()
+                book(engine, "95.95", "96.10")
+                await engine.reconcile_once()
+                assert engine.ledger.trade(TRADE)["bought"] == 130
+                await engine.dispatch_once()
+                await engine.reconcile_once()
+                assert remote.mutations == [("POST", "1"), ("POST", "2")]
+                assert remote.orders["2"]["orderType"] == "STOP_LOSS"
+                assert remote.orders["2"]["quantity"] == 130
+                return
             if scenario in {"snapshot_close_recovery", "snapshot_manual_close"}:
                 remote.ambiguous_order_lookup = True
                 await engine.reconcile_once()
@@ -513,6 +566,116 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 assert engine.ledger.active()[0]["status"] == "OPEN"
                 assert remote.mutations == [("POST", "1"), ("POST", "2")]
 
+            if scenario == "stop_through_bid":
+                assert (
+                    engine.ingest(replay_message(FIXTURES[-1], 2, NOW))
+                    == "full exit requested"
+                )
+                book(engine, "74.75", "74.80")
+                await engine.reconcile_once()
+                await engine.dispatch_once()
+                assert remote.mutations == [("POST", "1"), ("POST", "2")]
+                assert remote.orders["2"]["orderStatus"] == "PENDING"
+                assert not engine.live_ready()
+                remote.fill("2", units)
+                await engine.reconcile_once()
+                assert engine.ledger.trade(TRADE)["remaining"] == 0
+                assert engine.ledger.trade(TRADE)["exit_trigger"] == "option SL"
+                assert remote.mutations == [("POST", "1"), ("POST", "2")]
+                return
+
+            if scenario == "day_partial_cancel":
+                assert (
+                    engine.ingest(replay_message(FIXTURES[-1], 2, NOW))
+                    == "full exit requested"
+                )
+                await engine.reconcile_once()
+                await engine.reconcile_once()
+                await engine.dispatch_once()
+                await engine.reconcile_once()
+                assert remote.orders["3"]["orderStatus"] == "PART_TRADED"
+                assert engine.ledger.trade(TRADE)["remaining"] == 65
+                SessionClock.current += timedelta(seconds=4)
+                book(engine, "95.95", "96.10")
+                await engine.reconcile_once()
+                assert remote.mutations[-1] == ("DELETE", "3")
+                await engine.dispatch_once()
+                assert len(remote.orders) == 3
+                await engine.reconcile_once()
+                await engine.dispatch_once()
+                assert remote.orders["4"]["orderType"] == "STOP_LOSS"
+                assert remote.orders["4"]["quantity"] == 65
+                await engine.reconcile_once()
+                SessionClock.current += timedelta(seconds=4)
+                book(engine, "95.65", "95.70")
+                await engine.dispatch_once()
+                await engine.reconcile_once()
+                assert remote.orders["4"]["orderStatus"] == "PENDING"
+                assert len(remote.orders) == 4
+                book(engine, "95.95", "96.10")
+                await engine.dispatch_once()
+                await engine.reconcile_once()
+                assert remote.mutations[-1] == ("DELETE", "4")
+                await engine.reconcile_once()
+                await engine.dispatch_once()
+                await engine.reconcile_once()
+                assert remote.orders["5"]["quantity"] == 65
+                assert engine.ledger.trade(TRADE)["remaining"] == 0
+                return
+
+            if scenario == "day_zero_and_retry":
+                assert (
+                    engine.ingest(replay_message(FIXTURES[-1], 2, NOW))
+                    == "full exit requested"
+                )
+                for attempt in range(3):
+                    stop_id = str(len(remote.orders))
+                    assert remote.orders[stop_id]["orderType"] == "STOP_LOSS"
+                    assert remote.orders[stop_id]["orderStatus"] == "PENDING"
+                    await engine.reconcile_once()
+                    assert remote.mutations[-1] == ("DELETE", stop_id)
+                    await engine.reconcile_once()
+                    await engine.dispatch_once()
+                    exit_id = str(len(remote.orders))
+                    assert exit_id != stop_id
+                    assert remote.orders[exit_id]["validity"] == "DAY"
+                    assert remote.orders[exit_id]["orderStatus"] == "PENDING"
+                    await engine.reconcile_once()
+                    assert remote.orders[exit_id]["orderStatus"] == "PENDING"
+                    SessionClock.current += timedelta(seconds=4)
+                    book(engine, "95.95", "96.10")
+                    await engine.reconcile_once()
+                    assert remote.mutations[-1] == ("DELETE", exit_id)
+                    await engine.dispatch_once()
+                    assert len(remote.orders) == int(exit_id)
+                    await engine.reconcile_once()
+                    if attempt == 0:
+                        # Miss the retry time before there is any confirmed protection.
+                        SessionClock.current += timedelta(seconds=4)
+                        book(engine, "95.95", "96.10")
+                    await engine.dispatch_once()
+                    working = [
+                        r
+                        for r in remote.orders.values()
+                        if r["orderStatus"] == "PENDING"
+                    ]
+                    assert len(working) == 1 and working[0]["orderType"] == "STOP_LOSS"
+                    assert working[0]["quantity"] == 130
+                    await engine.dispatch_once()
+                    assert len(remote.orders) == int(exit_id) + 1
+                    await engine.reconcile_once()
+                    if attempt < 2:
+                        SessionClock.current += timedelta(seconds=4)
+                        book(engine, "95.95", "96.10")
+                        await engine.dispatch_once()
+                trade = engine.ledger.trade(TRADE)
+                assert trade["remaining"] == 130 and trade["exit_block"] == 1
+                assert trade["exit_retries"] == 2 and trade["exit_retry_at"] is None
+                assert trade["exit_floor"] == "95.75"
+                await engine.dispatch_once()
+                assert remote.mutations[-1] == ("POST", str(len(remote.orders)))
+                return
+
             if scenario in {"t1_oscillating_book", "t1_zero_fill"}:
                 for attempt in range(1, 4):
                     stop_id = str(len(remote.orders))
@@ -559,6 +722,7 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 "t1_book_lost",
                 "t1_book_lost_retry_2",
                 "t1_book_lost_retry_3",
+                "t2_book_lost",
             }:
                 trade = engine.ledger.trade(TRADE)
                 first = (
@@ -649,6 +813,17 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 await engine.reconcile_once()
                 assert remote.mutations[-1] == ("DELETE", stop_id)
                 await engine.reconcile_once()
+                if scenario == "t2_book_lost":
+                    book(engine, "120.00", "120.10")
+                    await engine.dispatch_once()
+                    await engine.dispatch_once()
+                    await engine.reconcile_once()
+                    replacement = remote.orders[str(len(remote.orders))]
+                    assert replacement["orderType"] == "STOP_LOSS"
+                    assert replacement["quantity"] == residual
+                    assert replacement["triggerPrice"] == 96.6
+                    assert engine.ledger.trade(TRADE)["remaining"] == residual
+                    return
                 await engine.dispatch_once()
                 assert remote.orders[str(len(remote.orders))]["quantity"] == residual
                 await engine.reconcile_once()
@@ -734,7 +909,49 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 assert len(remote.orders) == 2
             else:
                 assert remote.orders["3"]["quantity"] == units
-                assert remote.orders["3"]["validity"] == "IOC"
+                expected = (
+                    "DAY"
+                    if scenario
+                    in {
+                        "partial",
+                        "restart",
+                        "cancel_lost",
+                        "entry_restart",
+                        "partial_exit",
+                        "ioc_retry",
+                        "reject",
+                    }
+                    else "IOC"
+                )
+                assert remote.orders["3"]["validity"] == expected
+            if scenario == "cancel_lost":
+                snapshots = [
+                    fields for event, fields in events if event == "broker_snapshot"
+                ]
+                filled_buy, working_stop, cancelled_stop, filled_exit = (
+                    next(
+                        x
+                        for x in snapshots
+                        if x["order"] == order and x["status"] == status
+                    )
+                    for order, status in (
+                        ("1", "TRADED"),
+                        ("2", "PENDING"),
+                        ("2", "CANCELLED"),
+                        ("3", "TRADED"),
+                    )
+                )
+                assert filled_buy["side"] == "BUY" and filled_buy["residual"] == units
+                assert (
+                    working_stop["trigger"] == "75.25"
+                    and working_stop["quantity"] == units
+                )
+                assert working_stop["observed_ns"] >= filled_buy["observed_ns"]
+                assert cancelled_stop["filled"] == 0 and not filled_exit["t1_tranche"]
+                assert (
+                    filled_exit["residual"] == 0
+                    and filled_exit["observed_ns"] >= cancelled_stop["observed_ns"]
+                )
             if scenario in {"partial_exit", "ioc_retry"}:
                 await engine.dispatch_once()
                 await engine.reconcile_once()
@@ -864,3 +1081,67 @@ def test_record_verified_manual_broker_exit(
         assert not remote.mutations
     finally:
         ledger.db.close()
+
+
+def test_actual_wire_shapes_keep_order_identity_and_split_fills() -> None:
+    calls = []
+    fixtures = json.loads(
+        (Path(__file__).parent / "fixtures/dhan_wire_orders.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    def read(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        route = request.url.path.removeprefix("/v2/")
+        calls.append(route)
+        return httpx.Response(200, json=fixtures[route])
+
+    async def check() -> None:
+        broker = Dhan(
+            "9901",
+            "mock",
+            1000,
+            httpx.MockTransport(read),
+            read_only=True,
+            account_read=True,
+        )
+        try:
+            for oid in ("1001", "1002", "1003", "1004", "1005"):
+                (order,) = fixtures[f"orders/{oid}"]
+                ticket = Ticket(
+                    order["correlationId"],
+                    order["securityId"],
+                    Side(order["transactionType"]),
+                    order["quantity"],
+                    Decimal(str(order["price"])),
+                    order["productType"],
+                    Decimal(str(order["triggerPrice"]))
+                    if order["orderType"] == "STOP_LOSS"
+                    else None,
+                )
+                result = await broker.snapshot(ticket, oid)
+                assert result.status == order["orderStatus"]
+                assert sum(f.quantity for f in result.fills) == int(order["filledQty"])
+                recorded = fixtures.get(f"trades/{oid}", [])
+                assert [(f.quantity, f.price) for f in result.fills] == [
+                    (r["tradedQuantity"], Decimal(str(r["tradedPrice"])))
+                    for r in recorded
+                ]
+                if ticket.correlation != "NA":
+                    by_correlation = await broker.snapshot(ticket, None)
+                    assert (by_correlation.order_id, by_correlation.fills) == (
+                        result.order_id,
+                        result.fills,
+                    )
+            assert await broker.account(intraday_only=True) == ({}, set())
+        finally:
+            await broker.http.aclose()
+
+    asyncio.run(check())
+    assert {
+        "orders",
+        "positions",
+        "orders/external/ares-fixture-4",
+        "trades/1005",
+    } <= set(calls)

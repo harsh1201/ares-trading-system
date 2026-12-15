@@ -16,6 +16,7 @@ from ares.config import Policy, Settings
 from ares.execution import Engine
 from ares.instruments import Instruments
 from ares.ledger import Ledger, enqueue_command
+from ares.main import controls, reconcile
 from ares.market_data import Quotes
 from ares.market_stream import (
     DEPTH,
@@ -296,18 +297,19 @@ def test_cutoff_and_ares_square_off(
     assert engine.ledger.trade(TRADE)["exit_trigger"] == "intraday square-off"
 
 
-def test_authenticated_lot_change_applies_only_to_new_entries(
+def test_local_lot_change_applies_only_to_new_entries(
     engine: Engine, tmp_path: Path
 ) -> None:
     path = tmp_path / "independent.sqlite3"
     engine.secret = "fixture-controls"
     entry(engine)
-    enqueue_command(path, "lots:SHADOW:3", "invalid")
-    enqueue_command(path, "lots:LIVE:3", engine.secret)
+    enqueue_command(path, "lots:SHADOW:0")
+    enqueue_command(path, "lots:LIVE:3")
     engine.control()
     assert not engine.ledger.setting("lots_override_SHADOW")
+    assert not engine.ledger.setting("lots_override_LIVE")
 
-    enqueue_command(path, "lots:SHADOW:2", engine.secret)
+    enqueue_command(path, "lots:SHADOW:2")
     engine.control()
     assert engine.ledger.setting("lots_override_SHADOW") == "2"
     subsequent = f"{SOURCE}/2"
@@ -379,6 +381,130 @@ def test_reconnect_subscribes_to_recovered_contract(engine: Engine) -> None:
             engine.market_state(False)
 
     asyncio.run(verify())
+
+
+def test_native_telemetry_records_reconciliation_and_readiness(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "ares.main.lifecycle", lambda event, **fields: events.append((event, fields))
+    )
+    monkeypatch.setattr(engine, "native", object())
+    engine.settings = replace(engine.settings, control_interval=0.01)
+    cycles = 0
+
+    async def cycle() -> None:
+        nonlocal cycles
+        cycles += 1
+        if cycles == 2:
+            raise asyncio.CancelledError
+        engine.ledger.status("reconciliation", "verified")
+        engine.reconcile_wakeup.set()
+
+    monkeypatch.setattr(engine, "reconcile_once", cycle)
+
+    async def check() -> None:
+        with pytest.raises(asyncio.CancelledError):
+            await reconcile(engine)
+        completed = [
+            fields for event, fields in events if event == "reconciliation_cycle"
+        ]
+        assert [item["completed"] for item in completed] == [True, False]
+        assert [item["status"] for item in completed] == ["verified", None]
+        assert all(
+            item["reconciliation_started_at"] and item["duration_ms"] >= 0
+            for item in completed
+        )
+
+        reasons = iter(
+            ("account reconciliation required", "account reconciliation required", "")
+        )
+
+        def gate() -> str:
+            return next(reasons, "checkpoint end")
+
+        def record(event: str, **fields) -> None:
+            events.append((event, fields))
+            if fields["blocker"] == "checkpoint end":
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(engine, "control", lambda: None)
+        monkeypatch.setattr(engine, "live_entry_block", gate)
+        monkeypatch.setattr("ares.main.lifecycle", record)
+        with pytest.raises(asyncio.CancelledError):
+            await controls(engine, demo=False)
+        transitions = [
+            fields for event, fields in events if event == "live_readiness_transition"
+        ]
+        assert [item["blocker"] for item in transitions] == [
+            "account reconciliation required",
+            "",
+            "checkpoint end",
+        ]
+        assert transitions[0]["previous_duration_ms"] is None
+        assert transitions[1]["previous_blocker"] == "account reconciliation required"
+        assert transitions[1]["previous_duration_ms"] > 0
+        assert engine.ledger.setting("live_ready") == "yes"
+
+    asyncio.run(check())
+
+
+def test_native_subscription_logs_only_first_accepted_book(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry(engine)
+    engine.market_state(False)
+    monkeypatch.setattr(engine, "native", object())
+    monkeypatch.setattr("ares.market_stream.datetime", Clock)
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "ares.market_stream.lifecycle",
+        lambda event, **fields: events.append((event, fields)),
+    )
+    invalid = bytearray(FULL_SIZE)
+    HEADER.pack_into(invalid, 0, 8, FULL_SIZE, 2, int(CONTRACT.security_id))
+    TRADE_TIME.pack_into(invalid, 14, int(NOW.timestamp()))
+    DEPTH.pack_into(invalid, FULL_DEPTH_OFFSET, 0, 130, 1, 2, 95.95, 96.10)
+    valid = bytearray(invalid)
+    DEPTH.pack_into(valid, FULL_DEPTH_OFFSET, 65, 130, 1, 2, 95.95, 96.10)
+
+    class Socket:
+        def __init__(self) -> None:
+            self.sent = asyncio.Event()
+            self.packets = iter((bytes(invalid), bytes(valid), bytes(valid)))
+            self.previous: bytes | None = None
+
+        async def send(self, message: str) -> None:
+            assert json.loads(message)["RequestCode"] == 21
+            self.sent.set()
+
+        async def recv(self) -> bytes:
+            await self.sent.wait()
+            result = next(self.packets, None)
+            if result is None:
+                raise ConnectionError("fixture end")
+            if self.previous == bytes(invalid):
+                assert [event for event, _ in events] == ["market_subscription_started"]
+            self.previous = result
+            return result
+
+    async def check() -> None:
+        with pytest.raises(ConnectionError, match="fixture end"):
+            await asyncio.wait_for(stream_session(Socket(), engine), 1)
+
+    asyncio.run(check())
+    assert [event for event, _ in events] == [
+        "market_subscription_started",
+        "market_first_executable_quote",
+    ]
+    start, quote = (fields for _, fields in events)
+    assert start["securities"] == [CONTRACT.security_id]
+    assert quote["security"] == CONTRACT.security_id
+    assert (
+        quote["observed_ns"] >= start["observed_ns"]
+        and quote["subscription_to_quote_ms"] >= 0
+    )
 
 
 def test_rejected_simulated_exit_preserves_ownership(

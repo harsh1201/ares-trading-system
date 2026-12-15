@@ -1122,12 +1122,14 @@ def display_latency(timing: dict[str, dict[str, float | int]], mode: str) -> Non
     )
 
 
-def queue_lot_change(path: Path, mode: str, field: str, auth_key: str) -> None:
-    secret = load_secrets().control
-    entered = st.session_state.get(auth_key, "")
+def routine_controls_local() -> bool:
+    return st.get_option("server.address") in {"127.0.0.1", "::1"}
+
+
+def queue_lot_change(path: Path, mode: str, field: str) -> None:
     value = st.session_state.get(field)
-    if secret and hmac.compare_digest(entered, secret) and type(value) is int:
-        enqueue_command(path, f"lots:{mode}:{value}", entered)
+    if routine_controls_local() and type(value) is int:
+        enqueue_command(path, f"lots:{mode}:{value}")
         st.session_state[f"queued_{path.stem}"] = "Lot change queued for new entries."
 
 
@@ -1164,6 +1166,7 @@ def controls(
                 )
                 authorized = bool(secret) and hmac.compare_digest(entered, secret)
         locked = not online or not authorized
+        routine_disabled = not online or not routine_controls_local()
         with mode_col:
             with st.container(key="mode_widget"):
                 requested = st.radio(
@@ -1184,9 +1187,9 @@ def controls(
                 step=1,
                 key=lot_key,
                 help=f"Effective size: {quantity}" if lots is not None else None,
-                disabled=locked or lots is None or not lots_enabled,
+                disabled=routine_disabled or lots is None or not lots_enabled,
                 on_change=queue_lot_change,
-                args=(path, mode, lot_key, auth_key),
+                args=(path, mode, lot_key),
             )
         with state_col:
             name, reason = entry_state
@@ -1197,9 +1200,9 @@ def controls(
         with entry_col:
             if st.button(
                 "Resume entries" if paused else "Pause entries",
-                disabled=locked,
+                disabled=routine_disabled,
             ):
-                enqueue_command(path, "resume" if paused else "pause", entered)
+                enqueue_command(path, "resume" if paused else "pause")
                 st.session_state[f"queued_{path.stem}"] = "Entry control queued."
         with risk_col:
             with st.popover("Emergency exit", disabled=locked):
@@ -1768,7 +1771,7 @@ def monitor() -> None:
                 else:
                     order_access = status.get("native_order_access", "")
                     reconciliation = status.get("reconciliation", "")
-                    detail = (
+                    detail = status.get("live_blocker") or (
                         order_access
                         if order_access
                         and order_access != "Dhan confirmed order access and source IP"

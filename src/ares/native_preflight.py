@@ -24,6 +24,12 @@ async def preflight() -> list[str]:
         blockers.append(
             "LIVE startup has not been explicitly requested in the native profile."
         )
+    if not settings.sources or any(
+        not settings.trusted_senders.get(source) for source in settings.sources
+    ):
+        blockers.append(
+            "Every configured LIVE Telegram source requires a verified sender allowlist."
+        )
     if not secrets.control:
         blockers.append("Dashboard control secret is unavailable.")
     if (

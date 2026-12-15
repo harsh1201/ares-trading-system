@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from struct import Struct
@@ -14,7 +15,8 @@ from websockets.exceptions import WebSocketException
 
 from ares.execution import Engine
 from ares.ledger import ACTIVE
-from ares.models import Quote
+from ares.models import Quote, elapsed_ms
+from ares.runtime_log import lifecycle
 
 HEADER = Struct("<BHBI")
 TRADE_TIME = Struct("<I")
@@ -54,26 +56,38 @@ def full_book(
     )
 
 
-async def subscription(socket: MarketSocket, code: int, keys: set[str]) -> None:
+async def subscription(
+    socket: MarketSocket,
+    code: int,
+    keys: set[str],
+    before_send: Callable[[list[str]], None] | None = None,
+) -> None:
     identifiers = sorted(keys)
     for index in range(0, len(identifiers), BATCH):
         chunk = identifiers[index : index + BATCH]
-        await socket.send(
-            json.dumps(
-                {
-                    "RequestCode": code,
-                    "InstrumentCount": len(chunk),
-                    "InstrumentList": [
-                        {"ExchangeSegment": "NSE_FNO", "SecurityId": key}
-                        for key in chunk
-                    ],
-                }
-            )
+        message = json.dumps(
+            {
+                "RequestCode": code,
+                "InstrumentCount": len(chunk),
+                "InstrumentList": [
+                    {"ExchangeSegment": "NSE_FNO", "SecurityId": key} for key in chunk
+                ],
+            }
         )
+        if before_send:
+            before_send(chunk)
+        await socket.send(message)
 
 
 async def stream_session(socket: MarketSocket, engine: Engine) -> None:
     subscribed: set[str] = set()
+    quote_pending: dict[str, int] = {}
+
+    def observe_subscription(chunk: list[str]) -> None:
+        started = perf_counter_ns()
+        quote_pending.update(dict.fromkeys(chunk, started))
+        lifecycle("market_subscription_started", securities=chunk, observed_ns=started)
+
     expiry = engine.settings.shadow.expiry
     warm = {
         contract.security_id
@@ -98,12 +112,15 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
             subscribed.difference_update(removed)
             for key in removed:
                 engine.quotes.discard(key)
+                quote_pending.pop(key, None)
             if removed:
                 engine.market_version += 1
             await subscription(socket, 22, removed)
             added = wanted - subscribed
             subscribed.update(added)
-            await subscription(socket, 21, added)
+            await subscription(
+                socket, 21, added, observe_subscription if engine.native else None
+            )
 
     async def read_quotes() -> None:
         while True:
@@ -113,7 +130,21 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                     packet, engine.settings.market_trade_age, datetime.now(UTC)
                 )
                 if decoded and decoded[0] in subscribed:
-                    engine.observe_market_quote(*decoded)
+                    security, quote = decoded
+                    engine.observe_market_quote(security, quote)
+                    if (
+                        security in quote_pending
+                        and engine.quotes.get(security) is quote
+                    ):
+                        started = quote_pending.pop(security)
+                        lifecycle(
+                            "market_first_executable_quote",
+                            security=security,
+                            observed_ns=quote.received_ns,
+                            subscription_to_quote_ms=elapsed_ms(
+                                started, quote.received_ns
+                            ),
+                        )
 
     engine.market_state(True)
     engine.subscriptions_changed.set()
