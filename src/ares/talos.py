@@ -243,7 +243,8 @@ class TalosExecution:
                 quantity, price, trigger = result.terms
                 self.db.write(
                     """UPDATE orders SET quantity=?,price=?,trigger_price=?,pending_quantity=NULL,
-                       pending_price=NULL,pending_trigger=NULL WHERE id=?""",
+                       pending_price=NULL,pending_trigger=NULL,rejected_quantity=NULL,rejected_trigger=NULL
+                       WHERE id=?""",
                     (quantity, str(price), str(trigger), order["id"]),
                 )
                 if result.status in WORKING_STOP:
@@ -585,7 +586,8 @@ class TalosExecution:
         covered = result.terms[0] - sum(fill.quantity for fill in result.fills)
         with self.db.db:
             self.db.write(
-                "UPDATE orders SET pending_quantity=NULL,pending_price=NULL,pending_trigger=NULL WHERE id=?",
+                """UPDATE orders SET pending_quantity=NULL,pending_price=NULL,pending_trigger=NULL,
+                   rejected_quantity=NULL,rejected_trigger=NULL WHERE id=?""",
                 (order["id"],),
             )
             if (
@@ -632,10 +634,6 @@ class TalosExecution:
             self.note(key, "SL_MODIFICATION_LIMIT")
             return
         quantity = self.filled(stop) + desired
-        if stop["rejected_quantity"] == quantity and stop["rejected_trigger"] == str(
-            trigger
-        ):
-            return
 
         def before() -> bool:
             if not self.allowed(self.db.trade(key)):
@@ -643,7 +641,8 @@ class TalosExecution:
             with self.db.db:
                 self.db.write(
                     """UPDATE orders SET pending_quantity=?,pending_price=?,pending_trigger=?,
-                       modify_count=modify_count+1 WHERE id=?""",
+                       rejected_quantity=NULL,rejected_trigger=NULL,modify_count=modify_count+1
+                       WHERE id=?""",
                     (quantity, str(price), str(trigger), stop["id"]),
                 )
             self.engine.ready_ns = 0
@@ -905,18 +904,16 @@ class TalosExecution:
 
         desired = current
         hold = bool(row["hold_t1"] and lots == 1)
-        be_ready = bool(row["t1_handled"] and stop and covered == remaining)
-        if milestone and (row["t1_handled"] or hold):
-            breakeven = self.breakeven(key, tick)
-            desired = max(desired, breakeven)
-            be_ready = be_ready and current >= breakeven
-        if milestone >= 2 and be_ready:
+        runner = not buy_open and (row["t1_handled"] or hold)
+        if milestone and runner:
+            desired = max(desired, self.breakeven(key, tick))
+        if milestone >= 2 and runner:
             desired = max(desired, round_tick(Decimal(row["option_t1"]), tick))
         atr = round_tick(Decimal(row["locked_option_sl"] or 0), tick)
         original_one_hold = bool(row["hold_t1"] and row["initial_lots"] == 1)
         if row["atr_active"] and (
             (milestone < 2 and not original_one_hold)
-            or (milestone >= 2 and be_ready and atr > Decimal(row["option_t1"]))
+            or (milestone >= 2 and runner and atr > Decimal(row["option_t1"]))
         ):
             desired = max(desired, atr)
         if row["manual_stop"] and quote and quote.ltp:

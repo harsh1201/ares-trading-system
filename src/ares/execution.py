@@ -581,7 +581,11 @@ class Engine:
         ):
             return "update precedes entry", key
         if event.kind == Kind.EXIT:
-            if row["close_all"] and row["exit_trigger"] != "option T2":
+            if (
+                row["close_all"]
+                and not row["exit_block"]
+                and row["exit_trigger"] != "option T2"
+            ):
                 return "full exit already requested", key
             self.request_close(key, "telegram")
             return "full exit requested", key
@@ -854,7 +858,7 @@ class Engine:
         ):
             return "LIVE Telegram source is missing a verified sender allowlist"
         if self.talos and not self.settings.talos_broker_verified:
-            return "TALOS Dhan mutation contract requires broker verification"
+            return "TALOS regular-stop payload approval is required"
         if self.talos and self.ledger.one(
             f"SELECT 1 FROM trades WHERE normal_order=1 AND parity=0 AND state IN {ACTIVE} LIMIT 1"
         ):
@@ -2054,7 +2058,7 @@ class Engine:
         rows = db.all(
             """SELECT t.id,t.remaining,t.unprotected_since,EXISTS (
                 SELECT 1 FROM orders o WHERE o.trade=t.id AND o.trigger_price IS NOT NULL
-                  AND o.status='OPEN' AND o.broker_status IN ('PENDING','PART_TRADED')
+                  AND o.status='OPEN' AND o.broker_status IN ('PENDING','OPEN','PART_TRADED')
                   AND o.cancel_sent=0 AND o.pending_quantity IS NULL AND o.quantity-COALESCE(
                       (SELECT sum(f.quantity) FROM fills f WHERE f.order_id=o.id),0)=t.remaining
                 ) AS protected FROM ownership t

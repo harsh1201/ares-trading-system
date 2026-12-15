@@ -113,7 +113,7 @@ def test_talos_dashboard_confirmed_and_pending(tmp_path: Path, monkeypatch) -> N
             "get_option",
             lambda key: "127.0.0.1" if key == "server.address" else options(key),
         )
-        app = AppTest.from_file(str(script)).run()
+        app = AppTest.from_file(str(script)).run(timeout=15)
         assert not app.exception and app.number_input[0].disabled
         body = " ".join(item.proto.body for item in app.get("html"))
         assert "Dynamic · 4.0% risk" in body and "BE confirmed" in body

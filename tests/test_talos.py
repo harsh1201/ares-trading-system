@@ -43,6 +43,7 @@ class DhanBook:
         self.scenario = scenario
         self.external_reduction = 0
         self.reject_read = False
+        self.reject_breakeven = True
 
     @property
     def net(self) -> int:
@@ -173,6 +174,19 @@ class DhanBook:
                 self.fill(oid, row["quantity"] - row["filledQty"], row["price"])
                 return httpx.Response(
                     400, json={"errorCode": "DH-FIXTURE", "errorMessage": "stop filled"}
+                )
+            if (
+                self.scenario in {"be-retry", "be-to-floor", "be-to-atr"}
+                and self.reject_breakeven
+                and body["triggerPrice"] == self.orders["1"]["price"]
+                and body["quantity"] == row["quantity"]
+            ):
+                return httpx.Response(
+                    400,
+                    json={
+                        "errorCode": "DH-FIXTURE",
+                        "errorMessage": "temporary rejection",
+                    },
                 )
             if self.scenario == "atr-rejected" and body["triggerPrice"] > 145:
                 return httpx.Response(
@@ -388,6 +402,11 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "external-flat",
         "reject-preshrink",
         "after-close",
+        "open-stop",
+        "be-retry",
+        "be-to-floor",
+        "be-to-atr",
+        "closed-retry",
     ],
 )
 def test_native_talos_lifecycle(
@@ -556,6 +575,41 @@ def test_native_talos_lifecycle(
                 )
                 assert remote.mutations == before
                 return
+            if broker_case == "open-stop":
+                remote.orders["2"]["orderStatus"] = "OPEN"
+                await pump(2)
+                assert ledger.setting("unprotected_positions") == "0"
+                assert ledger.trade(row["id"])["unprotected_since"] is None
+                return
+            if broker_case == "closed-retry":
+                closed_text = (
+                    "#LAB-472 TRADE UPDATE\nAction: Trade Closed.\nStatus: CLOSED"
+                )
+                remote.scenario = "zero-exit"
+                now += timedelta(seconds=1)
+                first = replay_message(closed_text, 2, now)
+                assert engine.ingest(first) == "full exit requested"
+                await pump(14, 3.25)
+                exhausted = ledger.trade(row["id"])
+                assert exhausted["exit_block"] and exhausted["close_all"]
+                assert exhausted["exit_attempt"] == 1 + settings.exit_max_retries
+                assert engine.ingest(first) == "duplicate revision"
+                now += timedelta(seconds=1)
+                followup = replay_message(closed_text, 3, now)
+                assert (
+                    engine.ingest(replace(followup, sender=123))
+                    == "unverified LIVE signal sender"
+                )
+                assert ledger.trade(row["id"])["exit_block"]
+                remote.scenario = ""
+                now += timedelta(seconds=1)
+                assert (
+                    engine.ingest(replay_message(closed_text, 4, now))
+                    == "full exit requested"
+                )
+                await pump(5)
+                assert remote.net == 0 and ledger.trade(row["id"])["state"] == "CLOSED"
+                return
             if broker_case == "external-stop":
                 remote.orders["2"]["orderStatus"] = "CANCELLED"
                 await pump(3)
@@ -571,6 +625,33 @@ def test_native_talos_lifecycle(
             message = replace(replay_message(t1, 2, sent), observed_at=now)
             assert engine.ingest(message) == "provider update recorded"
             await pump(4, bid="100.00")
+            if broker_case in {"be-retry", "be-to-floor", "be-to-atr"}:
+                state = ledger.trade(row["id"])
+                assert state["t1_handled"] and state["note"] == "SL_RATCHET_REJECTED"
+                assert remote.orders["2"]["triggerPrice"] < remote.orders["1"]["price"]
+                if broker_case == "be-retry":
+                    remote.reject_breakeven = False
+                    await pump(3, bid="105.00")
+                    assert (
+                        remote.orders["2"]["triggerPrice"]
+                        == remote.orders["1"]["price"]
+                    )
+                    return
+                now += timedelta(seconds=1)
+                t2_text = "#LAB-472 TRADE UPDATE\nAction: Target 2 Reached!\nStatus: T2_REACHED"
+                if broker_case == "be-to-atr":
+                    t2_text += "\nOption SL: ₹ 130.00 (ATR Trailing retained)"
+                assert (
+                    engine.ingest(replay_message(t2_text, 3, now))
+                    == "provider update recorded"
+                )
+                await pump(3, bid="140.00")
+                expected = (
+                    130 if broker_case == "be-to-atr" else float(row["option_t1"])
+                )
+                assert remote.orders["2"]["triggerPrice"] == expected
+                assert remote.net == 65
+                return
             if broker_case == "reject-preshrink":
                 state = ledger.trade(row["id"])
                 assert state["note"] == "T1_PRE_SHRINK_REJECTED" and state["exit_block"]

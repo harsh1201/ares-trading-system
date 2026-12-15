@@ -23,7 +23,7 @@ provider_format_confirmed = false
 # native_startup_live = false  # Explicit request. Account, protection and runtime gates still apply.
 # native_provider_max_age = 180  # Optional native LIVE policy. Telegram freshness remains max_age.
 # Native TALOS defaults. Broker verification is a separate LIVE release gate.
-# talos_broker_verified = false
+# talos_broker_verified = false  # Enable after upstream approval of the regular-stop payload.
 # sl_limit_gap_pts = 2.00
 # one_lot_hold_t1 = false
 # dynamic_sizing_enabled = false

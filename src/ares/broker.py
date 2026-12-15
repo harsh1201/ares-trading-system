@@ -491,12 +491,22 @@ class Dhan:
                     continue
                 depth = entry["depth"]
                 bid, ask = depth["buy"][0], depth["sell"][0]
+                try:
+                    last_price = Decimal(str(entry.get("last_price")))
+                    ltp = (
+                        last_price
+                        if last_price.is_finite() and last_price > 0
+                        else None
+                    )
+                except InvalidOperation:
+                    ltp = None
                 quotes[key] = Quote(
                     Decimal(str(bid["price"])),
                     Decimal(str(ask["price"])),
                     int(bid["quantity"]),
                     int(ask["quantity"]),
                     observed,
+                    ltp=ltp,
                 )
             except (KeyError, IndexError, TypeError, ValueError, InvalidOperation):
                 continue

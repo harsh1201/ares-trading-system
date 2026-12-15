@@ -164,14 +164,24 @@ def test_dhan_contract_with_mock_transport() -> None:
         if path == "orders/7123" and request.method == "DELETE":
             return httpx.Response(204)
         if path == "marketfeed/quote":
-            assert json.loads(request.content) == {"NSE_FNO": [310, 311]}
+            assert json.loads(request.content) == {"NSE_FNO": [310, 311, 312, 313]}
             return httpx.Response(
                 200,
                 json={
                     "status": "success",
                     "data": {
                         "NSE_FNO": {
-                            "310": {"last_trade_time": last_trade, "depth": depth},
+                            "310": {
+                                "last_trade_time": last_trade,
+                                "depth": depth,
+                                "last_price": 100.25,
+                            },
+                            "312": {"last_trade_time": last_trade, "depth": depth},
+                            "313": {
+                                "last_trade_time": last_trade,
+                                "depth": depth,
+                                "last_price": "NaN",
+                            },
                             "311": {
                                 "last_trade_time": "01/01/1980 00:00:00",
                                 "depth": depth,
@@ -194,8 +204,11 @@ def test_dhan_contract_with_mock_transport() -> None:
             )
             assert await broker.account() == ({("310", "MARGIN"): 25}, set())
             await broker.cancel("7123")
-            quotes = await broker.quotes(["310", "311"], 30)
-            assert set(quotes) == {"310"} and quotes["310"].bid == Decimal("100")
+            quotes = await broker.quotes(["310", "311", "312", "313"], 30)
+            assert set(quotes) == {"310", "312", "313"}
+            assert quotes["310"].bid == Decimal("100")
+            assert quotes["310"].ltp == Decimal("100.25")
+            assert quotes["312"].ltp is None and quotes["313"].ltp is None
         finally:
             await broker.http.aclose()
 

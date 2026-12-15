@@ -1994,9 +1994,9 @@ def monitor() -> None:
                     )
                     st.caption(f"LIVE sizing · {sizing}")
                 contract = (
-                    "enabled in configuration"
+                    "upstream payload approved in configuration"
                     if settings and settings.talos_broker_verified
-                    else "verification gate closed"
+                    else "payload approval gate closed"
                 )
                 st.caption(
                     f"Dhan contract · {contract} · {status.get('native_order_access', 'Order access unconfirmed')}"

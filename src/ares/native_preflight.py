@@ -21,9 +21,7 @@ async def preflight() -> list[str]:
             "Normal-order LIVE requires explicit authorization for the configured session."
         )
     if not settings.talos_broker_verified:
-        blockers.append(
-            "TALOS regular-stop amendments require account-specific broker verification."
-        )
+        blockers.append("TALOS regular-stop payload approval is required.")
     if not settings.native_startup_live:
         blockers.append(
             "LIVE startup has not been explicitly requested in the native profile."
