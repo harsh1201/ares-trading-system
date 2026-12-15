@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -75,7 +76,12 @@ class Dhan:
             and not (
                 self.account_read
                 and method == "GET"
-                and path in {"positions", "orders", "super/orders", "ip/getIP"}
+                and (
+                    path in {"positions", "orders", "super/orders", "ip/getIP"}
+                    or re.fullmatch(
+                        r"(?:orders|trades)/[0-9]+|orders/external/[A-Za-z0-9_-]+", path
+                    )
+                )
             )
         ):
             raise BrokerError(
@@ -131,6 +137,7 @@ class Dhan:
             else f"orders/external/{ticket.correlation}"
         )
         data = await self.request("GET", path)
+        data = snapshot_order(data)
         try:
             remote = order_id(data)
             status = data["orderStatus"]
@@ -362,6 +369,17 @@ class Dhan:
             finally:
                 status("disconnected; REST reconciliation continues")
             await asyncio.sleep(3)
+
+
+def snapshot_order(data: Any) -> dict[str, Any]:
+    """Unwrap one order from Dhan's detail endpoints."""
+    if isinstance(data, list):
+        if len(data) != 1 or not isinstance(data[0], dict):
+            raise BrokerError("Dhan order snapshot must contain exactly one order")
+        data = data[0]
+    if not isinstance(data, dict):
+        raise BrokerError("Dhan order acknowledgement invalid")
+    return data
 
 
 def order_id(data: Any) -> str:

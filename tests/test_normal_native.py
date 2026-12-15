@@ -5,6 +5,7 @@ import json
 import sqlite3
 from dataclasses import replace
 from datetime import time, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -13,11 +14,12 @@ import pytest
 from test_independent_shadow import CONTRACT, NOW, TRADE, Clock, book, make_engine
 from test_representative_replay import FIXTURES, replay_message
 
-from ares.broker import TERMINAL, Dhan
+from ares.broker import TERMINAL, BrokerError, Dhan
 from ares.execution import Engine
 from ares.ledger import Ledger, enqueue_command
+from ares.manual_exit import candidate, evidence, record
 from ares.market_data import Quotes
-from ares.models import Mode
+from ares.models import Mode, Side, Ticket
 from ares.replay import SOURCE
 from ares.super_orders import SuperOrderAdapter
 
@@ -28,6 +30,7 @@ class OrderBook:
         self.orders: dict[str, dict[str, Any]] = {}
         self.mutations: list[tuple[str, str]] = []
         self.account_offline = False
+        self.ambiguous_order_lookup = False
 
     def fill(self, order_id: str, units: int) -> None:
         row = self.orders[order_id]
@@ -151,7 +154,12 @@ class OrderBook:
                 ),
             )
         if endpoint.startswith("orders/"):
-            return httpx.Response(200, json=self.orders[endpoint.rsplit("/", 1)[1]])
+            row = self.orders[endpoint.rsplit("/", 1)[1]]
+            # The production order-by-ID read wraps one order. Correlation reads
+            # above return an object, while positions, orders and fills are lists.
+            return httpx.Response(
+                200, json=[row, row] if self.ambiguous_order_lookup else [row]
+            )
         if endpoint.startswith("trades/"):
             row = self.orders[endpoint.rsplit("/", 1)[1]]
             return httpx.Response(
@@ -172,6 +180,92 @@ class OrderBook:
                 else [],
             )
         raise AssertionError((request.method, endpoint))
+
+
+@pytest.mark.parametrize(
+    ("shape", "valid"),
+    [
+        ("object", True),
+        ("singleton", True),
+        ("empty", False),
+        ("ambiguous", False),
+        ("nested", False),
+        ("null", False),
+        ("wrong_id", False),
+        ("wrong_correlation", False),
+        ("wrong_quantity", False),
+        ("wrong_product", False),
+        ("wrong_security", False),
+        ("wrong_fills", False),
+    ],
+)
+def test_dhan_order_snapshot_shape_and_ownership(shape: str, valid: bool) -> None:
+    remote = OrderBook("snapshot")
+    correlation = "ares-fixture-correlation"
+    order: dict[str, Any] = {
+        "orderId": "1",
+        "correlationId": correlation,
+        "securityId": CONTRACT.security_id,
+        "transactionType": "BUY",
+        "exchangeSegment": "NSE_FNO",
+        "productType": "INTRADAY",
+        "orderType": "LIMIT",
+        "orderStatus": "TRADED",
+        "quantity": 130,
+        "filledQty": 130,
+        "remainingQuantity": 0,
+        "price": 75.05,
+        "averageTradedPrice": 75.05,
+    }
+    remote.orders["1"] = order
+
+    def read(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        if request.url.path == "/v2/orders/1":
+            payload: Any = {
+                "object": order,
+                "singleton": [order],
+                "empty": [],
+                "ambiguous": [order, order],
+                "nested": [[order]],
+                "null": [None],
+                "wrong_id": [order | {"orderId": "2"}],
+                "wrong_correlation": [order | {"correlationId": "unowned"}],
+                "wrong_quantity": [order | {"quantity": 65}],
+                "wrong_product": [order | {"productType": "MARGIN"}],
+                "wrong_security": [order | {"securityId": "000"}],
+                "wrong_fills": [order],
+            }[shape]
+            return httpx.Response(200, json=payload)
+        response = remote(request)
+        if shape == "wrong_fills":
+            (fill,) = response.json()
+            return httpx.Response(200, json=[fill | {"tradedQuantity": 65}])
+        return response
+
+    async def check() -> None:
+        broker = Dhan("9901", "mock-token", 1000, httpx.MockTransport(read))
+        ticket = Ticket(
+            correlation,
+            CONTRACT.security_id,
+            Side.BUY,
+            130,
+            Decimal("75.70"),
+            "INTRADAY",
+        )
+        try:
+            if valid:
+                snapshot = await broker.snapshot(ticket, "1")
+                assert snapshot.status == "TRADED"
+                (fill,) = snapshot.fills
+                assert (fill.quantity, fill.price) == (130, Decimal("75.05"))
+            else:
+                with pytest.raises(BrokerError):
+                    await broker.snapshot(ticket, "1")
+        finally:
+            await broker.http.aclose()
+
+    asyncio.run(check())
 
 
 @pytest.mark.parametrize(
@@ -199,6 +293,8 @@ class OrderBook:
         ("cancel_lost", 2),
         ("ioc_retry", 2),
         ("entry_restart", 2),
+        ("snapshot_close_recovery", 2),
+        ("snapshot_manual_close", 2),
         ("database_locked", 1),
         ("pause_inflight", 1),
         ("overlap", 1),
@@ -350,6 +446,52 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                 else lots * CONTRACT.lot
             )
             remote.fill("1", units)
+            if scenario in {"snapshot_close_recovery", "snapshot_manual_close"}:
+                remote.ambiguous_order_lookup = True
+                await engine.reconcile_once()
+                unresolved = engine.ledger.active()[0]
+                assert unresolved["status"] == "UNCERTAIN"
+                assert (
+                    unresolved["note"]
+                    == "Dhan order snapshot must contain exactly one order"
+                )
+                assert engine.ledger.trade(TRADE)["bought"] == 0
+                assert not engine.live_ready()
+                assert (
+                    engine.ingest(replay_message(FIXTURES[-1], 2, NOW))
+                    == "full exit requested"
+                )
+                assert remote.mutations == [("POST", "1")]
+
+                if scenario == "snapshot_manual_close":
+                    remote.orders["2"] = remote.orders["1"] | {
+                        "orderId": "2",
+                        "correlationId": "separate-manual-order",
+                        "transactionType": "SELL",
+                    }
+
+                remote.ambiguous_order_lookup = False
+                engine.ledger.db.close()
+                engine = open_engine()
+                book(engine, "95.95", "96.10")
+                await engine.reconcile_once()
+                assert engine.ledger.trade(TRADE)["bought"] == units
+                await engine.dispatch_once()
+                if scenario == "snapshot_manual_close":
+                    assert remote.mutations == [("POST", "1")]
+                    assert engine.ledger.trade(TRADE)["remaining"] == units
+                    assert (
+                        "differ from tracked LIVE ownership"
+                        in engine.live_entry_block()
+                    )
+                else:
+                    await engine.reconcile_once()
+                    assert remote.mutations == [("POST", "1"), ("POST", "2")]
+                    assert remote.orders["2"]["transactionType"] == "SELL"
+                    assert remote.orders["2"]["quantity"] == units
+                    assert engine.ledger.trade(TRADE)["remaining"] == 0
+                return
+
             if scenario == "entry_restart":
                 engine.ledger.db.close()
                 engine = open_engine()
@@ -626,3 +768,99 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
             await broker.http.aclose()
 
     asyncio.run(run())
+
+
+def test_record_verified_manual_broker_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ares.execution.datetime", Clock)
+    engine = make_engine(tmp_path / "manual-exit.sqlite3", lots=2)
+    ledger = engine.ledger
+    engine.market_state(True)
+    assert engine.ingest(replay_message(FIXTURES[0], 1, NOW)) == "entry prepared"
+    entry = ledger.active()[0]["id"]
+    with ledger.db:
+        ledger.write(
+            "UPDATE trades SET mode='LIVE',normal_order=1,state='EXIT',close_all=1"
+        )
+        ledger.write("UPDATE orders SET status='UNCERTAIN',price='75.70',broker_id='1'")
+    with pytest.raises(ValueError, match="Pause new entries"):
+        candidate(ledger.db, entry, "1")
+    ledger.status("paused", "true")
+    row = candidate(ledger.db, entry, "1")
+    remote = OrderBook("manual")
+    buy = {
+        "dhanClientId": "9901",
+        "orderId": "1",
+        "correlationId": entry,
+        "securityId": CONTRACT.security_id,
+        "transactionType": "BUY",
+        "exchangeSegment": "NSE_FNO",
+        "productType": "INTRADAY",
+        "orderType": "LIMIT",
+        "orderStatus": "TRADED",
+        "quantity": 130,
+        "filledQty": 130,
+        "price": 75.70,
+    }
+    sell = buy | {
+        "orderId": "2",
+        "correlationId": "NA",
+        "transactionType": "SELL",
+        "orderType": "MARKET",
+        "price": 57.40,
+    }
+    remote.orders.update({"1": buy, "2": sell})
+
+    def read(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        path = request.url.path
+        if path == "/v2/profile":
+            return httpx.Response(200, json={"dhanClientId": "9901"})
+        if path == "/v2/orders":
+            return httpx.Response(200, json=[buy, sell])
+        response = remote(request)
+        if path.startswith("/v2/trades/"):
+            (fill,) = response.json()
+            is_buy = path.endswith("/1")
+            when = NOW if is_buy else NOW + timedelta(minutes=4, seconds=21)
+            payload = fill | {
+                "tradedPrice": 75.05 if is_buy else 57.40,
+                "exchangeTime": when.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            return httpx.Response(200, json=[payload])
+        return response
+
+    async def verify() -> None:
+        broker = Dhan(
+            "9901",
+            "mock-token",
+            1000,
+            httpx.MockTransport(read),
+            read_only=True,
+            account_read=True,
+        )
+        try:
+            effects = await evidence(broker, "9901", row, "2")
+            record(ledger.db, row, *effects)
+            with pytest.raises(ValueError, match="unresolved native entry"):
+                record(ledger.db, row, *effects)
+        finally:
+            await broker.http.aclose()
+
+    try:
+        asyncio.run(verify())
+        closed = ledger.trade(TRADE)
+        assert (closed["bought"], closed["sold"], closed["remaining"]) == (130, 130, 0)
+        assert (closed["state"], closed["exit_trigger"]) == (
+            "CLOSED",
+            "manual broker exit",
+        )
+        assert [
+            (r["quantity"], r["price"])
+            for r in ledger.all("SELECT quantity,price FROM fills ORDER BY observed_at")
+        ] == [(130, "75.05"), (130, "57.4")]
+        assert ledger.setting("paused") == "true"
+        assert not remote.mutations
+    finally:
+        ledger.db.close()

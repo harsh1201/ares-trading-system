@@ -66,6 +66,8 @@ A bounded Telegram history poll accounts for retained messages missing from push
 
 ## Native session rollover and exposure recovery
 
+For an unresolved normal-order BUY fully offset by a separately identified manual MARKET SELL, keep entries paused and use `python -m ares.manual_exit ORIGINAL_CORRELATION BUY_ORDER_ID MANUAL_SELL_ORDER_ID` for a read-only dry run. The command requires the bound exclusive INTRADAY account, a pending close for the original trade, exact matching fills and confirmed broker flatness. While the collector is stopped, append `--apply` to record the broker fills and manual attribution in one ledger transaction. The engine lock prevents concurrent collection during the write. Confirm ledger and broker flatness before restarting and resuming.
+
 Before a new LIVE session, confirm the intended IST trading date and exact option expiry in the native policy. Refresh the instrument master and verify it contains the selected contract expiry. The dated session policy prevents entries after its configured day, and expired instruments are ineligible. Session and expiry selection are explicit operator configuration.
 
 Initial native deployment runs preflight and requires both ledgers flat. Recovery of an already deployed native profile reconciles the bound account and original correlation IDs, including when the entry mode is SHADOW. An unresolved prior-session LIVE trade blocks new LIVE admission and requires broker ownership review. ARES cannot automatically sell a previous-session trade or an expired contract.
