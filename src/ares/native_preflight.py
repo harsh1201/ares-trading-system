@@ -20,6 +20,10 @@ async def preflight() -> list[str]:
         blockers.append(
             "Normal-order LIVE requires explicit authorization for the configured session."
         )
+    if not settings.talos_broker_verified:
+        blockers.append(
+            "TALOS regular-stop amendments require account-specific broker verification."
+        )
     if not settings.native_startup_live:
         blockers.append(
             "LIVE startup has not been explicitly requested in the native profile."
@@ -37,7 +41,10 @@ async def preflight() -> list[str]:
         or not policy.expiry
         or not any(
             row.expiry == policy.expiry
-            for row in Instruments.load(ROOT / "data/instruments.csv").by_id.values()
+            for row in Instruments.load(
+                ROOT / "data/instruments.csv",
+                default_nifty_lot_size=settings.default_nifty_lot_size,
+            ).by_id.values()
         )
     ):
         blockers.append(
@@ -72,6 +79,8 @@ async def preflight() -> list[str]:
     try:
         await broker.verify_profile()
         await broker.verify_order_access()
+        if await broker.available_balance() is None:
+            blockers.append("Dhan fundlimit did not verify positive available capital.")
         scoped = policy.exclusive_intraday
         positions, orders = await broker.account(intraday_only=scoped)
         adapter = SuperOrderAdapter(

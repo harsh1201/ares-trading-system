@@ -14,13 +14,15 @@ HEADER = re.compile(
     r"^[^\w#]*(?:#(?P<id>[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?)[ \t]+)?"
     rf"(?P<type>SIGNAL DETECTED|TRADE UPDATE)(?::(?:[ \t]*{SETUP_PATTERN})?)?$"
 )
-FIELD = re.compile(r"^[^\w\r\n]*(?P<name>[A-Za-z][A-Za-z .]*?)\s*:\s*(?P<value>.+)$")
+FIELD = re.compile(r"^[^\w\r\n]*(?P<name>[A-Za-z][A-Za-z0-9 .]*?)\s*:\s*(?P<value>.+)$")
 RANGE = re.compile(rf"({NUMBER})\s*-\s*({NUMBER})")
 PRICE = re.compile(rf"({NUMBER})")
 STOP = re.compile(rf"({NUMBER})(?:\s*\(Spot Ref\))?")
 TARGETS = re.compile(rf"T1=({NUMBER})\s*\|\s*T2=({NUMBER})")
 OPTION_PRICE = re.compile(rf"₹\s*({NUMBER})")
-T2_OPTION_STOP = re.compile(rf"₹\s*({NUMBER})(?: \(Moved to T1; ATR above\))?")
+T2_OPTION_STOP = re.compile(
+    rf"₹\s*({NUMBER})(?: \((?:Moved to T1; ATR above|ATR Trailing retained)\))?"
+)
 OPTION_ENTRY = re.compile(rf"₹\s*({NUMBER})(?:\s*\(LTP:\s*₹\s*({NUMBER})\))?")
 OPTION_TARGETS = re.compile(rf"T1=₹\s*({NUMBER})\s*\|\s*T2=₹\s*({NUMBER})")
 ESTIMATED_EXIT = re.compile(rf"₹\s*({NUMBER})(?:\s*\(₹\s*([+-]?{NUMBER})\s*/\s*lot\))?")
@@ -33,7 +35,20 @@ PARTIAL = re.compile(r"Partial Exit: ([1-9][0-9]{0,7}) units\.?", re.I)
 CLOSED = frozenset(
     {"stop loss hit. trade closed.", "trade closed.", "exit full position."}
 )
-INFO = frozenset({"T1_HIT", "T2_HIT"})
+INFO = frozenset({"T1_HIT", "T2_HIT", "T2_REACHED"})
+ATR_ACTIONS = {
+    "option atr protection activated.",
+    "option atr stop loss tightened.",
+    "atr trailing stop tightened.",
+}
+SCORED_CLOSE = re.compile(
+    r"(?:Option Stop Loss Hit(?: on 5-Minute Close)?|Option SL Floor Hit(?: on 5-Minute Close)?|"
+    r"Completed 5-minute close crossed Option ATR Stop|Trailing Stop Loss Hit at Entry|"
+    r"Option-premium break-even stop hit)\. "
+    r"(?:Remaining ([1-9][0-9]{0,2})% Closed|Final ([1-9][0-9]{0,2})% Runner Closed)"
+    r" \(Score: [0-9]+ retained\)\.",
+    re.I,
+)
 TARGET_ACTION = re.compile(r"Target ([12]) Reached!", re.I)
 MODEL_BOOKED = re.compile(r"\b([1-9][0-9]{0,2})% model-booked\b", re.I)
 MODEL_RUNNER = re.compile(r"\b([1-9][0-9]{0,2})% Runner active\b", re.I)
@@ -132,6 +147,8 @@ def provisional(text: str) -> Event:
     if "Time" in fields and timestamp is None:
         return replace(base, reason="invalid provider timestamp")
     if header["type"] == "SIGNAL DETECTED":
+        if fields.get("Option", "").startswith("Option prices unavailable ("):
+            return replace(base, reason="option prices unavailable")
         try:
             if fields.keys() - {
                 "Time",
@@ -158,6 +175,8 @@ def provisional(text: str) -> Event:
         "New SL",
         "Status",
         "Trigger Source",
+        "Spot T2",
+        "Time reference",
         "Active Option SL",
         "Option SL",
         "Estimated Option Exit",
@@ -198,23 +217,35 @@ def update(fields: dict[str, str], base: Event) -> Event:
     runner = RUNNER_CLOSED.fullmatch(action) or TRAILING_AT_ENTRY_CLOSED.fullmatch(
         action
     )
+    scored_close = SCORED_CLOSE.fullmatch(action)
+    if status == "T2_TOUCHED":
+        return replace(base, kind=Kind.INFO)
+    if status in {"SL_HIT", "ATR_SL_HIT", "OPTION_SL_FLOOR_HIT"} or (
+        status is not None and re.fullmatch(r"STOPPED_OUT(?:_[A-Z0-9_]{1,40})?", status)
+    ):
+        return replace(base, kind=Kind.EXIT)
     if status == "CLOSED" and (
         action.casefold() in CLOSED
         or INITIAL_OPTION_STOP_CLOSED.fullmatch(action)
         or INDEX_STOP_BEFORE_T1_CLOSED.fullmatch(action)
         or (runner and int(runner[1]) <= 100)
+        or (scored_close and int(scored_close[1] or scored_close[2]) <= 100)
     ):
         return replace(base, kind=Kind.EXIT)
     partial = PARTIAL.fullmatch(action)
     if status == "PARTIAL_EXIT" and partial:
         return replace(base, kind=Kind.PARTIAL, units=int(partial[1]))
     target = TARGET_ACTION.match(action)
+    if target and status == "T2_REACHED" and target[1] != "2":
+        return replace(base, reason="target action disagrees with status")
     if "Option SL" in fields:
         if status not in {"T2_HIT", "T2_REACHED"} or not target or target[1] != "2":
             return replace(base, reason="unexpected update field")
         base = replace(
             base, option_stop=optional_price(fields, "Option SL", T2_OPTION_STOP)
         )
+    if action.casefold() in ATR_ACTIONS and active_stop:
+        return replace(base, kind=Kind.STOP, status="OPTION_SL_UPDATED")
     if (status in INFO and action) or (
         status == "T2_REACHED" and target and target[1] == "2"
     ):
@@ -237,6 +268,13 @@ def update(fields: dict[str, str], base: Event) -> Event:
                 base,
                 kind=Kind.INFO,
                 status=f"T{target[1]}_HIT",
+                protection_mode=(
+                    "ATR"
+                    if "ATR Trailing retained" in fields.get("Option SL", "")
+                    else "T1_FLOOR"
+                    if "Moved to T1; ATR above" in fields.get("Option SL", "")
+                    else None
+                ),
                 model_booked_pct=booked_pct,
                 model_runner_pct=runner_pct,
             )

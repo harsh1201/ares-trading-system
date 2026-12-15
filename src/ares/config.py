@@ -131,8 +131,69 @@ class Settings:
     normal_live_validation_day: date | None = None
     native_startup_live: bool = False
     native_provider_max_age: int | None = None
+    sl_limit_gap_pts: Decimal = Decimal("2.00")
+    one_lot_hold_t1: bool = False
+    dynamic_sizing_enabled: bool = False
+    fixed_lots: int = 1
+    risk_per_trade_pct: Decimal = Decimal("4.0")
+    max_lots_cap: int | None = None
+    default_nifty_lot_size: int = 65
+    entry_watchdog_sec: float = 1.5
+    entry_slippage_pts: Decimal = Decimal("1.50")
+    entry_chase_step_pts: Decimal = Decimal("1.00")
+    entry_max_retries: int = 2
+    entry_max_chase_pts: Decimal = Decimal("3.00")
+    entry_max_chase_pct: Decimal = Decimal("5.0")
+    entry_max_sl_inflation_pct: Decimal = Decimal("15.0")
+    exit_watchdog_sec: float = 3.0
+    exit_max_retries: int = 2
+    exit_chase_step_pts: Decimal = Decimal("1.50")
+    talos_broker_verified: bool = False
 
     def __post_init__(self) -> None:
+        if (
+            any(
+                type(value) is not bool
+                for value in (
+                    self.one_lot_hold_t1,
+                    self.dynamic_sizing_enabled,
+                    self.talos_broker_verified,
+                )
+            )
+            or any(
+                type(value) is not int or value < 1
+                for value in (self.fixed_lots, self.default_nifty_lot_size)
+            )
+            or (
+                self.max_lots_cap is not None
+                and (type(self.max_lots_cap) is not int or self.max_lots_cap < 1)
+            )
+            or any(
+                type(value) is not int or value < 0
+                for value in (self.entry_max_retries, self.exit_max_retries)
+            )
+            or any(
+                type(value) not in (int, float)
+                or not math.isfinite(value)
+                or value <= 0
+                for value in (self.entry_watchdog_sec, self.exit_watchdog_sec)
+            )
+            or any(
+                not value.is_finite() or value <= 0
+                for value in (
+                    self.sl_limit_gap_pts,
+                    self.risk_per_trade_pct,
+                    self.entry_slippage_pts,
+                    self.entry_chase_step_pts,
+                    self.entry_max_chase_pts,
+                    self.entry_max_chase_pct,
+                    self.entry_max_sl_inflation_pct,
+                    self.exit_chase_step_pts,
+                )
+            )
+            or self.risk_per_trade_pct > 100
+        ):
+            raise ValueError("invalid TALOS execution settings")
         if type(self.provider_format_confirmed) is not bool:
             raise ValueError("provider_format_confirmed must be a TOML boolean")
         if self.shadow_provider_max_age is not None and (
@@ -294,12 +355,25 @@ def load_settings(*, native: bool = False) -> Settings:
                 raise ValueError("chat_id must be an integer and unique")
             sources[chat] = source["parser"]
             trusted_senders[chat] = frozenset(source.get("trusted_senders", []))
+        runtime = dict(raw.get("runtime", {}))
+        for key in (
+            "sl_limit_gap_pts",
+            "risk_per_trade_pct",
+            "entry_slippage_pts",
+            "entry_chase_step_pts",
+            "entry_max_chase_pts",
+            "entry_max_chase_pct",
+            "entry_max_sl_inflation_pct",
+            "exit_chase_step_pts",
+        ):
+            if key in runtime:
+                runtime[key] = Decimal(str(runtime[key]))
         return Settings(
             sources=sources,
             trusted_senders=trusted_senders,
             shadow=policy_from(raw["shadow"]),
             live=policy_from(raw["live"]) if "live" in raw else None,
-            **raw.get("runtime", {}),
+            **runtime,
         )
     except (OSError, KeyError, TypeError, ValueError, InvalidOperation) as exc:
         raise ValueError(f"invalid configuration in {path.name}: {exc}") from None

@@ -384,6 +384,7 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
                     broker, approved_account="9901", intraday_only=True
                 ),
                 normal_native=True,
+                legacy_native_fixture=True,
             )
             engine.recover()
             engine.native_order_access = True

@@ -45,8 +45,6 @@ CREATE TABLE IF NOT EXISTS orders (
     t1_tranche INTEGER NOT NULL DEFAULT 0, cancel_requested_at TEXT,
     sent_at TEXT, day_exit INTEGER NOT NULL DEFAULT 0
 );
-CREATE UNIQUE INDEX IF NOT EXISTS one_pending_order ON orders(trade)
-    WHERE status IN ('PREPARED','SENDING','OPEN','UNCERTAIN');
 CREATE INDEX IF NOT EXISTS orders_trade_side ON orders(trade, side);
 CREATE TABLE IF NOT EXISTS fills (
     order_id TEXT NOT NULL REFERENCES orders(id), fill_id TEXT NOT NULL,
@@ -179,6 +177,60 @@ class Ledger:
                 "ALTER TABLE orders ADD COLUMN t1_tranche INTEGER NOT NULL DEFAULT 0"
             )
         self.write("CREATE INDEX IF NOT EXISTS latency_session ON latency(observed_at)")
+        self.migrate_parity()
+
+    def migrate_parity(self) -> None:
+        """Install the two order slots and durable native execution state."""
+        columns = {
+            "trades": {
+                "parity": "INTEGER NOT NULL DEFAULT 0",
+                "entry_anchor": "TEXT",
+                "entry_ceiling": "TEXT",
+                "initial_lots": "INTEGER",
+                "t1_handled": "INTEGER NOT NULL DEFAULT 0",
+                "highest_milestone": "INTEGER NOT NULL DEFAULT 0",
+                "atr_active": "INTEGER NOT NULL DEFAULT 0",
+                "locked_option_sl": "TEXT",
+                "protection_mode": "TEXT",
+                "milestone_at": "TEXT",
+                "atr_at": "TEXT",
+                "stop_target": "TEXT",
+                "hold_t1": "INTEGER NOT NULL DEFAULT 0",
+                "exit_units": "INTEGER NOT NULL DEFAULT 0",
+                "exit_kind": "TEXT",
+                "exit_started": "TEXT",
+                "exit_attempt": "INTEGER NOT NULL DEFAULT 0",
+                "exit_price": "TEXT",
+                "sl_failures": "INTEGER NOT NULL DEFAULT 0",
+                "manual_stop": "TEXT",
+            },
+            "orders": {
+                "pending_quantity": "INTEGER",
+                "pending_price": "TEXT",
+                "pending_trigger": "TEXT",
+                "modify_count": "INTEGER NOT NULL DEFAULT 0",
+                "first_stop_price": "TEXT",
+                "rejected_quantity": "INTEGER",
+                "rejected_trigger": "TEXT",
+            },
+        }
+        with self.db:
+            self.write("BEGIN IMMEDIATE")
+            for table, additions in columns.items():
+                present = {
+                    row["name"] for row in self.all(f"PRAGMA table_info({table})")
+                }
+                for name, definition in additions.items():
+                    if name not in present:
+                        self.write(
+                            f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
+                        )
+            for name, test in (("regular", "IS NULL"), ("stop", "IS NOT NULL")):
+                self.write(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS one_pending_{name}_order "
+                    f"ON orders(trade) WHERE status IN {PENDING} AND trigger_price {test}"
+                )
+            self.write("DROP INDEX IF EXISTS one_pending_order")
 
     def write(self, statement: str, values: tuple = ()) -> sqlite3.Cursor:
         return self.db.execute(statement, values)

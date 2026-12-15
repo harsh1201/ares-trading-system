@@ -20,6 +20,7 @@ from ares.runtime_log import lifecycle
 
 HEADER = Struct("<BHBI")
 TRADE_TIME = Struct("<I")
+LAST_PRICE = Struct("<f")
 DEPTH = Struct("<IIHHff")
 FULL_SIZE = 162
 FULL_DEPTH_OFFSET = 62
@@ -47,12 +48,14 @@ def full_book(
         return None
     bid_qty, ask_qty, _, _, bid, ask = DEPTH.unpack_from(packet, FULL_DEPTH_OFFSET)
     # Use the Dhan SDK's two-decimal NIFTY bid/ask decoding convention.
+    ltp = Decimal(f"{LAST_PRICE.unpack_from(packet, HEADER.size)[0]:.2f}")
     return str(security), Quote(
         Decimal(f"{bid:.2f}"),
         Decimal(f"{ask:.2f}"),
         bid_qty,
         ask_qty,
         perf_counter_ns(),
+        ltp if ltp.is_finite() and ltp > 0 else None,
     )
 
 

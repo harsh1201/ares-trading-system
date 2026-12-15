@@ -17,13 +17,17 @@ from websockets.exceptions import WebSocketException
 from ares.models import IST, Fill, Quote, Side, Snapshot, Ticket
 
 SEGMENT = "NSE_FNO"
-TERMINAL = frozenset({"TRADED", "CANCELLED", "REJECTED", "EXPIRED"})
-PENDING = frozenset({"TRANSIT", "PENDING", "PART_TRADED", "CONFIRM"})
+TERMINAL = frozenset({"TRADED", "FILLED", "CANCELLED", "REJECTED", "EXPIRED"})
+PENDING = frozenset({"TRANSIT", "PENDING", "PART_TRADED", "CONFIRM", "OPEN"})
 ABORTED = object()
 
 
 class BrokerError(Exception):
     """Sanitized transport failure. A mutation can have succeeded."""
+
+
+class DefinitiveRejection(BrokerError):
+    """Dhan rejected the submitted mutation before accepting an order."""
 
 
 class LiveBroker(Protocol):
@@ -82,7 +86,8 @@ class Dhan:
                 self.account_read
                 and method == "GET"
                 and (
-                    path in {"positions", "orders", "super/orders", "ip/getIP"}
+                    path
+                    in {"positions", "orders", "super/orders", "ip/getIP", "fundlimit"}
                     or re.fullmatch(
                         r"(?:orders|trades)/[0-9]+|orders/external/[A-Za-z0-9_-]+", path
                     )
@@ -112,6 +117,23 @@ class Dhan:
             result.raise_for_status()
             return result.json()
         except httpx.HTTPStatusError as exc:
+            if (
+                method in {"POST", "PUT"}
+                and path.startswith("orders")
+                and result.status_code in {400, 403, 422}
+            ):
+                try:
+                    rejected = result.json()
+                except ValueError:
+                    rejected = None
+                if (
+                    isinstance(rejected, dict)
+                    and rejected.get("errorCode")
+                    and rejected.get("errorMessage")
+                ):
+                    raise DefinitiveRejection(
+                        f"Dhan rejected order HTTP {result.status_code}"
+                    ) from None
             raise BrokerError(f"Dhan HTTP {exc.response.status_code}") from None
         except (httpx.RequestError, ValueError):
             raise BrokerError("Dhan transport or response failure") from None
@@ -141,7 +163,65 @@ class Dhan:
         )
         return None if data is ABORTED else order_id(data)
 
-    async def snapshot(self, ticket: Ticket, broker_id: str | None) -> Snapshot:
+    async def available_balance(self) -> Decimal | None:
+        """Read account-wide funds. A failed or invalid read authorizes zero lots."""
+        try:
+            data = await self.request("GET", "fundlimit")
+            if (
+                not isinstance(data, dict)
+                or str(data.get("dhanClientId", self.client_id)) != self.client_id
+            ):
+                return None
+            raw = data.get("availabelBalance", data.get("availableBalance"))
+            if isinstance(raw, bool):
+                return None
+            amount = Decimal(str(raw))
+            return amount if amount.is_finite() and amount > 0 else None
+        except (BrokerError, InvalidOperation):
+            return None
+
+    async def modify_stop_loss(
+        self,
+        broker_id: str,
+        quantity: int,
+        price: Decimal,
+        trigger: Decimal,
+        before: Callable[[], bool],
+    ) -> None:
+        """Amend the existing regular stop. Verify the resulting terms separately."""
+        if quantity <= 0 or not 0 < price < trigger:
+            raise ValueError("invalid stop amendment")
+        data = await self.request(
+            "PUT",
+            f"orders/{broker_id}",
+            {
+                "dhanClientId": self.client_id,
+                "orderId": broker_id,
+                "orderType": "STOP_LOSS",
+                "legName": "ENTRY_LEG",
+                "quantity": quantity,
+                "price": float(price),
+                "triggerPrice": float(trigger),
+                "disclosedQuantity": 0,
+                "validity": "DAY",
+            },
+            before=before,
+        )
+        if data is ABORTED:
+            raise DefinitiveRejection("amendment retired before dispatch")
+        if order_id(data) != broker_id:
+            raise BrokerError("invalid amendment acknowledgement")
+        if data.get("orderStatus") == "REJECTED":
+            raise DefinitiveRejection("stop amendment rejected")
+
+    async def snapshot(
+        self,
+        ticket: Ticket,
+        broker_id: str | None,
+        *,
+        pending_terms: tuple[int, Decimal, Decimal] | None = None,
+        original_stop_price: Decimal | None = None,
+    ) -> Snapshot:
         path = (
             f"orders/{broker_id}"
             if broker_id
@@ -152,6 +232,24 @@ class Dhan:
         try:
             remote = order_id(data)
             status = data["orderStatus"]
+            terms = None
+            quantity = int(data["quantity"])
+            if ticket.trigger is not None:
+                terms = (
+                    quantity,
+                    Decimal(str(data["price"])),
+                    Decimal(str(data["triggerPrice"])),
+                )
+                if (
+                    data["orderType"] != "STOP_LOSS"
+                    or terms
+                    not in (
+                        (ticket.quantity, ticket.price, ticket.trigger),
+                        pending_terms,
+                    )
+                    or (ticket.parity and data["validity"] != "DAY")
+                ):
+                    raise ValueError
             if (
                 (broker_id and remote != broker_id)
                 or data["correlationId"] != ticket.correlation
@@ -159,12 +257,14 @@ class Dhan:
                 or data["transactionType"] != ticket.side
                 or data["exchangeSegment"] != SEGMENT
                 or data["productType"] != ticket.product
-                or int(data["quantity"]) != ticket.quantity
+                or (terms is None and quantity != ticket.quantity)
+                or str(data.get("dhanClientId", self.client_id)) != self.client_id
                 or (
-                    ticket.trigger is not None
+                    ticket.parity
+                    and terms is None
                     and (
-                        data["orderType"] != "STOP_LOSS"
-                        or Decimal(str(data["triggerPrice"])) != ticket.trigger
+                        data["orderType"] != "LIMIT"
+                        or data["validity"] != "DAY"
                         or Decimal(str(data["price"])) != ticket.price
                     )
                 )
@@ -189,9 +289,13 @@ class Dhan:
                     if isinstance(detail, str) and detail.strip()
                     else "Dhan rejected the order without a reason"
                 )
-            if count == 0 and status not in {"TRADED", "PART_TRADED"}:
+            if count == 0 and status not in {"TRADED", "FILLED", "PART_TRADED"}:
                 return Snapshot(
-                    remote, status, observed_ns=perf_counter_ns(), note=note
+                    remote,
+                    status,
+                    observed_ns=perf_counter_ns(),
+                    note=note,
+                    terms=terms,
                 )
             raw_fills = await self.request("GET", f"trades/{remote}")
             if not isinstance(raw_fills, list):
@@ -217,20 +321,35 @@ class Dhan:
                     or not price.is_finite()
                     or price <= 0
                     or (ticket.side == Side.BUY and price > ticket.price)
-                    or (ticket.side == Side.SELL and price < ticket.price)
+                    or (
+                        ticket.side == Side.SELL
+                        and price
+                        < (
+                            original_stop_price
+                            if original_stop_price is not None
+                            else ticket.price
+                        )
+                    )
                 ):
                     raise ValueError
                 fills.append(fill)
             total = sum(fill.quantity for fill in fills)
             if (
                 len({fill.id for fill in fills}) != len(fills)
-                or total > ticket.quantity
+                or total > quantity
                 or (count is not None and total != count)
-                or (status == "TRADED" and total != ticket.quantity)
-                or (status == "PART_TRADED" and not 0 < total < ticket.quantity)
+                or (status in {"TRADED", "FILLED"} and total != quantity)
+                or (status == "PART_TRADED" and not 0 < total < quantity)
             ):
                 raise ValueError
-            return Snapshot(remote, status, tuple(fills), perf_counter_ns(), note)
+            return Snapshot(
+                remote,
+                "TRADED" if status == "FILLED" else status,
+                tuple(fills),
+                perf_counter_ns(),
+                note,
+                terms,
+            )
         except (KeyError, TypeError, ValueError, InvalidOperation):
             raise BrokerError(
                 "Dhan order or fills failed ownership validation"
@@ -275,6 +394,20 @@ class Dhan:
             return net, active
         except (AttributeError, KeyError, TypeError, ValueError):
             raise BrokerError("Dhan account snapshot invalid") from None
+
+    async def scoped_positions(self) -> dict[tuple[str, str], int]:
+        rows = await self.request("GET", "positions")
+        try:
+            if not isinstance(rows, list):
+                raise ValueError
+            result: dict[tuple[str, str], int] = {}
+            for row in rows:
+                if self.in_account_scope(row, True):
+                    key = str(row["securityId"]), row["productType"]
+                    result[key] = result.get(key, 0) + int(row["netQty"])
+            return result
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise BrokerError("Dhan positions invalid") from None
 
     async def quote_book(self, security_ids: list[str]) -> dict[str, Any]:
         data = await self.request(

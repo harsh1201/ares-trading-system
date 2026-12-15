@@ -22,6 +22,25 @@ provider_format_confirmed = false
 # normal_live_validation_day = 2026-12-15  # Explicit authorization for this configured IST session only.
 # native_startup_live = false  # Explicit request. Account, protection and runtime gates still apply.
 # native_provider_max_age = 180  # Optional native LIVE policy. Telegram freshness remains max_age.
+# Native TALOS defaults. Broker verification is a separate LIVE release gate.
+# talos_broker_verified = false
+# sl_limit_gap_pts = 2.00
+# one_lot_hold_t1 = false
+# dynamic_sizing_enabled = false
+# fixed_lots = 1  # Existing live.lots and local fixed-lot overrides are supported.
+# risk_per_trade_pct = 4.0
+# max_lots_cap omitted means uncapped by policy.
+# default_nifty_lot_size = 65
+# entry_watchdog_sec = 1.5
+# entry_slippage_pts = 1.50
+# entry_chase_step_pts = 1.00
+# entry_max_retries = 2
+# entry_max_chase_pts = 3.00
+# entry_max_chase_pct = 5.0
+# entry_max_sl_inflation_pct = 15.0
+# exit_watchdog_sec = 3.0
+# exit_max_retries = 2
+# exit_chase_step_pts = 1.50
 # Provisional managed SHADOW research setting. Telegram freshness remains max_age.
 # shadow_provider_max_age = 180
 max_age = 8.0

@@ -1,0 +1,619 @@
+"""Verify the live TALOS entry point with a deterministic Dhan order book."""
+
+import asyncio
+import json
+import sqlite3
+from dataclasses import replace
+from datetime import datetime, timedelta
+from datetime import time as clock_time
+from decimal import Decimal
+from pathlib import Path
+from time import perf_counter_ns
+from typing import Any
+
+import httpx
+import pytest
+from test_independent_shadow import (
+    CONTRACT,
+    FIXTURES,
+    NOW,
+    SOURCE,
+    make_engine,
+    replay_message,
+)
+
+from ares.broker import Dhan
+from ares.config import Policy, Settings
+from ares.execution import Engine
+from ares.ledger import Ledger
+from ares.market_data import Quotes
+from ares.models import Kind, Mode, Quote
+from ares.parsers import provisional
+from ares.super_orders import SuperOrderAdapter
+from ares.talos import entry_ceiling, exit_seed, order_lots, round_tick, stop_limit
+
+D = Decimal
+
+
+class DhanBook:
+    def __init__(self, *, scenario: str = ""):
+        self.orders: dict[str, dict[str, Any]] = {}
+        self.fills: dict[str, list[dict[str, Any]]] = {}
+        self.transcript: list[tuple[str, str, dict[str, Any]]] = []
+        self.scenario = scenario
+        self.external_reduction = 0
+
+    @property
+    def net(self) -> int:
+        return (
+            sum(
+                (1 if row["transactionType"] == "BUY" else -1) * row["filledQty"]
+                for row in self.orders.values()
+            )
+            - self.external_reduction
+        )
+
+    def fill(self, oid: str, units: int, price: float) -> None:
+        row = self.orders[oid]
+        fills = self.fills.setdefault(oid, [])
+        fills.append(
+            {
+                **row,
+                "exchangeTradeId": f"{oid}-{len(fills)}",
+                "tradedQuantity": units,
+                "tradedPrice": price,
+            }
+        )
+        row["filledQty"] += units
+        row["orderStatus"] = (
+            "TRADED" if row["filledQty"] == row["quantity"] else "PART_TRADED"
+        )
+        assert self.net >= 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/v2/")
+        method = request.method
+        body = json.loads(request.content) if request.content else {}
+        self.transcript.append((method, path, body))
+        if method == "GET":
+            if path == "fundlimit":
+                result: Any = {"dhanClientId": "9901", "availabelBalance": 100000}
+            elif path == "positions":
+                result = [
+                    {
+                        "securityId": CONTRACT.security_id,
+                        "dhanClientId": "9901",
+                        "exchangeSegment": "NSE_FNO",
+                        "productType": "INTRADAY",
+                        "netQty": self.net,
+                    },
+                    {
+                        "securityId": CONTRACT.security_id,
+                        "exchangeSegment": "NSE_FNO",
+                        "productType": "MARGIN",
+                        "netQty": 10000,
+                    },
+                ]
+            elif path == "super/orders":
+                result = []
+            elif path == "orders":
+                result = list(self.orders.values())
+            elif path.startswith("orders/external/"):
+                result = next(
+                    row
+                    for row in self.orders.values()
+                    if row["correlationId"] == path.split("/")[-1]
+                )
+            elif path.startswith("orders/"):
+                result = [self.orders[path.split("/")[-1]]]
+            elif path.startswith("trades/"):
+                result = self.fills.get(path.split("/")[-1], [])
+            else:
+                raise AssertionError(path)
+            return httpx.Response(200, json=result)
+        if method == "POST":
+            assert path == "orders" and body["validity"] == "DAY"
+            oid = str(len(self.orders) + 1)
+            assert body["orderType"] in {"LIMIT", "STOP_LOSS"}
+            self.orders[oid] = {
+                **body,
+                "orderId": oid,
+                "orderStatus": "PENDING",
+                "filledQty": 0,
+            }
+            if body["orderType"] == "LIMIT":
+                if body["transactionType"] == "BUY":
+                    if self.scenario in {"partial-entry", "partial-entry-working"}:
+                        self.fill(oid, 65, body["price"])
+                    elif self.scenario not in {"entry-chase", "uncertain-entry"}:
+                        self.fill(oid, body["quantity"], body["price"])
+                else:
+                    working = sum(
+                        row["quantity"] - row["filledQty"]
+                        for row in self.orders.values()
+                        if row["transactionType"] == "SELL"
+                        and row["orderStatus"] in {"PENDING", "PART_TRADED"}
+                    )
+                    assert working <= self.net
+                    if self.scenario == "partial-exit" and oid == "3":
+                        self.fill(oid, 65, body["price"])
+                    elif self.scenario not in {
+                        "zero-exit",
+                        "uncertain-exit",
+                        "partial-exit",
+                    }:
+                        self.fill(oid, body["quantity"], body["price"])
+            elif self.scenario == "hard-stop-failure":
+                self.orders[oid]["orderStatus"] = "REJECTED"
+            return httpx.Response(
+                200,
+                json={"orderId": oid, "orderStatus": self.orders[oid]["orderStatus"]},
+            )
+        oid = path.split("/")[-1]
+        row = self.orders[oid]
+        if method == "PUT":
+            assert body["orderId"] == oid and body["legName"] == "ENTRY_LEG"
+            if self.scenario == "wick":
+                self.fill(oid, row["quantity"] - row["filledQty"], row["price"])
+                return httpx.Response(
+                    400, json={"errorCode": "DH-FIXTURE", "errorMessage": "stop filled"}
+                )
+            if self.scenario == "atr-rejected" and body["triggerPrice"] > 145:
+                return httpx.Response(
+                    400,
+                    json={"errorCode": "DH-FIXTURE", "errorMessage": "invalid trigger"},
+                )
+            row.update(body)
+            if self.scenario == "lost-put":
+                raise httpx.ReadTimeout("fixture lost acknowledgement", request=request)
+        elif method == "DELETE":
+            if (
+                self.scenario
+                not in {"uncertain-exit", "uncertain-entry", "partial-entry-working"}
+                or row["orderType"] == "STOP_LOSS"
+            ):
+                row["orderStatus"] = "CANCELLED"
+        else:
+            raise AssertionError(method)
+        return httpx.Response(
+            202, json={"orderId": oid, "orderStatus": row["orderStatus"]}
+        )
+
+    @property
+    def mutations(self) -> list[tuple[str, str, dict[str, Any]]]:
+        return [item for item in self.transcript if item[0] != "GET"]
+
+
+def test_prices_sizing_and_rounding() -> None:
+    cfg = make_config()
+    args = D("100"), D("90")
+    assert entry_ceiling(*args, D("110"), D(".05"), cfg) == D("101.50")
+    assert entry_ceiling(*args, D("101"), D(".05"), cfg) == D("100.95")
+    assert entry_ceiling(*args, D("0"), D(".05"), cfg) == D("101.50")
+    assert stop_limit(D("96.40"), D(".05"), D(2)) == D("94.40")
+    assert round_tick(D("96.425"), D(".05")) == D("96.45")
+    assert exit_seed(D(50), D(".05")) == D("49.50")
+    assert order_lots(D("6597"), D("101.50"), D(90), 65, 1, cfg)[0] == 0
+    assert order_lots(D("6597.50"), D("101.50"), D(90), 65, 1, cfg)[0] == 1
+    dynamic = replace(cfg, dynamic_sizing_enabled=True)
+    assert order_lots(D(100000), D("101.50"), D(90), 65, 1, dynamic) == (5, "")
+    assert order_lots(D(100000), D("101.50"), D(90), 65, 1, dynamic, D(20)) == (3, "")
+    assert order_lots(
+        D(100000), D("101.50"), D(90), 65, 1, replace(dynamic, max_lots_cap=3)
+    ) == (3, "")
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"availabelBalance": "123.45", "availableBalance": 900}, D("123.45")),
+        ({"availableBalance": "12"}, D(12)),
+        ({"availabelBalance": 0, "availableBalance": 100}, None),
+        ({"availabelBalance": -1}, None),
+        ({"availabelBalance": True}, None),
+        ({"availabelBalance": "Infinity"}, None),
+        ({"availabelBalance": "NaN"}, None),
+        ({"availabelBalance": "malformed"}, None),
+        ({"availabelBalance": 99, "dhanClientId": "different"}, None),
+        ([], None),
+    ],
+)
+def test_raw_fundlimit(payload: Any, expected: Decimal | None) -> None:
+    def read(request: httpx.Request) -> httpx.Response:
+        assert (request.method, request.url.path) == ("GET", "/v2/fundlimit")
+        return httpx.Response(200, json=payload)
+
+    async def check() -> None:
+        broker = Dhan(
+            "9901",
+            "mock-only",
+            1000,
+            httpx.MockTransport(read),
+            read_only=True,
+            account_read=True,
+        )
+        try:
+            assert await broker.available_balance() == expected
+        finally:
+            await broker.http.aclose()
+
+    asyncio.run(check())
+
+
+def make_config() -> Settings:
+    return Settings(sources={}, shadow=Policy(1, CONTRACT.expiry, 0, "INTRADAY", D(0)))
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "Initial option-premium SL hit. Trade Closed (Score: 0).",
+        "Index Stop Loss Hit before T1. 100% Closed (Score: 0).",
+        "Option Stop Loss Hit. Remaining 50% Closed (Score: 50 retained).",
+        "Option Stop Loss Hit. Final 20% Runner Closed (Score: 80 retained).",
+        "Completed 5-minute close crossed Option ATR Stop. Remaining 50% Closed (Score: 50 retained).",
+        "Option Stop Loss Hit on 5-Minute Close. Final 20% Runner Closed (Score: 80 retained).",
+        "Option SL Floor Hit. Final 20% Runner Closed (Score: 80 retained).",
+        "Option SL Floor Hit on 5-Minute Close. Final 20% Runner Closed (Score: 80 retained).",
+        "Trailing Stop Loss Hit at Entry. Remaining 50% Closed (Score: 50 retained).",
+        "Trailing Stop Loss Hit at Entry. Final 20% Runner Closed (Score: 80 retained).",
+        "Option-premium break-even stop hit. Remaining 50% Closed (Score: 50 retained).",
+        "Option-premium break-even stop hit. Final 20% Runner Closed (Score: 80 retained).",
+        "Stop Loss Hit. Trade Closed.",
+        "Trade Closed.",
+        "Exit full position.",
+    ],
+)
+def test_terminal_parser(action: str) -> None:
+    assert (
+        provisional(f"#LAB-472 TRADE UPDATE\nAction: {action}\nStatus: CLOSED").kind
+        == Kind.EXIT
+    )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "SL_HIT",
+        "STOPPED_OUT",
+        "STOPPED_OUT_PRE_T1",
+        "ATR_SL_HIT",
+        "OPTION_SL_FLOOR_HIT",
+    ],
+)
+def test_terminal_status_aliases(status: str) -> None:
+    assert provisional(f"#LAB-472 TRADE UPDATE\nStatus: {status}").kind == Kind.EXIT
+
+
+def test_t2_touch_is_informational() -> None:
+    text = "#LAB-472 TRADE UPDATE\nStatus: T2_TOUCHED\nSpot T2: 25040\nTime reference: 10:15 IST"
+    event = provisional(text)
+    assert (event.kind, event.status) == (Kind.INFO, "T2_TOUCHED")
+
+
+@pytest.mark.parametrize("status", ["T1_HIT", "T2_REACHED"])
+@pytest.mark.parametrize(
+    "action",
+    [
+        "Option ATR Protection Activated.",
+        "Option ATR Stop Loss Tightened.",
+        "ATR trailing stop tightened.",
+    ],
+)
+def test_atr_parser(action: str, status: str) -> None:
+    event = provisional(
+        f"#LAB-472 TRADE UPDATE\nAction: {action}\nStatus: {status}\nActive Option SL: ₹ 101.50"
+    )
+    assert event.kind == Kind.STOP and event.active_option_stop == D("101.50")
+
+
+@pytest.mark.parametrize("status", ["T2_HIT", "T2_REACHED"])
+@pytest.mark.parametrize("suffix", ["Moved to T1; ATR above", "ATR Trailing retained"])
+def test_t2_parser(status: str, suffix: str) -> None:
+    event = provisional(
+        f"#LAB-472 TRADE UPDATE\nAction: Target 2 Reached!\nStatus: {status}\nOption SL: ₹ 120 ({suffix})"
+    )
+    assert (
+        event.kind == Kind.INFO
+        and event.status == "T2_HIT"
+        and event.option_stop == 120
+    )
+
+
+@pytest.mark.parametrize(
+    "broker_case",
+    [
+        "",
+        "lost-put",
+        "partial-entry",
+        "hard-stop-failure",
+        "entry-chase",
+        "zero-exit",
+        "uncertain-exit",
+        "hold-one",
+        "uncertain-entry",
+        "partial-entry-working",
+        "partial-exit",
+        "wick",
+        "external-stop",
+        "atr-rejected",
+        "partial-stop",
+        "external-trim",
+        "external-flat",
+    ],
+)
+def test_native_talos_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker_case: str
+) -> None:
+    async def run() -> None:
+        lot_count = 1 if broker_case == "hold-one" else 3
+        base = make_engine(tmp_path / "shadow.sqlite3", lots=lot_count)
+        base.ledger.db.close()
+        settings = replace(
+            base.settings,
+            live=replace(
+                base.settings.shadow,
+                entry_buffer_inr=None,
+                confirmed=True,
+                exclusive_intraday=True,
+                session_day=NOW.date(),
+                session_start=clock_time(9, 15),
+                session_end=clock_time(15),
+            ),
+            native_live_account="9901",
+            normal_live_validation_day=NOW.date(),
+            native_startup_live=True,
+            trusted_senders={SOURCE: frozenset({SOURCE})},
+            talos_broker_verified=True,
+            one_lot_hold_t1=broker_case == "hold-one",
+        )
+        now = NOW
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+
+        monkeypatch.setattr("ares.execution.datetime", Clock)
+        remote = DhanBook(scenario=broker_case)
+        adapter = Dhan("9901", "mock-only", 1000, httpx.MockTransport(remote))
+        ledger = Ledger(tmp_path / "talos.sqlite3")
+        engine = Engine(
+            settings,
+            ledger,
+            base.instruments,
+            Quotes(3, 8),
+            adapter,
+            "secret",
+            native=SuperOrderAdapter(
+                adapter, approved_account="9901", intraday_only=True
+            ),
+            normal_native=True,
+        )
+        engine.recover()
+        engine.mode = Mode.LIVE
+        engine.startup_live_pending = False
+        engine.telegram_ready = engine.native_order_access = True
+        engine.market_state(True)
+
+        def quote(bid: str = "96.00") -> None:
+            price = D(bid)
+            engine.observe_market_quote(
+                CONTRACT.security_id,
+                Quote(price, price + D(".10"), 650, 650, perf_counter_ns(), price),
+            )
+
+        async def pump(n: int, seconds: float = 0, bid: str = "96.00") -> None:
+            nonlocal now
+            for _ in range(n):
+                now += timedelta(seconds=seconds)
+                quote(bid)
+                await engine.reconcile_once()
+
+        try:
+            quote()
+            await engine.reconcile_once()
+            assert (
+                engine.ingest(replay_message(FIXTURES[0], 1, now)) == "entry prepared"
+            )
+            await pump(1)
+            assert remote.orders["1"]["transactionType"] == "BUY"
+            if broker_case == "uncertain-entry":
+                await pump(5, 1.0)
+                assert len(remote.orders) == 1
+                assert [(method, path) for method, path, _ in remote.mutations] == [
+                    ("POST", "orders"),
+                    ("DELETE", "orders/1"),
+                ]
+                state = ledger.one("SELECT note FROM trades")
+                assert state is not None and state["note"] == "ENTRY_CANCEL_UNCONFIRMED"
+                return
+            if broker_case == "entry-chase":
+                await pump(8, 1.25)
+                buy = [item for item in remote.mutations if item[0] == "POST"]
+                assert 2 <= len(buy) <= 3
+                assert [item[2]["price"] for item in buy] == sorted(
+                    {item[2]["price"] for item in buy}
+                )
+                assert remote.net == 0
+                return
+            await pump(5)
+            row = ledger.one("SELECT * FROM ownership")
+            assert row is not None
+            if broker_case == "hard-stop-failure":
+                assert row["remaining"] == 0 and row["state"] == "CLOSED"
+                assert [order["orderType"] for order in remote.orders.values()] == [
+                    "LIMIT",
+                    "STOP_LOSS",
+                    "STOP_LOSS",
+                    "LIMIT",
+                ]
+                return
+            assert remote.orders["2"]["orderType"] == "STOP_LOSS"
+            assert (
+                D(str(remote.orders["2"]["triggerPrice"]))
+                - D(str(remote.orders["2"]["price"]))
+                == 2
+            )
+            if broker_case in {"partial-entry", "partial-entry-working"}:
+                assert len(remote.orders) == 2 and remote.orders["2"]["quantity"] == 65
+                if broker_case == "partial-entry-working":
+                    assert (
+                        ledger.trade(row["id"])["note"]
+                        == "ENTRY_PARTIAL_CANCEL_UNCONFIRMED"
+                    )
+                    remote.fill("1", 130, remote.orders["1"]["price"])
+                    await pump(3)
+                    assert remote.orders["2"]["quantity"] == 195
+                return
+            if broker_case in {"external-trim", "external-flat"}:
+                remote.external_reduction = (
+                    65 if broker_case == "external-trim" else 195
+                )
+                await pump(3)
+                assert (
+                    ledger.trade(row["id"])["note"]
+                    == "EXTERNAL_REDUCTION_REQUIRES_FILL_ATTRIBUTION"
+                )
+                assert ledger.trade(row["id"])["remaining"] == 195
+                assert "differ" in ledger.setting("reconciliation")
+                if broker_case == "external-trim":
+                    assert remote.orders["2"]["quantity"] == 130
+                else:
+                    assert remote.orders["2"]["orderStatus"] == "CANCELLED"
+                assert len(remote.orders) == 2
+                return
+            if broker_case == "external-stop":
+                remote.orders["2"]["orderStatus"] = "CANCELLED"
+                await pump(3)
+                assert remote.orders["3"]["quantity"] == 195
+                assert ledger.trade(row["id"])["note"] == "SL_CANCELLED_EXTERNALLY"
+                return
+            if broker_case == "partial-stop":
+                remote.fill("2", 65, remote.orders["2"]["price"])
+                await pump(1)
+            sent = now + timedelta(seconds=1)
+            now = sent + timedelta(seconds=12)
+            t1 = "#LAB-472 TRADE UPDATE\nAction: Target 1 Reached!\nTrigger Source: Spot Index Touch\nStatus: T1_HIT"
+            message = replace(replay_message(t1, 2, sent), observed_at=now)
+            assert engine.ingest(message) == "provider update recorded"
+            await pump(4, bid="100.00")
+            if broker_case == "wick":
+                assert len(remote.orders) == 2 and remote.net == 0
+                assert ledger.trade(row["id"])["state"] == "CLOSED"
+                return
+            if broker_case == "partial-exit":
+                await pump(15, 3.25, bid="100.00")
+                assert remote.net == 130 and remote.orders["2"]["quantity"] == 130
+                assert ledger.trade(row["id"])["t1_handled"] == 1
+                return
+            if broker_case == "hold-one":
+                assert remote.net == 65 and len(remote.orders) == 2
+                assert ledger.trade(row["id"])["t1_handled"] == 1
+            elif broker_case in {"zero-exit", "uncertain-exit"}:
+                await pump(15, 3.25, bid="100.00")
+                if broker_case == "uncertain-exit":
+                    assert len(remote.orders) == 3
+                    assert remote.orders["2"]["quantity"] == 65
+                    assert ledger.trade(row["id"])["note"] == "EXIT_CANCEL_UNCONFIRMED"
+                    before = remote.mutations.copy()
+                    ledger.db.close()
+                    ledger = Ledger(tmp_path / "talos.sqlite3")
+                    engine = Engine(
+                        settings,
+                        ledger,
+                        base.instruments,
+                        Quotes(3, 8),
+                        adapter,
+                        "secret",
+                        native=SuperOrderAdapter(
+                            adapter, approved_account="9901", intraday_only=True
+                        ),
+                        normal_native=True,
+                    )
+                    engine.recover()
+                    engine.native_order_access = engine.telegram_ready = True
+                    engine.market_state(True)
+                    await pump(3, 3.25, bid="100.00")
+                    assert remote.mutations == before
+                    assert remote.orders["2"]["quantity"] == 65
+                else:
+                    assert len(remote.orders) == 5
+                    assert remote.orders["2"]["quantity"] == 195
+                    assert ledger.trade(row["id"])["t1_handled"] == 0
+                return
+            else:
+                assert remote.net == 65
+                assert remote.orders["2"]["quantity"] == (
+                    130 if broker_case == "partial-stop" else 65
+                )
+                assert remote.orders["3"]["quantity"] == (
+                    65 if broker_case == "partial-stop" else 130
+                )
+                assert [(m, path) for m, path, _ in remote.mutations[:5]] == [
+                    ("POST", "orders"),
+                    ("POST", "orders"),
+                    ("PUT", "orders/2"),
+                    ("POST", "orders"),
+                    ("PUT", "orders/2"),
+                ]
+            now += timedelta(seconds=1)
+            t2 = "#LAB-472 TRADE UPDATE\nAction: Target 2 Reached!\nStatus: T2_REACHED"
+            if broker_case == "atr-rejected":
+                t2 += "\nOption SL: ₹ 148.00 (ATR Trailing retained)"
+            assert (
+                engine.ingest(replay_message(t2, 3, now)) == "provider update recorded"
+            )
+            await pump(3, bid="140.00")
+            assert remote.net == 65 and remote.orders["2"]["triggerPrice"] == float(
+                row["option_t1"]
+            )
+            now += timedelta(seconds=1)
+            atr = "#LAB-472 TRADE UPDATE\nAction: ATR trailing stop tightened.\nStatus: T2_REACHED\nActive Option SL: ₹ 130.00"
+            assert (
+                engine.ingest(replay_message(atr, 4, now)) == "provider update recorded"
+            )
+            await pump(3, bid="140.00")
+            assert remote.orders["2"]["triggerPrice"] == 130
+            assert engine.talos is not None
+            assert (
+                engine.talos.manual_tighten(row["id"], "140")
+                == "manual SL must tighten and stay below live LTP"
+            )
+            assert (
+                engine.talos.manual_tighten(row["id"], "135.025") == "manual SL queued"
+            )
+            await pump(2, bid="140.00")
+            assert remote.orders["2"]["triggerPrice"] == 135.05
+        finally:
+            ledger.db.close()
+            await adapter.http.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("legacy_floor", [False, True])
+def test_migrate_dual_pending_orders(tmp_path: Path, legacy_floor: bool) -> None:
+    path = tmp_path / "old.sqlite3"
+    from ares.ledger import SCHEMA
+
+    legacy = (
+        SCHEMA
+        if legacy_floor
+        else SCHEMA.replace(", exit_floor TEXT", "").replace(
+            ",\n    sent_at TEXT, day_exit INTEGER NOT NULL DEFAULT 0", ""
+        )
+    )
+    with sqlite3.connect(path) as db:
+        db.executescript(legacy)
+        db.execute(
+            "CREATE UNIQUE INDEX one_pending_order ON orders(trade) WHERE status IN ('PREPARED','SENDING','OPEN','UNCERTAIN')"
+        )
+    for _ in range(2):
+        migrated = Ledger(path)
+        indexes = {row["name"] for row in migrated.all("PRAGMA index_list(orders)")}
+        assert {"one_pending_regular_order", "one_pending_stop_order"} <= indexes
+        assert "one_pending_order" not in indexes
+        assert migrated.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not migrated.all("PRAGMA foreign_key_check")
+        migrated.db.close()

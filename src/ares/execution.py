@@ -45,6 +45,7 @@ from ares.super_orders import (
     SuperOrderJournal,
     payload,
 )
+from ares.talos import TalosExecution
 
 MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL, Kind.STOP})
 OUTSIDE_ENTRY_BRACKET = "executable quote outside option SL/T1 bracket"
@@ -77,6 +78,7 @@ class Engine:
         lock_shadow_expiry: bool = False,
         native: SuperOrderAdapter | None = None,
         normal_native: bool = False,
+        legacy_native_fixture: bool = False,
     ):
         self.settings = settings
         self.ledger = ledger
@@ -87,6 +89,12 @@ class Engine:
         )
         self.native = native
         self.normal_native = normal_native
+        self.talos = (
+            TalosExecution(self)
+            if normal_native and native and not legacy_native_fixture
+            else None
+        )
+        self.native_cycle = asyncio.Lock()
         self.native_order_access = False
         self.startup_live_pending = False
         self.native_expiry_available = bool(
@@ -116,6 +124,9 @@ class Engine:
         self.acks: dict[str, int] = {}
         self.exit_receipts: dict[str, int] = {}
 
+    def current_time(self) -> datetime:
+        return datetime.now(UTC)
+
     @property
     def native_authorized(self) -> bool:
         return (
@@ -142,6 +153,11 @@ class Engine:
                 "WHERE status='SENDING'"
             )
             db.write(
+                """UPDATE orders SET status='SKIPPED',note='rebuild unsent TALOS sell from broker evidence'
+                   WHERE status='PREPARED' AND side='SELL'
+                     AND trade IN (SELECT id FROM trades WHERE parity=1)"""
+            )
+            db.write(
                 "UPDATE commands SET result='expired on restart' WHERE result IS NULL"
             )
             for row in db.all(f"SELECT id FROM trades WHERE state IN {ACTIVE}"):
@@ -159,6 +175,11 @@ class Engine:
                 "startup_live_pending", "yes" if self.startup_live_pending else "no"
             )
         db.status("lot_controls", "enabled")
+        if self.talos:
+            db.status(
+                "sizing_mode",
+                "dynamic" if self.settings.dynamic_sizing_enabled else "fixed",
+            )
         db.status("paused", str(self.paused).lower())
         db.status(
             "reconciliation",
@@ -224,7 +245,7 @@ class Engine:
             ):
                 outcome = "entry requires provider timestamp and explicit signal ID"
             elif (
-                event.kind in MUTATIONS
+                event.kind == Kind.ENTRY
                 and event.provider_at
                 and not -self.settings.max_age
                 <= (msg.sent_at - event.provider_at).total_seconds()
@@ -421,6 +442,13 @@ class Engine:
         normal_live = self.normal_native and self.mode == Mode.LIVE
         option_t2 = None
         if normal_live:
+            if self.talos and (event.option_entry is None or event.option_entry <= 0):
+                return (
+                    "valid provider option entry required",
+                    None,
+                    None,
+                    perf_counter_ns(),
+                )
             levels = event.option_targets
             stop = event.option_stop
             if (
@@ -443,7 +471,10 @@ class Engine:
             option_t2 = str(levels[1])
         validated = perf_counter_ns()
         key = f"{msg.source}/{msg.message_id}"
-        lots = lot_override(db.setting(f"lots_override_{self.mode}"), policy.lots)
+        fixed = policy.lots
+        if normal_live and self.talos and self.settings.fixed_lots != 1:
+            fixed = self.settings.fixed_lots
+        lots = lot_override(db.setting(f"lots_override_{self.mode}"), fixed)
         quantity = lots * contract.lot
         if quantity > MAX_ORDER_UNITS:
             return (
@@ -485,6 +516,11 @@ class Engine:
                 "UPDATE trades SET option_sl=?,option_t1=?,option_t2=? WHERE id=?",
                 (str(event.option_stop), str(event.option_targets[0]), option_t2, key),
             )
+        if normal_live and self.talos:
+            db.write(
+                "UPDATE trades SET parity=1,entry_anchor=?,hold_t1=? WHERE id=?",
+                (str(event.option_entry), int(self.settings.one_lot_hold_t1), key),
+            )
         return "entry prepared", key, db.intent(key, Side.BUY, quantity), validated
 
     def apply_update(self, msg: Message, event: Event) -> tuple[str, str | None]:
@@ -516,13 +552,9 @@ class Engine:
             ),
         )
         age = (msg.observed_at - msg.sent_at).total_seconds()
-        if event.kind in MUTATIONS and (
-            age < -1
-            or (
-                age > self.settings.max_age
-                and not self.authenticated_recovered_close(msg, event)
-            )
-        ):
+        if (
+            event.kind in MUTATIONS or event.status in {"T1_HIT", "T2_HIT"}
+        ) and age < -1:
             return "stale mutation update; operator review", rows[0]["id"] if len(
                 rows
             ) == 1 else None
@@ -531,8 +563,15 @@ class Engine:
         key = rows[0]["id"]
         row = db.trade(key)
         if (
-            row["mode"] == Mode.LIVE
+            row["mode"] == Mode.SHADOW
             and event.kind in MUTATIONS
+            and age > self.settings.max_age
+            and not self.authenticated_recovered_close(msg, event)
+        ):
+            return "stale mutation update; operator review", key
+        if (
+            row["mode"] == Mode.LIVE
+            and (event.kind in MUTATIONS or event.status in {"T1_HIT", "T2_HIT"})
             and not self.trusted(msg)
         ):
             return "unverified LIVE signal sender", key
@@ -576,6 +615,8 @@ class Engine:
                 (max(row["exit_target"], row["sold"]) + units, key),
             )
             return "partial exit requested", key
+        if self.talos and row["parity"] and not row["close_all"]:
+            self.talos.observe(row, event, msg)
         if event.stop and event.stop > 0:
             db.write("UPDATE trades SET last_stop=? WHERE id=?", (str(event.stop), key))
         if (
@@ -670,6 +711,7 @@ class Engine:
         candidates = db.all(
             """SELECT t.* FROM ownership t
                WHERE t.security=? AND (t.mode='SHADOW' OR t.normal_order=1)
+               AND t.parity=0
                AND t.product='INTRADAY' AND t.state='OPEN' AND t.option_sl IS NOT NULL
                AND t.close_all=0 AND (? IS NULL OR t.id=?)
                AND (t.option_t2 IS NULL OR (
@@ -680,6 +722,22 @@ class Engine:
                        AND o.quantity=t.remaining)))""",
             (security, trade, trade),
         )
+        if self.talos:
+            with db.db:
+                for row in db.all(
+                    "SELECT id,option_t1,option_t2 FROM trades WHERE parity=1 AND security=? AND state='OPEN' AND close_all=0",
+                    (security,),
+                ):
+                    level = (
+                        2
+                        if quote.bid >= Decimal(row["option_t2"])
+                        else int(quote.bid >= Decimal(row["option_t1"]))
+                    )
+                    if level:
+                        db.write(
+                            "UPDATE trades SET highest_milestone=? WHERE id=? AND highest_milestone<?",
+                            (level, row["id"], level),
+                        )
         for row in candidates:
             runner = row["runner_stop"] is not None
             target = row["option_t2"] if runner else row["option_t1"]
@@ -795,6 +853,12 @@ class Engine:
             for source in self.settings.sources
         ):
             return "LIVE Telegram source is missing a verified sender allowlist"
+        if self.talos and not self.settings.talos_broker_verified:
+            return "TALOS Dhan mutation contract requires broker verification"
+        if self.talos and self.ledger.one(
+            f"SELECT 1 FROM trades WHERE normal_order=1 AND parity=0 AND state IN {ACTIVE} LIMIT 1"
+        ):
+            return "legacy native exposure requires operator reconciliation"
         if not self.live_configured(now):
             return "LIVE authorization, account scope, or instrument prerequisites unavailable"
         if not self.account_fresh():
@@ -817,8 +881,9 @@ class Engine:
                                                  WHERE e.trade=t.id AND e.status IN ('SENDING','OPEN','UNCERTAIN')))
                     AND NOT EXISTS (
                     SELECT 1 FROM orders o WHERE o.trade=t.id AND o.trigger_price IS NOT NULL
-                      AND o.status='OPEN' AND o.broker_status='PENDING' AND o.cancel_sent=0
-                      AND o.quantity=t.remaining) LIMIT 1"""
+                      AND o.status='OPEN' AND o.broker_status IN ('PENDING','OPEN','PART_TRADED')
+                      AND o.cancel_sent=0 AND o.pending_quantity IS NULL
+                      AND o.quantity-coalesce((SELECT sum(quantity) FROM fills WHERE order_id=o.id),0)=t.remaining) LIMIT 1"""
             ):
                 return "existing LIVE order or protection must be reconciled"
             return "" if self.market_connected else "market stream unavailable"
@@ -841,7 +906,10 @@ class Engine:
     def authenticated_recovered_close(self, msg: Message, event: Event) -> bool:
         return (
             msg.recovered
-            and event.kind == Kind.EXIT
+            and (
+                event.kind in {Kind.EXIT, Kind.STOP}
+                or event.status in {"T1_HIT", "T2_HIT"}
+            )
             and event.signal is not None
             and self.trusted(msg)
         )
@@ -866,6 +934,12 @@ class Engine:
                 result = "expired"
             elif action in {"live", "shadow", "emergency"} and not verified:
                 result = "invalid control authorization"
+            elif action.startswith("sl:"):
+                if verified and self.talos:
+                    trade_key, _, value = action[3:].rpartition(":")
+                    result = self.talos.manual_tighten(trade_key, value)
+                else:
+                    result = "invalid control authorization"
             elif action.startswith("lots:"):
                 with db.db:
                     result = self.apply_lot_request(action)
@@ -933,6 +1007,8 @@ class Engine:
         )
         if mode != self.mode:
             return "entry mode changed before lot request"
+        if mode == Mode.LIVE and self.talos and self.settings.dynamic_sizing_enabled:
+            return "fixed lot overrides are disabled in dynamic sizing"
         if not lots or not max_lot or lots * max_lot > MAX_ORDER_UNITS:
             return "requested lot count exceeds the supported order quantity or contract is unavailable"
         self.ledger.write(
@@ -947,7 +1023,7 @@ class Engine:
         with db.db:
             for candidate in db.all(
                 f"""SELECT id FROM trades t WHERE state='EXIT' AND exit_block=0
-                     AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.trade=t.id AND o.status IN {PENDING})
+                     AND parity=0 AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.trade=t.id AND o.status IN {PENDING})
                      ORDER BY close_all DESC, opened_at"""
             ):
                 row = db.trade(candidate["id"])
@@ -1652,7 +1728,7 @@ class Engine:
         db = self.ledger
         with db.db:
             rows = db.all(
-                """SELECT * FROM ownership WHERE normal_order=1 AND day=? AND close_all=1
+                """SELECT * FROM ownership WHERE normal_order=1 AND parity=0 AND day=? AND close_all=1
                    AND exit_block=1 AND remaining>0 AND exit_retry_at<=?
                    AND EXISTS (SELECT 1 FROM orders o WHERE o.trade=ownership.id
                       AND o.status='OPEN' AND o.broker_status='PENDING'
@@ -1680,12 +1756,21 @@ class Engine:
                     self.reconcile_wakeup.set()
 
     async def dispatch_once(self) -> None:
-        self.resume_normal_exits()
-        self.prepare_normal_stops()
+        async with self.native_cycle:
+            await self.dispatch_owned()
+
+    async def dispatch_owned(self) -> None:
+        if self.talos:
+            await self.advance_talos(self.account_fresh())
+        if not self.talos:
+            self.resume_normal_exits()
+            self.prepare_normal_stops()
         self.prepare_exits()
         db = self.ledger
         for order in db.active():
             if order["status"] != "PREPARED":
+                continue
+            if self.talos and order["normal_order"]:
                 continue
             ticket, reason = self.gate(order)
             if ticket is None:
@@ -1964,7 +2049,7 @@ class Engine:
             """SELECT t.id,t.remaining,t.unprotected_since,EXISTS (
                 SELECT 1 FROM orders o WHERE o.trade=t.id AND o.trigger_price IS NOT NULL
                   AND o.status='OPEN' AND o.broker_status IN ('PENDING','PART_TRADED')
-                  AND o.cancel_sent=0 AND o.quantity-COALESCE(
+                  AND o.cancel_sent=0 AND o.pending_quantity IS NULL AND o.quantity-COALESCE(
                       (SELECT sum(f.quantity) FROM fills f WHERE f.order_id=o.id),0)=t.remaining
                 ) AS protected FROM ownership t
                 WHERE t.normal_order=1 AND (t.remaining>0 OR t.unprotected_since IS NOT NULL)"""
@@ -2000,7 +2085,20 @@ class Engine:
                     )
         db.status("unprotected_positions", str(unprotected))
 
+    async def advance_talos(self, verified: bool) -> None:
+        if not self.talos:
+            return
+        for row in self.ledger.all(
+            f"SELECT * FROM ownership WHERE parity=1 AND state IN {ACTIVE} "
+            "ORDER BY remaining=0, close_all DESC, opened_at"
+        ):
+            await self.talos.advance(row, verified and self.account_fresh())
+
     async def reconcile_once(self) -> None:
+        async with self.native_cycle:
+            await self.reconcile_owned()
+
+    async def reconcile_owned(self) -> None:
         if not self.broker:
             return
         db = self.ledger
@@ -2021,6 +2119,15 @@ class Engine:
                 and not order["normal_order"]
                 and db.trade(order["trade"])["option_sl"] is not None
             ):
+                continue
+            if self.talos and order["normal_order"]:
+                if db.trade(order["trade"])["parity"]:
+                    try:
+                        await self.talos.snapshot(order)
+                    except (BrokerError, sqlite3.IntegrityError):
+                        problem = "tracked TALOS order unresolved"
+                else:
+                    problem = "legacy native exposure requires operator reconciliation"
                 continue
             ticket = Ticket(
                 order["id"],
@@ -2175,10 +2282,27 @@ class Engine:
                        WHERE t.mode='LIVE' AND o.status='OPEN' AND o.broker_id IS NOT NULL"""
                 )
             }
+
+            order_scope_ok = (
+                known_orders - linked <= broker_orders <= known_orders | linked
+            )
             if (
-                broker_net != own
-                or not known_orders - linked <= broker_orders <= known_orders | linked
+                self.talos
+                and not problem
+                and order_scope_ok
+                and broker_net != own
+                and not db.one(
+                    """SELECT 1 FROM orders o JOIN trades t ON t.id=o.trade
+                       WHERE t.mode='LIVE' AND o.status IN ('SENDING','UNCERTAIN') LIMIT 1"""
+                )
             ):
+                for (security, product), quantity in own.items():
+                    observed = broker_net.get((security, product), 0)
+                    if 0 <= observed < quantity:
+                        await self.talos.reconcile_external_reduction(
+                            security, product, observed
+                        )
+            if broker_net != own or not order_scope_ok:
                 problem = "broker exposure or pending orders differ from tracked LIVE ownership"
             if db.one(
                 """SELECT 1 FROM orders o JOIN trades t ON t.id=o.trade
@@ -2274,6 +2398,7 @@ class Engine:
                         "Native cancel uncertain; read-only reconciliation pending",
                     )
         current = db.setting("reconciliation")
+        await self.advance_talos(current == "verified")
         if current != previous:
             lifecycle(
                 "reconciliation",

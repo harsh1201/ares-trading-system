@@ -71,6 +71,7 @@ class Event:
     option_stop: Decimal | None = None
     option_targets: tuple[Decimal, Decimal] | None = None
     active_option_stop: Decimal | None = None
+    protection_mode: str | None = None
     action: str | None = None
     trigger_source: str | None = None
     provider_status: str | None = None
@@ -99,6 +100,7 @@ class Quote:
     bid_qty: int
     ask_qty: int
     received_ns: int
+    ltp: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,7 @@ class Ticket:
     trigger: Decimal | None = None
     ioc: bool = False
     day_exit: bool = False
+    parity: bool = False
 
 
 @dataclass(frozen=True)
@@ -128,6 +131,7 @@ class Snapshot:
     fills: tuple[Fill, ...] = ()
     observed_ns: int = 0
     note: str = ""
+    terms: tuple[int, Decimal, Decimal] | None = None
 
 
 def elapsed_ms(start: int, end: int | None = None) -> float:

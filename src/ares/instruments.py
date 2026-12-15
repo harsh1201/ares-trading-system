@@ -31,7 +31,9 @@ class Instruments:
             self.by_id[contract.security_id] = contract
 
     @classmethod
-    def load(cls, path: Path) -> "Instruments":
+    def load(
+        cls, path: Path, *, default_nifty_lot_size: int | None = None
+    ) -> "Instruments":
         contracts = []
         with path.open(encoding="utf-8-sig", newline="") as stream:
             rows = csv.DictReader(stream)
@@ -58,7 +60,8 @@ class Instruments:
                 ) != ("NSE", "D", "OPTIDX", "NIFTY"):
                     continue
                 raw_expiry = row["SM_EXPIRY_DATE"].split()[0].split("T")[0]
-                lot = Decimal(row["LOT_SIZE"])
+                raw_lot = row["LOT_SIZE"].strip()
+                lot = Decimal(raw_lot or str(default_nifty_lot_size or 0))
                 if not lot.is_finite() or lot != lot.to_integral_value() or lot <= 0:
                     raise ValueError("invalid NIFTY lot size")
                 contracts.append(

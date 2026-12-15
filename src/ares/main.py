@@ -22,7 +22,7 @@ from ares.instruments import Instruments
 from ares.ledger import ACTIVE, Ledger, connect_db, utc
 from ares.market_data import Quotes
 from ares.market_stream import market_stream
-from ares.models import IST, elapsed_ms
+from ares.models import IST, Mode, elapsed_ms
 from ares.replay import benchmark, demo_engine, replay_demo, seed_quote
 from ares.runtime_log import configure, lifecycle, runtime_identity
 from ares.super_orders import SuperOrderAdapter
@@ -88,9 +88,14 @@ async def reconcile(engine: Engine) -> None:
                     else None,
                 )
         try:
-            await asyncio.wait_for(
-                engine.reconcile_wakeup.wait(), engine.settings.reconcile_interval
-            )
+            interval = engine.settings.reconcile_interval
+            if engine.talos and engine.ledger.one(
+                """SELECT 1 FROM orders o JOIN trades t ON t.id=o.trade
+                   WHERE t.parity=1 AND o.trigger_price IS NULL AND o.status='OPEN'
+                     AND o.cancel_sent=0 LIMIT 1"""
+            ):
+                interval = min(interval, 0.25)
+            await asyncio.wait_for(engine.reconcile_wakeup.wait(), interval)
         except TimeoutError:
             pass
 
@@ -141,6 +146,16 @@ async def controls(engine: Engine, demo: bool, connected: bool = False) -> None:
             engine.ledger.write(
                 "INSERT INTO status VALUES ('live_ready',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 ("blocked" if blocker else "yes",),
+            )
+            db.write(
+                "INSERT INTO status VALUES ('lot_controls',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (
+                    "disabled"
+                    if engine.talos
+                    and engine.mode == Mode.LIVE
+                    and engine.settings.dynamic_sizing_enabled
+                    else "enabled",
+                ),
             )
             db.write(
                 "INSERT INTO status VALUES ('live_blocker',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -330,7 +345,12 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
         if not master.is_file() and not connected:
             raise ValueError("data/instruments.csv is missing; see the README")
         try:
-            instruments = Instruments.load(master)
+            instruments = Instruments.load(
+                master,
+                default_nifty_lot_size=settings.default_nifty_lot_size
+                if native_live
+                else None,
+            )
             master_status = f"{len(instruments.by_id):,} NIFTY options indexed"
         except (OSError, ValueError, InvalidOperation) as exc:
             if not connected:
