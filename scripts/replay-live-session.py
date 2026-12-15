@@ -574,6 +574,7 @@ async def synthetic(
     settings: config.Settings,
     instruments: Instruments,
     folder: Path,
+    mock_rtt_ms: float = 0,
 ) -> dict[str, Any]:
     assert settings.live is not None
     settings = replace(
@@ -583,8 +584,17 @@ async def synthetic(
         one_lot_hold_t1=signal == "0217",
     )
     transport = SyntheticBook(signal)
+
+    async def mock_request(request: httpx.Request) -> httpx.Response:
+        if mock_rtt_ms:
+            await asyncio.sleep(mock_rtt_ms / 1000)
+        return transport(request)
+
     broker = Dhan(
-        settings.native_live_account, "mock-only", 1000, httpx.MockTransport(transport)
+        settings.native_live_account,
+        "mock-only",
+        1000,
+        httpx.MockTransport(mock_request),
     )
     native = SuperOrderAdapter(
         broker, approved_account=settings.native_live_account, intraday_only=True
@@ -628,7 +638,22 @@ async def synthetic(
             min(event.option_entry, t1 - contract.tick),
         )
 
-        async def pump(repeats: int, bid: Decimal, step: float = 0) -> None:
+        timings: dict[str, dict[str, float | int]] = {}
+        writes = 0
+
+        def track_write(statement: str) -> None:
+            nonlocal writes
+            if statement.startswith(("UPDATE ", "INSERT ", "DELETE ")):
+                writes += 1
+
+        ledger.db.set_trace_callback(track_write)
+
+        async def pump(
+            repeats: int, bid: Decimal, step: float = 0, *, phase: str = ""
+        ) -> None:
+            began = perf_counter_ns()
+            requests = len(transport.transcript)
+            previous_writes = writes
             for _ in range(repeats):
                 ReplayClock.current += timedelta(seconds=step)
                 engine.observe_market_quote(
@@ -638,17 +663,24 @@ async def synthetic(
                     ),
                 )
                 await engine.reconcile_once()
+            if phase:
+                timings[phase] = {
+                    "ms": (perf_counter_ns() - began) / 1e6,
+                    "requests": len(transport.transcript) - requests,
+                    "sqlite_writes": writes - previous_writes,
+                }
 
         ReplayClock.current = entry.observed_at
         await pump(1, start)
         assert engine.ingest(entry) == "entry prepared"
-        await pump(5, start)
+        await pump(1, start, phase="entry")
+        await pump(4, start, phase="protection")
         key = f"{entry.source}/{entry.message_id}"
         opened = ledger.trade(key)
         assert opened["remaining"] > 0
         if signal not in {"9312", "7513"}:
             # Coincident milestones exercise same-poll T1, BE/hold, T2 and subsequent ATR.
-            await pump(9, t2)
+            await pump(9, t2, phase="t1_to_t2")
             if ledger.trade(key)["remaining"]:
                 stamp = ReplayClock.current + timedelta(seconds=1)
                 atr_event = replace(
@@ -673,7 +705,7 @@ async def synthetic(
             engine.intraday_tick(ReplayClock.current)
         else:
             engine.ingest(closure)
-        await pump(12, max(start, t1), 3.25)
+        await pump(12, max(start, t1), 3.25, phase="urgent_exit")
         state = ledger.trade(key)
         assert state["state"] == "CLOSED" and not ledger.active()
         pnl = sum(
@@ -696,6 +728,7 @@ async def synthetic(
             "t1_handled": state["t1_handled"],
             "closure": state["exit_trigger"],
             "transcript": transport.transcript,
+            "timings": timings,
         }
     finally:
         ledger.db.close()
@@ -712,6 +745,7 @@ async def main() -> None:
     parser.add_argument(
         "output", type=Path, help="new directory for replay ledgers and JSON"
     )
+    parser.add_argument("--mock-rtt-ms", type=float, default=0.0)
     args = parser.parse_args()
     root = args.source.resolve()
     output = args.output.resolve()
@@ -739,7 +773,9 @@ async def main() -> None:
             raw["7513"], settings, instruments, output, legacy
         )
         reports += [
-            await synthetic(sig, raw[sig], settings, instruments, output)
+            await synthetic(
+                sig, raw[sig], settings, instruments, output, args.mock_rtt_ms
+            )
             for sig in SIGNALS
         ]
         corrections = db.execute(
@@ -769,6 +805,7 @@ async def main() -> None:
     assert all(row["final_exposure"] == 0 for row in by_case["D"])
     print("Replayed eight captures in A, B, C (both pause policies), and synthetic D.")
     payload = {
+        "synthetic_mock_rtt_ms": args.mock_rtt_ms,
         "historical_gross": str(
             sum(
                 Decimal(row["gross_pnl"])

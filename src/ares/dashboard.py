@@ -24,6 +24,7 @@ from ares.ledger import (
 )
 from ares.models import IST
 from ares.statistics import distribution
+from ares.talos import round_tick
 
 DEMO = os.environ.get("ARES_DASHBOARD_DEMO") == "1"
 CONNECTED = os.environ.get("ARES_CONNECTED_SHADOW") == "1"
@@ -32,6 +33,16 @@ NATIVE_PATH = ROOT / "data/ares-native.sqlite3"
 TABS = ("Overview", "Analytics")
 DISPATCH = "local_receipt_to_dispatch"
 STAGES = (
+    (
+        "dispatch_to_fill",
+        "Dispatch to first observed fill",
+        "Dispatch to simulated fill",
+    ),
+    (
+        "buy_fill_to_full_stop",
+        "Observed entry fill to full protection",
+        "Entry to protection",
+    ),
     (DISPATCH, "Telegram receipt → dispatch", "Telegram receipt → dispatch"),
     ("dispatch_to_ack", "Broker acknowledgement", "Simulated acknowledgement"),
     ("ack_to_first_fill_observed", "Ack → first fill", "Simulated ack → first fill"),
@@ -443,6 +454,17 @@ def source_name(source: int, status: dict[str, str]) -> str:
     return channel.split(" (", 1)[0] if f"({source})" in channel else str(source)
 
 
+def effective_fixed_lots(
+    policy: Policy, settings: Settings | None, mode: str, status: dict[str, str]
+) -> int:
+    configured = (
+        settings.fixed_lots
+        if mode == "LIVE" and settings and settings.fixed_lots != 1
+        else policy.lots
+    )
+    return lot_override(status.get(f"lots_override_{mode}", ""), configured)
+
+
 def config_rows(
     settings: Settings | None,
     mode: str,
@@ -480,15 +502,19 @@ def config_rows(
     )
     quantity = "—"
     if policy:
-        lots = lot_override(status.get(f"lots_override_{mode}", ""), policy.lots)
+        lots = effective_fixed_lots(policy, settings, mode, status)
         quantity = f"{lots} lot{'s' if lots != 1 else ''}"
         quantity += (
             f" · {next(iter(lot_sizes)) * lots:,} units"
             if len(lot_sizes) == 1
             else " · units resolve by contract"
         )
+    if mode == "LIVE" and settings and settings.dynamic_sizing_enabled:
+        quantity = f"Dynamic · {settings.risk_per_trade_pct:g}% risk per entry"
     buffer = "—"
-    if policy:
+    if mode == "LIVE" and settings and policy and policy.independent_exit:
+        buffer = f"{money(float(settings.entry_slippage_pts))} above fresh LTP · bounded chase"
+    elif policy:
         price_buffer = (
             settings.shadow.entry_buffer_inr
             if settings and mode == "LIVE" and policy.independent_exit
@@ -508,8 +534,8 @@ def config_rows(
     timing = "—"
     if policy and policy.independent_exit and policy.entry_cutoff and policy.square_off:
         exit_policy = (
-            "50/50 at option T1 and T2 · runner stop at entry"
-            if mode == "LIVE" and lots > 1
+            "T1 booking · breakeven · T2 promotes T1 floor · option ATR"
+            if mode == "LIVE"
             else "Full exit at option T1 or SL"
         )
         timing = (
@@ -859,6 +885,8 @@ def trade_rows(
             "exit_trigger",
             "runner_stop",
             "option_t2",
+            "parity",
+            "t1_handled",
         )
     )
     order_columns = {row[1] for row in db.execute("PRAGMA table_info(orders)")}
@@ -868,6 +896,13 @@ def trade_rows(
             AND p.quantity=t.remaining AND p.trigger_price=t.runner_stop)"""
         if {"runner_stop"} <= trade_columns and {"trigger_price"} <= order_columns
         else "0"
+    )
+    confirmed_talos_stop = (
+        """(SELECT trigger_price FROM orders p WHERE p.trade=t.id AND p.status='OPEN'
+            AND p.broker_status IN ('PENDING','OPEN','PART_TRADED') AND p.cancel_sent=0
+            AND p.pending_quantity IS NULL AND p.trigger_price IS NOT NULL LIMIT 1)"""
+        if "pending_quantity" in order_columns
+        else "NULL"
     )
     window_filter = (
         """HAVING MAX(f.observed_at) FILTER (WHERE o.side='SELL')>=?
@@ -880,6 +915,7 @@ def trade_rows(
         f"""SELECT t.id,t.signal,t.source,t.message,t.security,t.expiry,t.requested,t.bought,t.sold,t.lot,
                   t.remaining,t.avg_buy,t.avg_sell,t.mode,t.state,
                   {levels}, {runner_working} AS runner_working,
+                  {confirmed_talos_stop} AS confirmed_talos_stop,
                   MIN(f.observed_at) FILTER (WHERE o.side='BUY') AS first_entry,
                   MAX(f.observed_at) FILTER (WHERE o.side='SELL') AS last_exit
            FROM ownership t
@@ -890,6 +926,9 @@ def trade_rows(
         (open_only, mode, mode, *(closed_window or ())),
     )
     result = []
+    broker_fresh = status.get("reconciliation") == "verified" and fresh(
+        status.get("reconciliation_verified_at"), datetime.now(UTC), 8
+    )
     for row in rows:
         contract = index.by_id.get(row["security"]) if index else None
         instrument = (
@@ -908,11 +947,21 @@ def trade_rows(
                 if open_only
                 else realized + ((mark or avg_buy) - avg_buy) * row["remaining"]
             )
-        stop = row["runner_stop"] or row["option_sl"]
+        stop = (
+            (row["confirmed_talos_stop"] if broker_fresh else None)
+            if row["parity"]
+            else row["runner_stop"] or row["option_sl"]
+        )
         shown_stop = money(float(stop)) if stop else "—"
         if open_only and row["runner_stop"] and not row["runner_working"]:
             shown_stop += " · pending"
-        target = row["option_t2"] if row["runner_stop"] else row["option_t1"]
+        target = (
+            None
+            if row["parity"] and row["t1_handled"]
+            else row["option_t2"]
+            if row["runner_stop"]
+            else row["option_t1"]
+        )
         quantity = (
             f"{row['bought']:,} / {row['requested']:,}"
             if row["bought"] != row["requested"]
@@ -1537,6 +1586,137 @@ def analytics(
 
 
 @st.fragment(run_every=timedelta(seconds=2))
+def native_execution_details(
+    db: sqlite3.Connection, marks: dict[str, float], broker_fresh: bool
+) -> None:
+    if "parity" not in {row[1] for row in db.execute("PRAGMA table_info(trades)")}:
+        return
+    rows = read(
+        db,
+        """
+        SELECT t.*, s.quantity AS stop_quantity, s.trigger_price AS stop_trigger,
+            s.price AS stop_price, s.pending_quantity, s.pending_price, s.pending_trigger,
+            s.status AS stop_status, s.broker_status AS stop_broker_status, s.cancel_sent,
+            coalesce((SELECT sum(f.quantity) FROM fills f WHERE f.order_id=s.id),0) AS stop_filled,
+            r.status AS regular_status,
+            coalesce((SELECT sum(f.quantity) FROM fills f JOIN orders o ON o.id=f.order_id
+                      WHERE o.trade=t.id AND o.t1_tranche=1),0) AS t1_filled
+        FROM ownership t
+        LEFT JOIN orders s ON s.trade=t.id AND s.trigger_price IS NOT NULL
+            AND s.status IN ('PREPARED','SENDING','OPEN','UNCERTAIN')
+        LEFT JOIN orders r ON r.trade=t.id AND r.trigger_price IS NULL
+            AND r.status IN ('PREPARED','SENDING','OPEN','UNCERTAIN')
+        WHERE t.parity=1 AND (t.remaining<>0 OR s.id IS NOT NULL OR r.id IS NOT NULL)
+        ORDER BY t.opened_at""",
+    )
+    if not rows:
+        return
+    with st.expander("TALOS execution", expanded=True):
+        details = []
+        for row in rows:
+            confirmed = (
+                broker_fresh
+                and row["stop_status"] == "OPEN"
+                and row["stop_broker_status"] in {"PENDING", "OPEN", "PART_TRADED"}
+                and not row["cancel_sent"]
+                and row["pending_quantity"] is None
+            )
+            units = row["stop_quantity"] - row["stop_filled"] if confirmed else 0
+            stop = (
+                f"{units} @ {money(float(row['stop_trigger']))} / {money(float(row['stop_price']))}"
+                if confirmed
+                else "Unconfirmed"
+            )
+            amendment = (
+                f"PUT uncertain · {row['pending_quantity']} @ {row['pending_trigger']} / {row['pending_price']}"
+                if row["pending_quantity"] is not None
+                else ""
+            )
+            avg = row["avg_buy"]
+            be = bool(
+                confirmed
+                and units >= row["remaining"]
+                and avg is not None
+                and Decimal(row["stop_trigger"])
+                >= round_tick(Decimal(str(avg)), Decimal(row["tick"]))
+            )
+            floor = (
+                " · T2 / T1 floor confirmed"
+                if confirmed
+                and row["highest_milestone"] >= 2
+                and Decimal(row["stop_trigger"]) >= Decimal(row["option_t1"])
+                else " · T2 / T1 floor pending"
+                if row["highest_milestone"] >= 2
+                else ""
+            )
+            mark = marks.get(row["security"])
+            realized = (
+                ((row["avg_sell"] or avg) - avg) * row["sold"]
+                if avg is not None
+                else None
+            )
+            unrealized = (
+                (mark - avg) * row["remaining"]
+                if mark is not None and avg is not None
+                else None
+            )
+            details.append(
+                [
+                    (
+                        f"#{row['signal'] or row['message']} · {row['remaining']} units",
+                        "",
+                    ),
+                    (stop, "num"),
+                    (str(max(0, row["remaining"] - units)), "num"),
+                    (
+                        f"T1 {row['t1_filled']} filled · BE {'confirmed' if be else 'unconfirmed'}{floor}",
+                        "",
+                    ),
+                    (
+                        f"ATR {row['locked_option_sl']}"
+                        if row["atr_active"] and row["locked_option_sl"]
+                        else "—",
+                        "",
+                    ),
+                    (
+                        " · ".join(
+                            str(item)
+                            for item in (
+                                row["exit_kind"]
+                                or ("Close requested" if row["close_all"] else ""),
+                                f"attempt {row['exit_attempt']}"
+                                if row["exit_attempt"]
+                                else "",
+                                row["regular_status"],
+                                amendment,
+                                row["note"],
+                            )
+                            if item
+                        )
+                        or "—",
+                        "",
+                    ),
+                    (
+                        f"{money(realized, signed=True)} / {money(unrealized, signed=True)}",
+                        "num",
+                    ),
+                ]
+            )
+        table(
+            (
+                "Signal / owned",
+                "SL units @ trigger / limit",
+                "Without confirmed SL",
+                "Milestones",
+                "ATR target",
+                "Exit / recovery",
+                "Gross realized / open",
+            ),
+            details,
+            "",
+        )
+
+
 def monitor() -> None:
     with st.container(key="masthead"):
         brand_col, runtime_col, account_col, settings_col = st.columns(
@@ -1788,19 +1968,48 @@ def monitor() -> None:
                 and online
                 and status.get("native_live_enabled") == "yes"
                 and status.get("live_ready") == "yes",
-                lots=lot_override(
-                    status.get(f"lots_override_{sizing_mode}", ""), sizing_policy.lots
-                )
+                lots=effective_fixed_lots(sizing_policy, settings, sizing_mode, status)
                 if sizing_policy
                 else None,
                 quantity=dict(shown_configuration).get("Quantity", "—"),
-                lots_enabled=status.get("lot_controls") == "enabled",
+                lots_enabled=status.get("lot_controls") == "enabled"
+                and not (
+                    native_view
+                    and sizing_mode == "LIVE"
+                    and settings
+                    and settings.dynamic_sizing_enabled
+                ),
                 paused=status.get("paused") == "true",
                 entry_state=entry_state,
                 live_blocker=live_blocker,
             )
             if commands and commands[0]["result"] is None:
                 st.caption("Latest control request is queued.")
+            if native_view:
+                if settings and settings.live:
+                    sizing = (
+                        f"Dynamic · {settings.risk_per_trade_pct:g}% risk per entry"
+                        if settings.dynamic_sizing_enabled
+                        else f"Fixed · {effective_fixed_lots(settings.live, settings, 'LIVE', status)} lots"
+                    )
+                    st.caption(f"LIVE sizing · {sizing}")
+                contract = (
+                    "enabled in configuration"
+                    if settings and settings.talos_broker_verified
+                    else "verification gate closed"
+                )
+                st.caption(
+                    f"Dhan contract · {contract} · {status.get('native_order_access', 'Order access unconfirmed')}"
+                )
+                if recovery := status.get("talos_session_recovery"):
+                    st.error(recovery)
+                native_execution_details(
+                    db,
+                    marks,
+                    online
+                    and status.get("reconciliation") == "verified"
+                    and fresh(status.get("reconciliation_verified_at"), now, 8),
+                )
             if native_view and status.get("native_protection", "").startswith(
                 "Native exit requested"
             ):

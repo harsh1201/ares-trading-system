@@ -22,7 +22,7 @@ from test_independent_shadow import (
     replay_message,
 )
 
-from ares.broker import Dhan
+from ares.broker import BrokerError, Dhan
 from ares.config import Policy, Settings
 from ares.execution import Engine
 from ares.ledger import Ledger
@@ -42,6 +42,7 @@ class DhanBook:
         self.transcript: list[tuple[str, str, dict[str, Any]]] = []
         self.scenario = scenario
         self.external_reduction = 0
+        self.reject_read = False
 
     @property
     def net(self) -> int:
@@ -105,6 +106,9 @@ class DhanBook:
                     if row["correlationId"] == path.split("/")[-1]
                 )
             elif path.startswith("orders/"):
+                if self.reject_read:
+                    self.reject_read = False
+                    return httpx.Response(503)
                 result = [self.orders[path.split("/")[-1]]]
             elif path.startswith("trades/"):
                 result = self.fills.get(path.split("/")[-1], [])
@@ -153,6 +157,18 @@ class DhanBook:
         row = self.orders[oid]
         if method == "PUT":
             assert body["orderId"] == oid and body["legName"] == "ENTRY_LEG"
+            if (
+                self.scenario == "reject-preshrink"
+                and body["quantity"] < row["quantity"]
+            ):
+                self.reject_read = True
+                return httpx.Response(
+                    400,
+                    json={
+                        "errorCode": "DH-FIXTURE",
+                        "errorMessage": "amendment declined",
+                    },
+                )
             if self.scenario == "wick":
                 self.fill(oid, row["quantity"] - row["filledQty"], row["price"])
                 return httpx.Response(
@@ -234,6 +250,36 @@ def test_raw_fundlimit(payload: Any, expected: Decimal | None) -> None:
         )
         try:
             assert await broker.available_balance() == expected
+        finally:
+            await broker.http.aclose()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("units", [True, 0.9, "-0.4", "NaN"])
+def test_position_scope_rejects_non_integral_units(units: Any) -> None:
+    def read(request: httpx.Request) -> httpx.Response:
+        payload = (
+            []
+            if request.url.path.endswith("/orders")
+            else [
+                {
+                    "securityId": "100",
+                    "productType": "INTRADAY",
+                    "exchangeSegment": "NSE_FNO",
+                    "netQty": units,
+                }
+            ]
+        )
+        return httpx.Response(200, json=payload)
+
+    async def check() -> None:
+        broker = Dhan("9901", "mock-only", 1000, httpx.MockTransport(read))
+        try:
+            with pytest.raises(BrokerError, match="snapshot invalid"):
+                await broker.account(intraday_only=True)
+            with pytest.raises(BrokerError, match="positions invalid"):
+                await broker.scoped_positions()
         finally:
             await broker.http.aclose()
 
@@ -340,6 +386,8 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "partial-stop",
         "external-trim",
         "external-flat",
+        "reject-preshrink",
+        "after-close",
     ],
 )
 def test_native_talos_lifecycle(
@@ -459,6 +507,10 @@ def test_native_talos_lifecycle(
                 assert len(remote.orders) == 2 and remote.orders["2"]["quantity"] == 65
                 if broker_case == "partial-entry-working":
                     assert (
+                        engine.live_entry_block(now)
+                        == "existing LIVE buy has unsettled capital"
+                    )
+                    assert (
                         ledger.trade(row["id"])["note"]
                         == "ENTRY_PARTIAL_CANCEL_UNCONFIRMED"
                     )
@@ -483,6 +535,27 @@ def test_native_talos_lifecycle(
                     assert remote.orders["2"]["orderStatus"] == "CANCELLED"
                 assert len(remote.orders) == 2
                 return
+            if broker_case == "after-close":
+                before = remote.mutations.copy()
+                with ledger.db:
+                    engine.request_close(row["id"], "square-off")
+                now = now.replace(hour=15, minute=31)
+                await pump(2)
+                assert "Operator recovery required" in ledger.setting(
+                    "talos_session_recovery"
+                )
+                assert engine.talos is not None and not engine.talos.allowed(
+                    ledger.trade(row["id"])
+                )
+                assert remote.mutations == before
+                now += timedelta(days=1)
+                await pump(2)
+                assert ledger.trade(row["id"])["remaining"] == 195
+                assert "Operator recovery required" in ledger.setting(
+                    "talos_session_recovery"
+                )
+                assert remote.mutations == before
+                return
             if broker_case == "external-stop":
                 remote.orders["2"]["orderStatus"] = "CANCELLED"
                 await pump(3)
@@ -498,6 +571,12 @@ def test_native_talos_lifecycle(
             message = replace(replay_message(t1, 2, sent), observed_at=now)
             assert engine.ingest(message) == "provider update recorded"
             await pump(4, bid="100.00")
+            if broker_case == "reject-preshrink":
+                state = ledger.trade(row["id"])
+                assert state["note"] == "T1_PRE_SHRINK_REJECTED" and state["exit_block"]
+                assert len(remote.orders) == 2 and remote.orders["2"]["quantity"] == 195
+                assert len([m for m in remote.mutations if m[0] == "PUT"]) == 1
+                return
             if broker_case == "wick":
                 assert len(remote.orders) == 2 and remote.net == 0
                 assert ledger.trade(row["id"])["state"] == "CLOSED"

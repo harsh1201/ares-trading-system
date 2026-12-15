@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from ares.broker import TERMINAL, BrokerError, DefinitiveRejection
 from ares.config import Settings
 from ares.ledger import MAX_ORDER_UNITS, PENDING
-from ares.models import IST, Event, Message, Mode, Side, Snapshot, Ticket
+from ares.models import IST, Event, Message, Mode, Side, Snapshot, Ticket, elapsed_ms
 from ares.runtime_log import lifecycle
 
 if TYPE_CHECKING:
@@ -176,7 +176,13 @@ class TalosExecution:
             if order["first_stop_price"]
             else None,
         )
+        rejected = pending is not None and (
+            order["rejected_quantity"],
+            order["rejected_trigger"],
+        ) == (pending[0], str(pending[2]))
         self.record(order, snapshot, pending)
+        if rejected and snapshot.status in WORKING_STOP and snapshot.terms != pending:
+            self.recover_rejected_amendment(order, snapshot)
         return snapshot
 
     def record(
@@ -201,6 +207,16 @@ class TalosExecution:
         if order["side"] == Side.SELL and delta > before["remaining"]:
             raise BrokerError("broker SELL exceeds signal-owned residual")
         terminal = result.status in TERMINAL
+        edited = pending is not None and (result.terms == pending or terminal)
+        if (
+            not delta
+            and not edited
+            and order["status"] == "OPEN"
+            and order["broker_id"] == result.order_id
+            and order["broker_status"] == result.status
+            and order["note"] == result.note
+        ):
+            return
         with self.db.db:
             for fill in result.fills:
                 self.db.write(
@@ -237,12 +253,56 @@ class TalosExecution:
                     )
             if result.terms is not None and result.status in WORKING_STOP:
                 self.db.write("UPDATE trades SET sl_failures=0 WHERE id=?", (key,))
+                if (
+                    order["broker_status"] not in WORKING_STOP
+                    and result.terms[0] - total == before["remaining"]
+                ):
+                    first_buy = self.db.one(
+                        """SELECT min(f.observed_at) AS seen FROM fills f JOIN orders o ON o.id=f.order_id
+                           WHERE o.trade=? AND o.side='BUY'""",
+                        (key,),
+                    )
+                    if first_buy and first_buy["seen"] and not order["broker_status"]:
+                        self.db.latency(
+                            "buy_fill_to_full_stop",
+                            "LIVE",
+                            (
+                                self.now() - datetime.fromisoformat(first_buy["seen"])
+                            ).total_seconds()
+                            * 1000,
+                        )
+            elif pending is not None and result.status in UNFILLED | {"REJECTED"}:
+                self.db.write(
+                    "UPDATE trades SET stop_target=? WHERE id=?", (str(pending[2]), key)
+                )
             if order["side"] == Side.BUY and total:
+                if delta == total and order["sent_at"]:
+                    self.db.latency(
+                        "dispatch_to_fill",
+                        "LIVE",
+                        (
+                            self.now() - datetime.fromisoformat(order["sent_at"])
+                        ).total_seconds()
+                        * 1000,
+                    )
                 self.db.write(
                     "UPDATE trades SET initial_lots=max(coalesce(initial_lots,0),1,? / lot),state=CASE WHEN close_all THEN 'EXIT' ELSE 'OPEN' END WHERE id=?",
                     (before["bought"] + delta, key),
                 )
             if order["side"] == Side.SELL and delta:
+                if (
+                    order["trigger_price"] is None
+                    and delta == before["remaining"]
+                    and before["exit_started"]
+                ):
+                    self.db.latency(
+                        "exit_to_flat_observed",
+                        "LIVE",
+                        (
+                            self.now() - datetime.fromisoformat(before["exit_started"])
+                        ).total_seconds()
+                        * 1000,
+                    )
                 if order["trigger_price"] is None:
                     self.db.write(
                         "UPDATE trades SET exit_units=max(0,exit_units-?),t1_handled=max(t1_handled,?) WHERE id=?",
@@ -324,6 +384,34 @@ class TalosExecution:
             and policy.session_start <= now.time() < time(15, 30)
         )
 
+    def report_session_recovery(self, rows: list[sqlite3.Row]) -> None:
+        local = self.now().astimezone(IST)
+        today = local.date().isoformat()
+        unresolved = [
+            row["id"]
+            for row in rows
+            if (row["day"] < today or local.time() >= time(15, 30))
+            and (
+                row["remaining"]
+                or any(
+                    order["status"] != "PREPARED" for order in self.orders(row["id"])
+                )
+            )
+        ]
+        notice = (
+            f"Operator recovery required for {len(unresolved)} TALOS trade(s) outside the order window"
+            if unresolved
+            else ""
+        )
+        if notice != self.db.setting("talos_session_recovery"):
+            self.db.status("talos_session_recovery", notice)
+            if notice:
+                lifecycle(
+                    "TALOS_SESSION_RECOVERY_REQUIRED",
+                    logging.CRITICAL,
+                    trades=unresolved,
+                )
+
     def entry_allowed(self, row: sqlite3.Row) -> bool:
         local = self.now().astimezone(IST)
         policy = self.cfg.live
@@ -388,6 +476,17 @@ class TalosExecution:
                         correlation,
                     ),
                 )
+                if side == Side.BUY and correlation in self.engine.receipts:
+                    self.db.latency(
+                        "local_receipt_to_dispatch",
+                        "LIVE",
+                        elapsed_ms(self.engine.receipts[correlation]),
+                    )
+                if side == Side.SELL and trigger is None:
+                    self.db.write(
+                        "UPDATE trades SET exit_attempt=exit_attempt+1,exit_price=? WHERE id=?",
+                        (str(price), row["id"]),
+                    )
             self.engine.ready_ns = 0
             lifecycle(
                 "order_dispatch",
@@ -478,6 +577,46 @@ class TalosExecution:
             self.note(row["id"], reason)
         self.engine.reconcile_wakeup.set()
 
+    def recover_rejected_amendment(self, order: sqlite3.Row, result: Snapshot) -> None:
+        assert result.terms is not None
+        key = order["trade"]
+        row = self.db.trade(key)
+        trigger = Decimal(order["pending_trigger"])
+        covered = result.terms[0] - sum(fill.quantity for fill in result.fills)
+        with self.db.db:
+            self.db.write(
+                "UPDATE orders SET pending_quantity=NULL,pending_price=NULL,pending_trigger=NULL WHERE id=?",
+                (order["id"],),
+            )
+            if (
+                row["highest_milestone"] >= 2
+                and trigger > Decimal(row["option_t1"])
+                and trigger != result.terms[2]
+            ):
+                self.db.write(
+                    "UPDATE trades SET atr_active=0,locked_option_sl=NULL,protection_mode='T1_FLOOR' WHERE id=?",
+                    (key,),
+                )
+            elif (
+                row["exit_kind"] == "T1"
+                and not row["exit_attempt"]
+                and order["pending_quantity"] < result.terms[0]
+                and covered == row["remaining"]
+            ):
+                self.db.write(
+                    "UPDATE trades SET exit_kind=NULL,exit_units=0,exit_block=1,note='T1_PRE_SHRINK_REJECTED' WHERE id=?",
+                    (key,),
+                )
+            elif order["pending_quantity"] != result.terms[0]:
+                self.db.write(
+                    "UPDATE trades SET note='SL_QUANTITY_SYNC_REJECTED' WHERE id=?",
+                    (key,),
+                )
+            else:
+                self.db.write(
+                    "UPDATE trades SET note='SL_RATCHET_REJECTED' WHERE id=?", (key,)
+                )
+
     async def amend(
         self, row: sqlite3.Row, stop: sqlite3.Row, desired: int, trigger: Decimal
     ) -> None:
@@ -510,63 +649,23 @@ class TalosExecution:
             self.engine.ready_ns = 0
             return True
 
-        rejected = False
         try:
             await self.dhan.modify_stop_loss(
                 stop["broker_id"], quantity, price, trigger, before
             )
         except DefinitiveRejection:
-            rejected = True
+            with self.db.db:
+                self.db.write(
+                    """UPDATE orders SET rejected_quantity=?,rejected_trigger=?
+                       WHERE id=? AND pending_quantity=? AND pending_trigger=?""",
+                    (quantity, str(trigger), stop["id"], quantity, str(trigger)),
+                )
         except BrokerError:
             pass
         try:
             current = self.db.one("SELECT * FROM orders WHERE id=?", (stop["id"],))
             assert current is not None
-            result = await self.snapshot(current)
-            if (
-                result.status in {"CANCELLED", "EXPIRED", "REJECTED"}
-                and self.db.trade(key)["remaining"] > 0
-            ):
-                with self.db.db:
-                    self.db.write(
-                        "UPDATE trades SET stop_target=? WHERE id=?",
-                        (str(trigger), key),
-                    )
-                self.engine.reconcile_wakeup.set()
-                return
-            if (
-                rejected
-                and result.status not in TERMINAL
-                and result.terms != (quantity, price, trigger)
-            ):
-                with self.db.db:
-                    self.db.write(
-                        """UPDATE orders SET pending_quantity=NULL,pending_price=NULL,pending_trigger=NULL,
-                           rejected_quantity=?,rejected_trigger=? WHERE id=?""",
-                        (quantity, str(trigger), stop["id"]),
-                    )
-                    if (
-                        row["highest_milestone"] >= 2
-                        and trigger > Decimal(row["option_t1"])
-                        and trigger != Decimal(stop["trigger_price"])
-                    ):
-                        self.db.write(
-                            "UPDATE trades SET atr_active=0,locked_option_sl=NULL,protection_mode='T1_FLOOR' WHERE id=?",
-                            (key,),
-                        )
-                    elif (
-                        desired != stop["quantity"] - self.filled(stop)
-                        and result.status in WORKING_STOP
-                    ):
-                        self.db.write(
-                            "UPDATE trades SET note='SL_QUANTITY_SYNC_REJECTED' WHERE id=?",
-                            (key,),
-                        )
-                    else:
-                        self.db.write(
-                            "UPDATE trades SET note='SL_RATCHET_REJECTED' WHERE id=?",
-                            (key,),
-                        )
+            await self.snapshot(current)
         except BrokerError:
             self.note(key, "SL_EDIT_UNCONFIRMED")
         self.engine.reconcile_wakeup.set()
@@ -794,7 +893,7 @@ class TalosExecution:
         kind = row["exit_kind"]
         if kind and not buy_open and quote is not None and not row["exit_block"]:
             if row["exit_units"] and row["exit_attempt"] <= self.cfg.exit_max_retries:
-                await self.sell(row, stop, current, covered, tick, quote.bid)
+                await self.sell(row, stop, current, covered, tick)
                 return
             with self.db.db:
                 self.db.write(
@@ -862,7 +961,6 @@ class TalosExecution:
         current: Decimal,
         covered: int,
         tick: Decimal,
-        bid: Decimal,
     ) -> None:
         key = row["id"]
         if not await self.position_matches(row):
@@ -885,6 +983,9 @@ class TalosExecution:
             # Arm the reduced runner before admitting a tranche after external stop loss.
             await self.arm(row, residual, current, tick)
             return
+        quote = self.engine.quotes.get(row["security"])
+        if quote is None:
+            return
         price = (
             max(
                 tick,
@@ -893,14 +994,10 @@ class TalosExecution:
                 ),
             )
             if row["exit_price"]
-            else exit_seed(bid, tick)
+            else exit_seed(quote.bid, tick)
         )
         with self.db.db:
             order = self.db.intent(key, Side.SELL, units, t1_tranche=tranche)
-            self.db.write(
-                "UPDATE trades SET exit_attempt=exit_attempt+1,exit_price=? WHERE id=?",
-                (str(price), key),
-            )
         await self.submit(row, order, Side.SELL, units, price, tranche=tranche)
 
     async def reconcile_external_reduction(

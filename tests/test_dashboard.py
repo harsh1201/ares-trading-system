@@ -23,6 +23,115 @@ from ares.replay import (
 )
 
 
+def seed_talos_dashboard(path: Path) -> Ledger:
+    from ares.models import Side
+
+    ledger = Ledger(path)
+    with ledger.db:
+        ledger.write(
+            """INSERT INTO trades (
+               id,source,message,signal,strategy,bias,day,mode,product,security,expiry,
+               lot,tick,requested,buffer_ticks,fee,opened_at,state,parity,normal_order,
+               option_sl,option_t1,option_t2,t1_handled,highest_milestone,atr_active,locked_option_sl)
+               VALUES ('audit',1,1,'AUDIT-1','AUDIT','BULLISH',?,'LIVE','INTRADAY','990472',?,
+                       65,'0.05',130,0,'0',?,'OPEN',1,1,'91','120','140',1,2,1,'125')""",
+            (
+                datetime.now(IST).date().isoformat(),
+                datetime.now(IST).date().isoformat(),
+                utc(),
+            ),
+        )
+        buy = ledger.intent("audit", Side.BUY, 130)
+        ledger.write("UPDATE orders SET status='TRADED' WHERE id=?", (buy,))
+        sold = ledger.intent("audit", Side.SELL, 65, t1_tranche=True)
+        ledger.write("UPDATE orders SET status='TRADED' WHERE id=?", (sold,))
+        ledger.write(
+            "INSERT INTO fills VALUES (?,?,?,?,?)", (buy, "one", 130, "100", utc())
+        )
+        ledger.write(
+            "INSERT INTO fills VALUES (?,?,?,?,?)", (sold, "two", 65, "120", utc())
+        )
+        stop = ledger.intent("audit", Side.SELL, 65, "125")
+        ledger.write(
+            "UPDATE orders SET status='OPEN',broker_status='PENDING',price='123' WHERE id=?",
+            (stop,),
+        )
+        ledger.write(
+            "INSERT INTO market_marks VALUES (?,?,?)", ("990472", "128", utc())
+        )
+    for name, value in {
+        "runtime": "running",
+        "mode": "LIVE",
+        "heartbeat": utc(),
+        "paused": "true",
+        "reconciliation": "verified",
+        "reconciliation_verified_at": utc(),
+        "native_live_enabled": "yes",
+        "live_ready": "blocked",
+        "live_blocker": "TALOS Dhan mutation contract requires broker verification",
+        "lot_controls": "enabled",
+    }.items():
+        ledger.status(name, value)
+    return ledger
+
+
+def test_talos_dashboard_confirmed_and_pending(tmp_path: Path, monkeypatch) -> None:
+    script = config.ROOT / "src/ares/dashboard.py"
+    ledger = seed_talos_dashboard(tmp_path / "data/ares-native.sqlite3")
+    try:
+        monkeypatch.setattr(config, "ROOT", tmp_path)
+        monkeypatch.delenv("ARES_DASHBOARD_DEMO", raising=False)
+        policy = config.Policy(
+            1,
+            datetime.now(IST).date(),
+            0,
+            "INTRADAY",
+            Decimal(0),
+            independent_exit=True,
+            entry_cutoff=time(15),
+            square_off=time(15, 10),
+        )
+        shadow = replace(policy, entry_buffer_inr=Decimal("0.50"))
+        settings = config.Settings(
+            {},
+            shadow,
+            live=replace(
+                policy,
+                confirmed=True,
+                exclusive_intraday=True,
+                session_day=policy.expiry,
+                session_start=time(9, 15),
+                session_end=time(15, 30),
+            ),
+            native_live_account="9901",
+            dynamic_sizing_enabled=True,
+        )
+        monkeypatch.setattr(config, "load_settings", lambda **_: settings)
+        options = st.get_option
+        monkeypatch.setattr(
+            st,
+            "get_option",
+            lambda key: "127.0.0.1" if key == "server.address" else options(key),
+        )
+        app = AppTest.from_file(str(script)).run()
+        assert not app.exception and app.number_input[0].disabled
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert "Dynamic · 4.0% risk" in body and "BE confirmed" in body
+        assert "₹125.00 / ₹123.00" in body and "T2 / T1 floor confirmed" in body
+        assert "50/50 at option T1 and T2" not in body
+        with ledger.db:
+            ledger.write(
+                "UPDATE orders SET pending_quantity=65,pending_trigger='128',pending_price='126' WHERE trigger_price IS NOT NULL"
+            )
+        app.run()
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert (
+            "PUT uncertain · 65 @ 128 / 126" in body and "T2 / T1 floor pending" in body
+        )
+    finally:
+        ledger.db.close()
+
+
 def test_dashboard_render_and_pause(tmp_path: Path, monkeypatch) -> None:
     script = config.ROOT / "src/ares/dashboard.py"
     engine = demo_engine(tmp_path / "data/demo.sqlite3")

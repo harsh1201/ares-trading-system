@@ -22,6 +22,17 @@ PENDING = frozenset({"TRANSIT", "PENDING", "PART_TRADED", "CONFIRM", "OPEN"})
 ABORTED = object()
 
 
+def broker_units(value: object) -> int:
+    """Require exact whole units before interpreting broker exposure or fills."""
+    try:
+        parsed = Decimal(str(value))
+        if not parsed.is_finite() or parsed != parsed.to_integral_value():
+            raise ValueError("invalid broker units")
+        return int(parsed)
+    except InvalidOperation:
+        raise ValueError("invalid broker units") from None
+
+
 class BrokerError(Exception):
     """Sanitized transport failure. A mutation can have succeeded."""
 
@@ -233,7 +244,7 @@ class Dhan:
             remote = order_id(data)
             status = data["orderStatus"]
             terms = None
-            quantity = int(data["quantity"])
+            quantity = broker_units(data["quantity"])
             if ticket.trigger is not None:
                 terms = (
                     quantity,
@@ -280,7 +291,7 @@ class Dhan:
             ):
                 raise ValueError
             count_value = data.get("filledQty", data.get("filled_qty"))
-            count = int(count_value) if count_value is not None else None
+            count = broker_units(count_value) if count_value is not None else None
             note = ""
             if status == "REJECTED":
                 detail = data.get("omsErrorDescription")
@@ -312,7 +323,9 @@ class Dhan:
                     raise ValueError
                 price = Decimal(str(item["tradedPrice"]))
                 fill = Fill(
-                    str(item["exchangeTradeId"]), int(item["tradedQuantity"]), price
+                    str(item["exchangeTradeId"]),
+                    broker_units(item["tradedQuantity"]),
+                    price,
                 )
                 if (
                     not fill.id
@@ -381,9 +394,11 @@ class Dhan:
                 raise ValueError
             net: dict[tuple[str, str], int] = {}
             for row in positions:
-                if self.in_account_scope(row, intraday_only) and int(row["netQty"]):
-                    key = str(row["securityId"]), row["productType"]
-                    net[key] = net.get(key, 0) + int(row["netQty"])
+                if self.in_account_scope(row, intraday_only):
+                    units = broker_units(row["netQty"])
+                    if units:
+                        key = str(row["securityId"]), row["productType"]
+                        net[key] = net.get(key, 0) + units
             active = set()
             for row in orders:
                 if (
@@ -404,7 +419,7 @@ class Dhan:
             for row in rows:
                 if self.in_account_scope(row, True):
                     key = str(row["securityId"]), row["productType"]
-                    result[key] = result.get(key, 0) + int(row["netQty"])
+                    result[key] = result.get(key, 0) + broker_units(row["netQty"])
             return result
         except (AttributeError, KeyError, TypeError, ValueError):
             raise BrokerError("Dhan positions invalid") from None

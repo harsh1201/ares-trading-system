@@ -874,6 +874,12 @@ class Engine:
             (now.astimezone(IST).date().isoformat(),),
         ):
             return "prior-session exposure or a pending LIVE exit must be reconciled"
+        if self.talos and self.ledger.one(
+            """SELECT 1 FROM orders o JOIN trades t ON t.id=o.trade
+               WHERE t.mode='LIVE' AND o.side='BUY'
+                 AND o.status IN ('SENDING','OPEN','UNCERTAIN') LIMIT 1"""
+        ):
+            return "existing LIVE buy has unsettled capital"
         if self.normal_native:
             if self.ledger.one(
                 f"""SELECT 1 FROM ownership t WHERE t.normal_order=1 AND t.state IN {ACTIVE}
@@ -2088,10 +2094,12 @@ class Engine:
     async def advance_talos(self, verified: bool) -> None:
         if not self.talos:
             return
-        for row in self.ledger.all(
+        rows = self.ledger.all(
             f"SELECT * FROM ownership WHERE parity=1 AND state IN {ACTIVE} "
             "ORDER BY remaining=0, close_all DESC, opened_at"
-        ):
+        )
+        self.talos.report_session_recovery(rows)
+        for row in rows:
             await self.talos.advance(row, verified and self.account_fresh())
 
     async def reconcile_once(self) -> None:
