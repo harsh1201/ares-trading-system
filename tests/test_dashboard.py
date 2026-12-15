@@ -7,6 +7,7 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import streamlit as st
 from streamlit.testing.v1 import AppTest
@@ -23,6 +24,33 @@ from ares.replay import (
     replay_demo,
     seed_quote,
 )
+
+
+def dashboard_request(monkeypatch, **headers: str) -> None:
+    config_option = st.get_option
+    monkeypatch.setattr(
+        st,
+        "get_option",
+        lambda key: "127.0.0.1" if key == "server.address" else config_option(key),
+    )
+    monkeypatch.setattr(
+        st,
+        "context",
+        SimpleNamespace(
+            headers={
+                "host": "127.0.0.1:8501",
+                "origin": "http://127.0.0.1:8501",
+                **headers,
+            }
+        ),
+    )
+
+
+def assert_command_signed(request, action: str) -> None:
+    assert request is not None and request["action"] == action
+    assert request["proof"] == command_proof(
+        request["id"], action, request["created"], "fixture-control"
+    )
 
 
 def seed_talos_dashboard(path: Path) -> Ledger:
@@ -185,9 +213,8 @@ def test_dashboard_render_and_pause(tmp_path: Path, monkeypatch) -> None:
         assert not app.exception
         body = " ".join(item.proto.body for item in app.get("html"))
         assert "<h1>ARES</h1>" in body and "SHADOW" in body
-        assert "Closed trades" in body and "Daily gross P&amp;L" in body
+        assert "Closed trades" in body and "Daily P&amp;L" in body
         assert "Cumulative realized P&L" in [item.value for item in app.subheader]
-        assert "Cumulative realized P&amp;L" in body
         assert "Maximum drawdown" in body
         assert "Entry (IST)" in body and "Exit (IST)" in body
         assert not any(
@@ -202,18 +229,19 @@ def test_dashboard_render_and_pause(tmp_path: Path, monkeypatch) -> None:
         assert pause.disabled
         assert app.number_input[0].disabled
 
-        config_option = st.get_option
-        monkeypatch.setattr(
-            st,
-            "get_option",
-            lambda key: "127.0.0.1" if key == "server.address" else config_option(key),
-        )
+        dashboard_request(monkeypatch, origin="https://external.example")
+        app.run()
+        next(item for item in app.button if item.label == "Pause entries").click().run()
+        assert engine.ledger.one("SELECT 1 FROM commands") is None
+        dashboard_request(monkeypatch, **{"x-forwarded-host": "external.example"})
+        app.run()
+        assert next(
+            item for item in app.button if item.label == "Pause entries"
+        ).disabled
+        dashboard_request(monkeypatch)
         app.run()
         pause = next(item for item in app.button if item.label == "Pause entries")
-        assert not pause.disabled
-        assert next(
-            item for item in app.radio if item.label == "New-entry mode"
-        ).disabled
+        assert not pause.disabled and not app.text_input
         assert next(
             item for item in app.button if item.label == "Request emergency exit"
         ).disabled
@@ -228,6 +256,28 @@ def test_dashboard_render_and_pause(tmp_path: Path, monkeypatch) -> None:
         assert not app.exception
         engine.control()
         assert not engine.paused
+        app.run()
+        request = next(
+            item for item in app.button if item.label == "Request emergency exit"
+        )
+        request.click().run()
+        assert (
+            engine.ledger.one("SELECT 1 FROM commands WHERE action='emergency'") is None
+        )
+        next(
+            item
+            for item in app.checkbox
+            if item.label == "Confirm exit of ARES-owned trades"
+        ).set_value(True).run()
+        next(
+            item for item in app.button if item.label == "Request emergency exit"
+        ).click().run()
+        assert_command_signed(
+            engine.ledger.one("SELECT * FROM commands WHERE action='emergency'"),
+            "emergency",
+        )
+        engine.control()
+        assert engine.paused
     finally:
         engine.ledger.db.close()
 
@@ -287,24 +337,24 @@ def test_account_mode_pending_entry_and_exit_evidence(
         assert "No native Super Orders recorded." in [item.value for item in app.info]
         assert "Dhan normal orders" in body
         assert "Terminal" not in body
-        assert "Collector offline" in body and "Runtime mode · LIVE" not in body
-        assert "Startup request · LIVE at 08:30 IST weekdays" in body
+        assert ">Offline</span>" in body and ">LIVE</span>" not in body
+        assert "Startup request: LIVE at 08:30 IST weekdays" in [
+            item.value for item in app.caption
+        ]
         assert "₹0.00" in body
         perf = next(radio for radio in app.radio if radio.label == "Execution records")
         assert perf.value == "LIVE"
-        assert "ares-connections" not in " ".join(
-            item.proto.body
-            for item in app.get("html")
-            if not item.proto.body.startswith("<style>")
-        )
+        assert 'aria-label="System health"' in body
         captions = " ".join(item.value for item in app.caption)
-        assert "LIVE locked · No authorization for today's session." in captions
+        assert (
+            "LIVE readiness blocked: No authorization for today's session." in captions
+        )
         assert "Broker lifecycle verification · Pending" in captions
         native_settings = replace(
             native_settings, normal_live_validation_day=live.session_day
         )
         app.run()
-        assert "LIVE locked · No authorization for today's session." in [
+        assert "LIVE readiness blocked: No authorization for today's session." in [
             item.value for item in app.caption
         ]
         today = datetime.now(IST).date()
@@ -315,9 +365,11 @@ def test_account_mode_pending_entry_and_exit_evidence(
         )
         app.run()
         offline_captions = [item.value for item in app.caption]
-        assert "LIVE authorized · Awaiting market session" in offline_captions
+        assert (
+            "LIVE readiness blocked: Native LIVE runtime is unavailable."
+            in offline_captions
+        )
         assert "Broker lifecycle verification · Pending" in offline_captions
-        assert not any(item.startswith("LIVE locked") for item in offline_captions)
         app.selectbox[0].set_value("Original SHADOW").run()
         assert not app.exception
         assert "Configured SHADOW policy" in [item.value for item in app.subheader]
@@ -352,7 +404,7 @@ def test_account_mode_pending_entry_and_exit_evidence(
         assert "Queued" in body and "Flat confirmed" not in body
         captions = " ".join(item.value for item in app.caption)
         assert (
-            "LIVE readiness blocked · Waiting for runtime readiness checks." in captions
+            "LIVE readiness blocked: Waiting for runtime readiness checks." in captions
         )
         db.status("live_ready", "yes")
         app.run()
@@ -365,15 +417,10 @@ def test_account_mode_pending_entry_and_exit_evidence(
             and "1 unsupported / parser failures" in captions
         )
         assert app.number_input[0].disabled
-        config_option = st.get_option
-        monkeypatch.setattr(
-            st,
-            "get_option",
-            lambda key: "127.0.0.1" if key == "server.address" else config_option(key),
-        )
+        dashboard_request(monkeypatch)
         app.run()
         assert not app.number_input[0].disabled
-        assert not app.text_input[0].value
+        assert not app.text_input
         app.number_input[0].set_value(2).run()
         lot_request = db.one("SELECT * FROM commands WHERE action='lots:SHADOW:2'")
         assert lot_request and lot_request["result"] is None
@@ -385,7 +432,7 @@ def test_account_mode_pending_entry_and_exit_evidence(
         )
         assert app.number_input[0].value == 2
         assert "Confirmed: 1 lot" in " ".join(item.value for item in app.caption)
-        assert "Runtime mode · SHADOW" in body
+        assert 'class="ares-mode shadow">SHADOW</span>' in body
         assert (
             "Broker acknowledgement" in body and "Simulated acknowledgement" not in body
         )
@@ -398,6 +445,46 @@ def test_account_mode_pending_entry_and_exit_evidence(
             and "Broker acknowledgement</td>" not in body
         )
         assert "Active configuration · SHADOW" in [item.value for item in app.subheader]
+
+        db.status("paused", "true")
+        db.status("startup_live_pending", "yes")
+        db.status("live_ready", "blocked")
+        app.run()
+        assert next(
+            item for item in app.button if item.label == "Resume with LIVE"
+        ).disabled
+        db.status("live_ready", "yes")
+        app.run()
+        assert next(
+            item for item in app.button if item.label == "Resume with LIVE"
+        ).disabled
+        next(
+            item for item in app.button if item.label == "Resume with LIVE"
+        ).click().run()
+        assert db.one("SELECT 1 FROM commands WHERE action='resume'") is None
+        app.checkbox(key="confirm_resume_live_ares-native").set_value(True).run()
+        next(
+            item for item in app.button if item.label == "Resume with LIVE"
+        ).click().run()
+        assert_command_signed(
+            db.one("SELECT * FROM commands WHERE action='resume'"), "resume"
+        )
+
+        mode = next(item for item in app.radio if item.label == "New-entry mode")
+        mode.set_value("LIVE").run()
+        assert next(
+            item for item in app.button if item.label == "Apply mode request"
+        ).disabled
+        assert db.one("SELECT 1 FROM commands WHERE action='live'") is None
+        app.checkbox(key="confirm_mode_live_ares-native").set_value(True).run()
+        next(
+            item for item in app.button if item.label == "Apply mode request"
+        ).click().run()
+        assert_command_signed(
+            db.one("SELECT * FROM commands WHERE action='live'"), "live"
+        )
+        db.status("paused", "false")
+        db.status("startup_live_pending", "no")
 
         with db.db:
             db.write("UPDATE commands SET result='applied' WHERE action='emergency'")
@@ -414,11 +501,11 @@ def test_account_mode_pending_entry_and_exit_evidence(
             db.finalize(row["id"])
         app.run()
         body = " ".join(item.proto.body for item in app.get("html"))
-        assert "Flat confirmed for this ledger" in body and ">Idle</b>" in body
+        assert "Flat confirmed for this ledger" in body and "<i></i>Idle</span>" in body
         db.status("runtime", "stopped")
         app.run()
         body = " ".join(item.proto.body for item in app.get("html"))
-        assert "Flat status is unconfirmed" in body and "Last reported mode" in body
+        assert "Flat status is unconfirmed" in body and ">Offline</span>" in body
         assert all(
             item.disabled
             for item in app.button

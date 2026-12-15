@@ -66,21 +66,27 @@
 .ares-runtime {
   display: flex;
   align-items: center;
-  gap: .65rem 1.05rem;
+  gap: .65rem 1rem;
   flex-wrap: wrap;
 }
 .ares-runtime span { font-size: .78rem; font-variant-numeric: tabular-nums; }
 .ares-runtime span { color: var(--ares-muted); }
 .ares-pill { display: inline-flex; align-items: center; gap: .36rem; font-weight: 570; white-space: nowrap; }
 .ares-pill i { width: .34rem; height: .34rem; border-radius: 50%; background: currentColor; }
-.ares-runtime .ares-pill.shadow { color: #e3e7ee; }
-.ares-runtime .ares-pill.live { color: var(--ares-loss); }
 .ares-runtime .ares-pill.connected { color: var(--ares-profit); }
+.ares-runtime .ares-mode {
+  padding: .19rem .45rem;
+  border: 1px solid var(--ares-rule);
+  border-radius: .3rem;
+  color: var(--ares-text);
+  font-weight: 600;
+}
+.ares-runtime .ares-mode.live { color: var(--ares-loss); }
 .st-key-trade_controls {
   border-bottom: 1px solid var(--ares-rule);
   padding: .32rem .08rem .85rem;
 }
-.ares-admission { display: grid; align-content: end; gap: .31rem; min-height: 2.4rem; }
+.ares-admission { display: flex; align-items: center; gap: .8rem; min-height: 2.35rem; }
 .ares-admission b { font-size: .88rem; color: var(--ares-text); font-weight: 580; }
 .st-key-trade_controls [data-testid="stButton"] button, [data-testid="stPopoverButton"] {
   background: var(--ares-hover);
@@ -92,25 +98,6 @@
   border-color: #3b4659;
 }
 .st-key-trade_controls [data-testid="stCaptionContainer"] p { font-size: .72rem; }
-.st-key-mode_widget [role="radiogroup"] {
-  display: inline-flex; gap: .2rem; padding: .2rem;
-  background: var(--ares-surface); border-radius: .46rem;
-}
-.st-key-mode_widget [role="radiogroup"] label {
-  margin: 0; padding: .32rem .66rem; border-radius: .38rem;
-}
-.st-key-mode_widget [role="radiogroup"] label > div:first-child {
-  position: absolute; opacity: 0; width: 1px; height: 1px;
-}
-.st-key-mode_widget [role="radiogroup"] label:has(input:checked) {
-  background: #2c323d;
-}
-.st-key-mode_widget [role="radiogroup"] label:has(input:focus-visible) {
-  outline: 2px solid #aab8cb; outline-offset: 1px;
-}
-.st-key-mode_widget [data-testid="stMarkdownContainer"] p {
-  font-size: .72rem; font-weight: 650; letter-spacing: .03em;
-}
 .st-key-pnl_surface {
   background: #121317;
   border: 1px solid #20232a;
@@ -118,7 +105,7 @@
   padding: 1rem 1.18rem .9rem;
 }
 .ares-pnl { display: grid; gap: .27rem; }
-.ares-pnl span, .ares-pnl small { color: var(--ares-muted); }
+.ares-pnl span { color: var(--ares-muted); }
 .ares-pnl span { font-size: .85rem; font-weight: 560; }
 .ares-pnl small { font-size: .75rem; }
 .ares-pnl strong {
@@ -147,9 +134,6 @@
 }
 .ares-analytics-summary { grid-template-columns: repeat(7,minmax(0,1fr)); }
 .ares-analytics-summary strong { font-size: clamp(1rem,2vw,1.48rem); }
-.ares-chart-label { display: flex; justify-content: space-between; color: var(--ares-muted); font-size: .76rem; font-weight: 540; }
-.ares-chart-label span { font-variant-numeric: tabular-nums; color: var(--ares-faint); }
-
 .st-key-positions_surface, .st-key-closed_surface { padding-top: .28rem; }
 .st-key-closed_surface h3 { padding-bottom: .35rem; }
 .ares-empty {
@@ -173,11 +157,9 @@
   display: flex; align-items: center; flex-wrap: wrap;
   gap: .72rem 1.4rem; padding: .68rem 0 .15rem; border-top: 1px solid var(--ares-rule);
 }
-.ares-connections div { display: flex; gap: .45rem; align-items: baseline; }
-.ares-connections span { color: var(--ares-muted); font-size: .77rem; }
-.ares-connections b { font-size: .77rem; color: var(--ares-text); font-weight: 580; }
-.ares-connections :is(.connected,.verified) { color: var(--ares-profit); }
-.ares-connections :is(.failed,.stale) { color: var(--ares-loss); }
+.ares-connections .ares-pill { color: var(--ares-muted); font-size: .78rem; }
+.ares-connections :is(.connected,.verified) i { color: var(--ares-profit); }
+.ares-connections :is(.failed,.stale) i { color: var(--ares-loss); }
 .ares-panel { background: var(--ares-surface); border-radius: .55rem; overflow: hidden; }
 .ares-panel h2 { font-size: .94rem; margin: 0; padding: .6rem .85rem; }
 .ares-health-row {

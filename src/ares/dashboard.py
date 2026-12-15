@@ -1,6 +1,5 @@
 """Read-only Streamlit terminal over the ARES ledger."""
 
-import hmac
 import os
 import sqlite3
 from contextlib import closing
@@ -592,37 +591,22 @@ def pill(label: str, kind: str | None = None) -> str:
     return f'<span class="ares-pill {escape(state)}"><i></i>{escape(label)}</span>'
 
 
-def header(
-    status: dict[str, str],
-    mode: str,
-    online: bool,
-    now: datetime,
-    *,
-    live_startup_requested: bool = False,
-) -> None:
+def market_is_open(now: datetime) -> bool:
     local = now.astimezone(IST)
-    market_open = local.weekday() < 5 and time(9, 15) <= local.time() < time(15, 30)
-    runtime = "Collector online" if online else "Collector offline"
-    last_update = clock(status.get("heartbeat"), "%H:%M:%S")
-    reported = (
-        f"Runtime mode · {mode}"
-        if mode != "—" and online
-        else f"Last reported mode · {mode}"
-        if mode != "—"
-        else "No reported mode"
+    return local.weekday() < 5 and time(9, 15) <= local.time() < time(15, 30)
+
+
+def header(mode: str, online: bool) -> None:
+    status = pill(
+        "Online" if online else "Offline", "connected" if online else "offline"
     )
-    startup = (
-        "<span>Startup request · LIVE at 08:30 IST weekdays</span>"
-        if live_startup_requested
+    mode_badge = (
+        f'<span class="ares-mode {escape(mode.lower())}">{escape(mode)}</span>'
+        if mode in {"SHADOW", "LIVE"}
         else ""
     )
     st.html(
-        f"""<section class="ares-runtime" aria-label="Runtime status">
-            {pill(runtime, "connected" if online else "offline")}
-            {pill("Market open" if market_open else "Market closed", "connected" if market_open else "offline")}
-            <span title="Last collector heartbeat: {last_update} IST">{escape(reported)}</span>
-            {startup}
-        </section>"""
+        f'<section class="ares-runtime" aria-label="Runtime status">{status}{mode_badge}</section>'
     )
 
 
@@ -639,100 +623,12 @@ def realized_fills(
     )
 
 
-def realized_chart(
-    db: sqlite3.Connection, mode: str, window: tuple[str, str], now: datetime
-) -> None:
-    rows = realized_fills(db, mode, window)
-    if not rows:
-        st.caption("No realized fills this session.")
-        return
-    opening = datetime.combine(now.astimezone(IST).date(), time(9, 15), tzinfo=IST)
-    values = [{"minute": 0.0, "gross": 0.0}]
-    total = 0.0
-    for row in rows:
-        total += row["gross"]
-        observed = timestamp(row["observed_at"])
-        if observed:
-            values.append(
-                {"minute": (observed - opening).total_seconds() / 60, "gross": total}
-            )
-    values.append(
-        {
-            "minute": max(
-                values[-1]["minute"], min(375, (now - opening).total_seconds() / 60)
-            ),
-            "gross": total,
-        }
-    )
-    st.vega_lite_chart(
-        spec={
-            "data": {"values": values},
-            "height": 134,
-            "background": "transparent",
-            "mark": {
-                "type": "line",
-                "interpolate": "step-after",
-                "strokeWidth": 2,
-                "color": "#78ccb0" if total >= 0 else "#ee999b",
-            },
-            "encoding": {
-                "x": {
-                    "field": "minute",
-                    "type": "quantitative",
-                    "title": None,
-                    "scale": {
-                        "domain": [
-                            min(0, values[1]["minute"]),
-                            max(375, values[-1]["minute"]),
-                        ]
-                    },
-                    "axis": {
-                        "values": [0, 165, 375],
-                        "labelExpr": "datum.value === 0 ? '09:15' : datum.value === 165 ? '12:00' : '15:30'",
-                        "grid": False,
-                    },
-                },
-                "y": {
-                    "field": "gross",
-                    "type": "quantitative",
-                    "title": None,
-                    "axis": {"tickCount": 4, "format": ",.0f"},
-                },
-                "order": {"field": "minute", "type": "quantitative"},
-                "tooltip": [
-                    {
-                        "field": "gross",
-                        "type": "quantitative",
-                        "title": "Realized INR",
-                        "format": ",.2f",
-                    }
-                ],
-            },
-            "config": {
-                "axis": {
-                    "labelColor": "#979faa",
-                    "gridColor": "#25282e",
-                    "tickColor": "transparent",
-                    "domain": False,
-                    "labelFont": "Geist",
-                    "labelPadding": 8,
-                },
-                "view": {"stroke": "transparent"},
-            },
-        },
-        width="stretch",
-        theme=None,
-    )
-
-
 def overview(
     db: sqlite3.Connection,
     mode: str,
     window: tuple[str, str],
     health: list[tuple[str, str, str]],
-    online: bool,
-    exposure: Exposure,
-    now: datetime,
+    market_open: bool,
     positions: list[list[tuple[str, str]]],
     closed_trades: list[list[tuple[str, str]]],
 ) -> None:
@@ -742,27 +638,17 @@ def overview(
     open_count = sum(row[16][0] == mode for row in positions)
     win_rate = f"{session['wins'] / closed:.1%}" if closed else "—"
     with st.container(key="pnl_surface"):
-        stats, equity = st.columns([1.05, 2.2], vertical_alignment="center")
-        with stats:
-            st.html(
-                f"""<div class="ares-pnl"><span>Daily gross P&amp;L</span>
-                <strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong>
-                <small>{now.astimezone(IST):%d %b %Y} · {escape(mode)}</small></div>
-                <section class="ares-summary" aria-label="Session overview">
-                <div><span>Open trades</span><strong>{open_count}</strong></div>
-                <div><span>Closed trades</span><strong>{closed}</strong><small>{session["wins"]}W · {session["losses"]}L</small></div>
-                <div><span>Win rate</span><strong>{win_rate}</strong></div>
-                </section>"""
-            )
-        with equity:
-            st.html(
-                '<div class="ares-chart-label">Cumulative realized P&amp;L <span>IST</span></div>'
-            )
-            realized_chart(db, mode, window, now)
+        st.html(
+            f"""<div class="ares-pnl" title="Realized gross profit and loss"><span>Daily P&amp;L</span>
+            <strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong></div>
+            <section class="ares-summary" aria-label="Session overview">
+            <div><span>Open trades</span><strong>{open_count}</strong></div>
+            <div><span>Closed trades</span><strong>{closed}</strong></div>
+            <div><span>Win rate</span><strong>{win_rate}</strong></div>
+            </section>"""
+        )
     with st.container(key="positions_surface"):
         st.subheader("Open positions")
-        if exposure.outstanding:
-            display_exposure(exposure)
         table(
             (
                 "Contract",
@@ -791,22 +677,20 @@ def overview(
                 "Gross P&L",
             ),
             [[row[i] for i in (2, 4, 6, 14, 10, 15, 13, 11)] for row in closed_trades],
-            "No completed trades today",
+            "No completed trades",
         )
-    if not online:
-        return
-    primary = [row for row in health if row[0] in {"Telegram", "Dhan", "Market data"}]
-    st.html(
-        '<section class="ares-connections" aria-label="System health">'
-        + "".join(
-            f'<div><span>{escape(label)}</span><b class="{escape(state.lower())}" title="{escape(detail)}">{escape(state)}</b></div>'
-            for label, state, detail in primary
-        )
-        + "</section>"
+    connections = "".join(
+        f'<span title="{escape(state)}">{pill(label, state.lower())}</span>'
+        for label, state, _ in health
+        if label in {"Telegram", "Dhan"}
     )
-    for label, severity, detail in primary:
-        if severity in {"Failed", "Stale"}:
-            st.warning(f"{label}: {detail}")
+    market = pill(
+        "Market open" if market_open else "Market closed",
+        "connected" if market_open else "offline",
+    )
+    st.html(
+        f'<section class="ares-connections" aria-label="System health">{connections}{market}</section>'
+    )
 
 
 def health_panel(title: str, rows: list[tuple[str, str, str]]) -> None:
@@ -1179,7 +1063,30 @@ def display_latency(timing: dict[str, dict[str, float | int]], mode: str) -> Non
 
 
 def routine_controls_local() -> bool:
-    return st.get_option("server.address") in {"127.0.0.1", "::1"}
+    if (
+        st.get_option("server.address") not in {"127.0.0.1", "::1"}
+        or not st.get_option("server.enableCORS")
+        or not st.get_option("server.enableXsrfProtection")
+    ):
+        return False
+    port = st.get_option("server.port")
+    headers = st.context.headers
+    host = headers.get("host")
+    # Permit direct same-origin loopback requests without trusting proxy headers.
+    return (
+        host in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        and headers.get("origin") == f"http://{host}"
+        and not any(
+            key.lower() == "forwarded" or key.lower().startswith("x-forwarded-")
+            for key in headers
+        )
+    )
+
+
+def queue_control(path: Path, action: str, secret: str = "") -> None:
+    if routine_controls_local():
+        enqueue_command(path, action, secret)
+        st.info("Request queued.")
 
 
 def queue_lot_change(path: Path, mode: str, field: str) -> None:
@@ -1189,7 +1096,73 @@ def queue_lot_change(path: Path, mode: str, field: str) -> None:
         st.session_state[f"queued_{path.stem}"] = "Lot change queued for new entries."
 
 
-def controls(
+def trade_actions(
+    path: Path,
+    *,
+    online: bool,
+    native_ready: bool,
+    needs_live: bool,
+    activates_live: bool,
+    paused: bool,
+    entry_state: tuple[str, str],
+    size: str,
+    secret: str,
+) -> None:
+    local_disabled = not online or not routine_controls_local()
+    privileged_disabled = local_disabled or not secret
+    resume_disabled = local_disabled or (paused and needs_live and not native_ready)
+    with st.container(key="trade_controls"):
+        state_col, entry_col, risk_col = st.columns(
+            [2.7, 1.25, 1.25], vertical_alignment="center"
+        )
+        with state_col:
+            name, reason = entry_state
+            st.html(
+                f'<div class="ares-admission"><span>{escape(size)}</span>'
+                f'<b title="{escape(reason)}">{escape(name)}</b></div>'
+            )
+        with entry_col:
+            if paused and activates_live:
+                disabled = resume_disabled or privileged_disabled
+                with st.popover("Resume entries", disabled=disabled):
+                    confirmed = st.checkbox(
+                        "Confirm LIVE activation",
+                        disabled=disabled,
+                        key=f"confirm_resume_live_{path.stem}",
+                    )
+                    if (
+                        st.button(
+                            "Resume with LIVE", disabled=disabled or not confirmed
+                        )
+                        and not disabled
+                        and confirmed
+                    ):
+                        queue_control(path, "resume", secret)
+            elif (
+                st.button(
+                    "Resume entries" if paused else "Pause entries",
+                    disabled=resume_disabled,
+                )
+                and not resume_disabled
+            ):
+                queue_control(path, "resume" if paused else "pause")
+        with risk_col:
+            with st.popover("Emergency exit", disabled=privileged_disabled):
+                confirmed = st.checkbox(
+                    "Confirm exit of ARES-owned trades", disabled=privileged_disabled
+                )
+                if (
+                    st.button(
+                        "Request emergency exit",
+                        disabled=privileged_disabled or not confirmed,
+                    )
+                    and not privileged_disabled
+                    and confirmed
+                ):
+                    queue_control(path, "emergency", secret)
+
+
+def settings_controls(
     path: Path,
     *,
     mode: str,
@@ -1198,97 +1171,66 @@ def controls(
     lots: int | None,
     lots_enabled: bool,
     quantity: str,
-    paused: bool,
-    entry_state: tuple[str, str],
-    live_blocker: str,
+    secret: str,
 ) -> None:
-    secret = load_secrets().control
-    auth_key = f"auth_{path.stem}"
-    with st.container(key="trade_controls"):
-        mode_col, size_col, state_col, entry_col, auth_col, risk_col = st.columns(
-            [1.42, 1.10, 1.15, 1.00, 0.72, 1.12],
-            gap="small",
-            vertical_alignment="bottom",
+    local_disabled = not online or not routine_controls_local()
+    privileged_disabled = local_disabled or not secret
+    requested = st.radio(
+        "New-entry mode",
+        ("SHADOW", "LIVE"),
+        index=0 if mode == "SHADOW" else 1 if mode == "LIVE" else None,
+        horizontal=True,
+        disabled=privileged_disabled or (mode == "SHADOW" and not native_ready),
+        key=f"mode_request_{path.stem}_{mode}",
+    )
+    if requested and requested != mode:
+        disabled = privileged_disabled or (requested == "LIVE" and not native_ready)
+        confirmed = requested == "SHADOW" or st.checkbox(
+            "Confirm LIVE activation",
+            disabled=disabled,
+            key=f"confirm_mode_live_{path.stem}",
         )
-        with auth_col:
-            entered = st.session_state.get(auth_key, "")
-            authorized = bool(secret) and hmac.compare_digest(entered, secret)
-            with st.popover(
-                "Unlocked" if online and authorized else "Unlock",
-                disabled=not online,
-            ):
-                entered = st.text_input(
-                    "Control secret", type="password", key=auth_key, disabled=not online
-                )
-                authorized = bool(secret) and hmac.compare_digest(entered, secret)
-        locked = not online or not authorized
-        routine_disabled = not online or not routine_controls_local()
-        with mode_col:
-            with st.container(key="mode_widget"):
-                requested = st.radio(
-                    "New-entry mode",
-                    ("SHADOW", "LIVE"),
-                    index=0 if mode == "SHADOW" else 1 if mode == "LIVE" else None,
-                    horizontal=True,
-                    disabled=locked or (mode == "SHADOW" and not native_ready),
-                    key=f"mode_request_{path.stem}_{mode}",
-                )
-        with size_col:
-            lot_key = f"size_{path.stem}_{mode}_{lots}"
-            requested_lots = st.number_input(
-                "Lots per trade",
-                min_value=1,
-                max_value=MAX_ORDER_UNITS,
-                value=lots or 1,
-                step=1,
-                key=lot_key,
-                help=f"Effective size: {quantity}" if lots is not None else None,
-                disabled=routine_disabled or lots is None or not lots_enabled,
-                on_change=queue_lot_change,
-                args=(path, mode, lot_key),
-            )
-        with state_col:
-            name, reason = entry_state
-            st.html(
-                f'<div class="ares-admission"><span>New entries</span>'
-                f'<b title="{escape(reason)}">{escape(name)}</b></div>'
-            )
-        with entry_col:
-            if st.button(
-                "Resume entries" if paused else "Pause entries",
-                disabled=routine_disabled,
-            ):
-                enqueue_command(path, "resume" if paused else "pause")
-                st.session_state[f"queued_{path.stem}"] = "Entry control queued."
-        with risk_col:
-            with st.popover("Emergency exit", disabled=locked):
-                confirmed = st.checkbox(
-                    "Confirm exit of ARES-owned trades", disabled=locked
-                )
-                if st.button(
-                    "Request emergency exit", disabled=locked or not confirmed
-                ):
-                    enqueue_command(path, "emergency", entered)
-                    st.info("Exit request queued. Flat status is confirmed separately.")
-        if live_blocker:
-            st.caption(live_blocker)
-        if lots is not None and requested_lots != lots:
-            st.caption(f"Confirmed: {quantity}")
-        if requested and requested != mode:
-            confirmed = requested == "SHADOW" or st.checkbox("Confirm LIVE activation")
-            if st.button(
-                "Apply mode request",
-                disabled=locked
-                or not confirmed
-                or (requested == "LIVE" and not native_ready),
-            ):
-                enqueue_command(path, requested.lower(), entered)
-                st.info(
-                    "Mode request queued. The header shows the runtime-confirmed mode."
-                )
-        queued = st.session_state.pop(f"queued_{path.stem}", "")
-        if queued:
-            st.info(queued)
+        if (
+            st.button("Apply mode request", disabled=disabled or not confirmed)
+            and not disabled
+            and confirmed
+        ):
+            queue_control(path, requested.lower(), secret)
+
+    lot_key = f"size_{path.stem}_{mode}_{lots}"
+    requested_lots = st.number_input(
+        "Lots per trade",
+        min_value=1,
+        max_value=MAX_ORDER_UNITS,
+        value=lots or 1,
+        step=1,
+        key=lot_key,
+        help=f"Effective size: {quantity}" if lots is not None else None,
+        disabled=local_disabled or lots is None or not lots_enabled,
+        on_change=queue_lot_change,
+        args=(path, mode, lot_key),
+    )
+    if lots is not None and requested_lots != lots:
+        st.caption(f"Confirmed: {quantity}")
+    if queued := st.session_state.pop(f"queued_{path.stem}", ""):
+        st.info(queued)
+
+
+def live_readiness(
+    settings: Settings | None, status: dict[str, str], now: datetime, online: bool
+) -> str:
+    if settings is None or settings.live is None:
+        return "MOM LIVE configuration unavailable."
+    if (
+        not settings.normal_live_authorized
+        or settings.live.session_day != now.astimezone(IST).date()
+    ):
+        return "No authorization for today's session."
+    if not online or status.get("native_live_enabled") != "yes":
+        return "Native LIVE runtime is unavailable."
+    if status.get("live_ready") == "yes":
+        return ""
+    return status.get("live_blocker") or "Waiting for runtime readiness checks."
 
 
 def command_status(
@@ -1776,12 +1718,9 @@ def monitor() -> None:
             settings = load_settings(native=native_view)
         except (OSError, ValueError) as exc:
             config_error = str(exc)
-    live_startup_requested = bool(
-        native_view and settings and settings.native_startup_live
-    )
     if not path.is_file():
         with runtime_col:
-            header({}, "—", False, now, live_startup_requested=live_startup_requested)
+            header("—", False)
         st.info("Waiting for the ARES ledger.")
         return
     quote_age = settings.quote_age if settings else 3.0
@@ -1837,12 +1776,43 @@ def monitor() -> None:
             db,
             "SELECT action,result,created FROM commands ORDER BY rowid DESC LIMIT 20",
         )
+        live_blocker = (
+            live_readiness(settings, status, now, online) if native_view else ""
+        )
+        native_ready = native_view and not live_blocker
+        live_pending = native_view and status.get("startup_live_pending") == "yes"
+        market_open = market_is_open(now)
+        quantity = dict(shown_configuration).get("Quantity", "—")
+        next_quantity = (
+            dict(staged_configuration).get("Quantity", quantity)
+            if live_pending
+            else quantity
+        )
+        secret = load_secrets().control
         with runtime_col:
-            header(
-                status, mode, online, now, live_startup_requested=live_startup_requested
-            )
+            header(mode, online)
         with settings_col:
             with st.popover("Settings"):
+                settings_controls(
+                    path,
+                    mode=mode,
+                    online=online,
+                    native_ready=native_ready,
+                    lots=effective_fixed_lots(
+                        sizing_policy, settings, sizing_mode, status
+                    )
+                    if sizing_policy
+                    else None,
+                    quantity=quantity,
+                    lots_enabled=status.get("lot_controls") == "enabled"
+                    and not (
+                        native_view
+                        and sizing_mode == "LIVE"
+                        and settings
+                        and settings.dynamic_sizing_enabled
+                    ),
+                    secret=secret,
+                )
                 st.subheader(
                     f"Active configuration · {mode}"
                     if active_configuration
@@ -1883,6 +1853,27 @@ def monitor() -> None:
                         native_view=native_view,
                     )
                 with st.expander("Signals and diagnostics"):
+                    if config_error:
+                        st.error(config_error)
+                    if native_view:
+                        st.caption(
+                            f"LIVE readiness blocked: {live_blocker}"
+                            if live_blocker
+                            else "LIVE readiness checks passed."
+                        )
+                        if settings and settings.native_startup_live:
+                            st.caption("Startup request: LIVE at 08:30 IST weekdays")
+                        contract = (
+                            "upstream payload approved in configuration"
+                            if settings and settings.talos_broker_verified
+                            else "payload approval gate closed"
+                        )
+                        st.caption(
+                            f"Dhan contract: {contract}. "
+                            f"{status.get('native_order_access', 'Order access unconfirmed')}"
+                        )
+                    if exposure.outstanding:
+                        display_exposure(exposure)
                     display_signals(db, status, window)
                     health_panel("Execution diagnostics", health)
                     progress = [
@@ -1946,95 +1937,48 @@ def monitor() -> None:
                         )
                 with st.expander("Order details"):
                     display_orders(db, native_view=native_view)
+                if native_view:
+                    native_execution_details(path, quote_age)
         tabs = st.tabs(TABS)
         with tabs[0]:
-            if config_error:
-                st.error(config_error)
-            live_blocker = ""
-            if native_view:
-                if settings is None or settings.live is None:
-                    live_blocker = "LIVE locked · MOM LIVE configuration unavailable."
-                elif (
-                    not settings.normal_live_authorized
-                    or settings.live.session_day != now.astimezone(IST).date()
-                ):
-                    live_blocker = "LIVE locked · No authorization for today's session."
-                elif not online:
-                    live_blocker = "LIVE authorized · Awaiting market session"
-                elif status.get("native_live_enabled") != "yes":
-                    live_blocker = (
-                        "LIVE readiness blocked · Native LIVE runtime is unavailable."
-                    )
-                elif status.get("live_ready") == "yes":
-                    live_blocker = "LIVE readiness checks passed."
-                else:
-                    order_access = status.get("native_order_access", "")
-                    reconciliation = status.get("reconciliation", "")
-                    detail = status.get("live_blocker") or (
-                        order_access
-                        if order_access
-                        and order_access != "Dhan confirmed order access and source IP"
-                        else reconciliation
-                        if reconciliation and reconciliation != "verified"
-                        else "Waiting for runtime readiness checks."
-                    )
-                    live_blocker = f"LIVE readiness blocked · {detail}"
-            controls(
+            trade_actions(
                 path,
-                mode=mode,
                 online=online,
-                native_ready=native_view
-                and online
-                and status.get("native_live_enabled") == "yes"
-                and status.get("live_ready") == "yes",
-                lots=effective_fixed_lots(sizing_policy, settings, sizing_mode, status)
-                if sizing_policy
-                else None,
-                quantity=dict(shown_configuration).get("Quantity", "—"),
-                lots_enabled=status.get("lot_controls") == "enabled"
-                and not (
-                    native_view
-                    and sizing_mode == "LIVE"
-                    and settings
-                    and settings.dynamic_sizing_enabled
-                ),
+                native_ready=native_ready,
+                needs_live=live_pending or mode == "LIVE",
+                activates_live=live_pending and mode != "LIVE",
                 paused=status.get("paused") == "true",
                 entry_state=entry_state,
-                live_blocker=live_blocker,
+                size=next_quantity.partition(" · ")[0],
+                secret=secret,
             )
-            if commands and commands[0]["result"] is None:
-                st.caption("Latest control request is queued.")
+            if config_error:
+                st.error("Trading configuration unavailable. See Settings.")
+            if (
+                market_open
+                and (live_pending or mode == "LIVE")
+                and live_blocker
+                and live_blocker != "outside the configured LIVE entry session"
+            ):
+                st.warning("LIVE entries blocked. See Settings.")
+            for label, state, _ in health:
+                if label in {"Telegram", "Dhan"} and state == "Failed":
+                    st.warning(f"{label} unavailable. See Settings.")
+                if label == "Market data" and state == "Stale" and exposure.outstanding:
+                    st.warning("Quotes are stale for an active contract.")
             if native_view:
-                if settings and settings.live:
-                    sizing = (
-                        f"Dynamic · {settings.risk_per_trade_pct:g}% risk per entry"
-                        if settings.dynamic_sizing_enabled
-                        else f"Fixed · {effective_fixed_lots(settings.live, settings, 'LIVE', status)} lots"
-                    )
-                    st.caption(f"LIVE sizing · {sizing}")
-                contract = (
-                    "upstream payload approved in configuration"
-                    if settings and settings.talos_broker_verified
-                    else "payload approval gate closed"
-                )
-                st.caption(
-                    f"Dhan contract · {contract} · {status.get('native_order_access', 'Order access unconfirmed')}"
-                )
                 if recovery := status.get("talos_session_recovery"):
                     st.error(recovery)
-                native_execution_details(path, quote_age)
-            if native_view and status.get("native_protection", "").startswith(
-                "Native exit requested"
-            ):
-                st.warning(status["native_protection"])
+                if status.get("native_protection", "").startswith(
+                    "Native exit requested"
+                ):
+                    st.warning(status["native_protection"])
             overview(
                 db,
                 performance_mode,
                 window,
                 health,
-                online,
-                exposure,
-                now,
+                market_open,
                 trade_rows(db, status, marks, index, open_only=True),
                 trade_rows(
                     db,
