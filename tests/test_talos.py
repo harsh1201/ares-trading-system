@@ -66,6 +66,7 @@ class DhanBook:
                 "exchangeTradeId": f"{oid}-{len(fills)}",
                 "tradedQuantity": units,
                 "tradedPrice": price,
+                "exchangeTime": "2026-12-14 10:00:01",
             }
         )
         row["filledQty"] += units
@@ -460,6 +461,12 @@ def test_native_talos_lifecycle(
             def now(cls, tz=None):
                 return now.astimezone(tz)
 
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        def log(event: str, *_args, **fields: Any) -> None:
+            events.append((event, fields))
+
+        monkeypatch.setattr("ares.talos.lifecycle", log)
         monkeypatch.setattr("ares.execution.datetime", Clock)
         remote = DhanBook(scenario=broker_case)
         waiting, release = asyncio.Event(), asyncio.Event()
@@ -600,6 +607,18 @@ def test_native_talos_lifecycle(
                 assert remote.net == remote.orders["2"]["quantity"] == 65
                 assert remote.orders["2"]["triggerPrice"] == 173.70
                 assert remote.orders["2"]["price"] == 171.70
+                timing = ledger.one("SELECT exchange_at FROM fill_exchange_times")
+                assert (
+                    timing is not None
+                    and timing["exchange_at"] == "2026-12-14T04:30:01+00:00"
+                )
+                dispatch = next(
+                    fields
+                    for event, fields in events
+                    if event == "order_dispatch" and fields["side"] == "BUY"
+                )
+                assert dispatch["pricing_ltp"] == dispatch["bid"] == D("185.30")
+                assert dispatch["ask"] == D("185.40") and dispatch["quote_age_ms"] >= 0
                 return
             quote()
             await engine.reconcile_once()
@@ -732,6 +751,9 @@ def test_native_talos_lifecycle(
                 )
                 await pump(5)
                 assert remote.net == 0 and ledger.trade(row["id"])["state"] == "CLOSED"
+                assert not any(
+                    event == "SL_CANCELLED_EXTERNALLY" for event, _ in events
+                )
                 return
             if broker_case == "atr-retry-budget":
                 initial = remote.orders["2"].copy()

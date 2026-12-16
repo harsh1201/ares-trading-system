@@ -23,6 +23,19 @@ PENDING = frozenset({"TRANSIT", "PENDING", "PART_TRADED", "CONFIRM", "OPEN"})
 ABORTED = object()
 
 
+def broker_fill_time(value: object) -> datetime | None:
+    """Dhan trade-book timestamps without an offset are exchange-local."""
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if "T" not in value and " " not in value:
+        return None
+    return stamp.replace(tzinfo=IST) if stamp.tzinfo is None else stamp.astimezone(IST)
+
+
 def broker_units(value: object) -> int:
     """Require exact whole units before interpreting broker exposure or fills."""
     try:
@@ -357,6 +370,7 @@ class Dhan:
                     str(item["exchangeTradeId"]),
                     broker_units(item["tradedQuantity"]),
                     price,
+                    broker_fill_time(item.get("exchangeTime")),
                 )
                 if (
                     not fill.id

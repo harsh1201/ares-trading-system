@@ -1,6 +1,6 @@
 """Domain values shared across execution and adapters."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -123,6 +123,7 @@ class Fill:
     id: str
     quantity: int
     price: Decimal
+    exchange_at: datetime | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

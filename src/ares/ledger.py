@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS fills (
     quantity INTEGER NOT NULL CHECK(quantity > 0), price TEXT NOT NULL, observed_at TEXT NOT NULL,
     PRIMARY KEY(order_id, fill_id)
 );
+CREATE TABLE IF NOT EXISTS fill_exchange_times (
+    order_id TEXT NOT NULL, fill_id TEXT NOT NULL, exchange_at TEXT NOT NULL,
+    PRIMARY KEY(order_id, fill_id),
+    FOREIGN KEY(order_id, fill_id) REFERENCES fills(order_id, fill_id)
+);
 CREATE TABLE IF NOT EXISTS status (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS commands (
     id TEXT PRIMARY KEY, action TEXT NOT NULL, created REAL NOT NULL,

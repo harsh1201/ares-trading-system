@@ -801,9 +801,15 @@ def trade_rows(
         if "pending_quantity" in order_columns
         else "NULL"
     )
+    fill_time = "f.observed_at"
+    if db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='fill_exchange_times'"
+    ).fetchone():
+        fill_time = """COALESCE((SELECT exchange_at FROM fill_exchange_times x
+                                   WHERE x.order_id=f.order_id AND x.fill_id=f.fill_id), f.observed_at)"""
     window_filter = (
-        """HAVING MAX(f.observed_at) FILTER (WHERE o.side='SELL')>=?
-               AND MAX(f.observed_at) FILTER (WHERE o.side='SELL')<?"""
+        f"""HAVING MAX({fill_time}) FILTER (WHERE o.side='SELL')>=?
+                AND MAX({fill_time}) FILTER (WHERE o.side='SELL')<?"""
         if closed_window
         else ""
     )
@@ -813,8 +819,8 @@ def trade_rows(
                   t.remaining,t.avg_buy,t.avg_sell,t.mode,t.state,
                   {levels}, {runner_working} AS runner_working,
                   {confirmed_talos_stop} AS confirmed_talos_stop,
-                  MIN(f.observed_at) FILTER (WHERE o.side='BUY') AS first_entry,
-                  MAX(f.observed_at) FILTER (WHERE o.side='SELL') AS last_exit
+                  MIN({fill_time}) FILTER (WHERE o.side='BUY') AS first_entry,
+                  MAX({fill_time}) FILTER (WHERE o.side='SELL') AS last_exit
            FROM ownership t
            LEFT JOIN orders o ON o.trade=t.id LEFT JOIN fills f ON f.order_id=o.id
            WHERE (?=0 OR t.remaining<>0) AND (?='' OR (t.mode=? AND t.state='CLOSED' AND t.sold>0))

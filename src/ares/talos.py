@@ -16,6 +16,7 @@ from ares.models import (
     Event,
     Message,
     Mode,
+    Quote,
     Side,
     Snapshot,
     Ticket,
@@ -240,6 +241,15 @@ class TalosExecution:
                         self.now().isoformat(),
                     ),
                 )
+                if fill.exchange_at is not None:
+                    self.db.write(
+                        "INSERT OR IGNORE INTO fill_exchange_times VALUES (?,?,?)",
+                        (
+                            order["id"],
+                            fill.id,
+                            fill.exchange_at.astimezone(UTC).isoformat(),
+                        ),
+                    )
             self.db.write(
                 "UPDATE orders SET broker_id=?,broker_status=?,status=?,note=? WHERE id=?",
                 (
@@ -451,11 +461,12 @@ class TalosExecution:
         trigger: Decimal | None = None,
         *,
         tranche: bool = False,
+        pricing_quote: Quote | None = None,
     ) -> None:
         def before() -> bool:
             current = self.db.trade(row["id"])
+            quote = self.engine.quotes.get(row["security"])
             if side == Side.BUY:
-                quote = self.engine.quotes.get(row["security"])
                 if (
                     not self.entry_allowed(current)
                     or quote is None
@@ -468,10 +479,7 @@ class TalosExecution:
                 or units > current["remaining"]
                 or (
                     trigger is None
-                    and (
-                        self.engine.quotes.get(row["security"]) is None
-                        or (tranche and current["close_all"])
-                    )
+                    and (quote is None or (tranche and current["close_all"]))
                 )
             ):
                 return False
@@ -509,6 +517,12 @@ class TalosExecution:
                 price=price,
                 trigger=trigger,
                 validity="DAY",
+                bid=quote.bid if quote else None,
+                ask=quote.ask if quote else None,
+                ltp=quote.ltp if quote else None,
+                quote_age_ms=elapsed_ms(quote.received_ns) if quote else None,
+                pricing_bid=pricing_quote.bid if pricing_quote else None,
+                pricing_ltp=pricing_quote.ltp if pricing_quote else None,
             )
             return True
 
@@ -574,14 +588,18 @@ class TalosExecution:
         except BrokerError:
             pass  # The immediate read decides whether competing exposure is safe.
         try:
-            result = await self.snapshot(order)
+            current = self.db.one("SELECT * FROM orders WHERE id=?", (order["id"],))
+            assert current is not None
+            result = await self.snapshot(current)
             if (
                 result.status not in TERMINAL
                 and reason.startswith("ENTRY")
                 and result.fills
             ):
                 await asyncio.sleep(0.25)
-                result = await self.snapshot(order)
+                current = self.db.one("SELECT * FROM orders WHERE id=?", (order["id"],))
+                assert current is not None
+                result = await self.snapshot(current)
                 reason = "ENTRY_PARTIAL_CANCEL_UNCONFIRMED"
             if result.status not in TERMINAL:
                 self.note(row["id"], reason)
@@ -763,7 +781,9 @@ class TalosExecution:
                     "UPDATE trades SET requested=?,entry_ceiling=? WHERE id=?",
                     (units, str(ceiling), key),
                 )
-            await self.submit(row, prepared["id"], Side.BUY, units, price)
+            await self.submit(
+                row, prepared["id"], Side.BUY, units, price, pricing_quote=quote
+            )
             return
         attempts = self.db.all(
             "SELECT * FROM orders WHERE trade=? AND side='BUY' ORDER BY rowid", (key,)
@@ -1028,7 +1048,9 @@ class TalosExecution:
         )
         with self.db.db:
             order = self.db.intent(key, Side.SELL, units, t1_tranche=tranche)
-        await self.submit(row, order, Side.SELL, units, price, tranche=tranche)
+        await self.submit(
+            row, order, Side.SELL, units, price, tranche=tranche, pricing_quote=quote
+        )
 
     async def reconcile_external_reduction(
         self, security: str, product: str, quantity: int
