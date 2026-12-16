@@ -1125,17 +1125,19 @@ def trade_actions(
     local_disabled = not online or not routine_controls_local()
     privileged_disabled = local_disabled or not secret
     resume_disabled = local_disabled or (paused and needs_live and not native_ready)
-    with st.container(key="trade_controls"):
-        state_col, entry_col, risk_col = st.columns(
-            [2.7, 1.25, 1.25], vertical_alignment="center"
-        )
-        with state_col:
+    with st.container(
+        key="trade_controls",
+        horizontal=True,
+        vertical_alignment="center",
+        width="content",
+    ):
+        with st.container(width="content"):
             name, reason = entry_state
             st.html(
                 f'<div class="ares-admission"><span>{escape(size)}</span>'
                 f'<b title="{escape(reason)}">{escape(name)}</b></div>'
             )
-        with entry_col:
+        with st.container(width="content"):
             if paused and activates_live:
                 disabled = resume_disabled or privileged_disabled
                 with st.popover("Resume entries", disabled=disabled):
@@ -1160,7 +1162,7 @@ def trade_actions(
                 and not resume_disabled
             ):
                 queue_control(path, "resume" if paused else "pause")
-        with risk_col:
+        with st.container(width="content"):
             with st.popover("Emergency exit", disabled=privileged_disabled):
                 confirmed = st.checkbox(
                     "Confirm exit of ARES-owned trades", disabled=privileged_disabled
@@ -1189,45 +1191,50 @@ def settings_controls(
 ) -> None:
     local_disabled = not online or not routine_controls_local()
     privileged_disabled = local_disabled or not secret
-    requested = st.radio(
-        "New-entry mode",
-        ("SHADOW", "LIVE"),
-        index=0 if mode == "SHADOW" else 1 if mode == "LIVE" else None,
-        horizontal=True,
-        disabled=privileged_disabled or (mode == "SHADOW" and not native_ready),
-        key=f"mode_request_{path.stem}_{mode}",
-    )
-    if requested and requested != mode:
-        disabled = privileged_disabled or (requested == "LIVE" and not native_ready)
-        confirmed = requested == "SHADOW" or st.checkbox(
-            "Confirm LIVE activation",
-            disabled=disabled,
-            key=f"confirm_mode_live_{path.stem}",
+    with st.container(key="terminal_mode", width="content"):
+        requested = st.radio(
+            "New-entry mode",
+            ("SHADOW", "LIVE"),
+            index=0 if mode == "SHADOW" else 1 if mode == "LIVE" else None,
+            horizontal=True,
+            label_visibility="collapsed",
+            width="content",
+            disabled=privileged_disabled or (mode == "SHADOW" and not native_ready),
+            key=f"mode_request_{path.stem}_{mode}",
         )
-        if (
-            st.button("Apply mode request", disabled=disabled or not confirmed)
-            and not disabled
-            and confirmed
-        ):
-            queue_control(path, requested.lower(), secret)
-
-    lot_key = f"size_{path.stem}_{mode}_{lots}"
-    requested_lots = st.number_input(
-        "Lots per trade",
-        min_value=1,
-        max_value=MAX_ORDER_UNITS,
-        value=lots or 1,
-        step=1,
-        key=lot_key,
-        help=f"Effective size: {quantity}" if lots is not None else None,
-        disabled=local_disabled or lots is None or not lots_enabled,
-        on_change=queue_lot_change,
-        args=(path, mode, lot_key),
-    )
-    if lots is not None and requested_lots != lots:
-        st.caption(f"Confirmed: {quantity}")
-    if queued := st.session_state.pop(f"queued_{path.stem}", ""):
-        st.info(queued)
+        if requested and requested != mode:
+            disabled = privileged_disabled or (requested == "LIVE" and not native_ready)
+            confirmed = requested == "SHADOW" or st.checkbox(
+                "Confirm LIVE activation",
+                disabled=disabled,
+                key=f"confirm_mode_live_{path.stem}",
+            )
+            if (
+                st.button("Apply mode request", disabled=disabled or not confirmed)
+                and not disabled
+                and confirmed
+            ):
+                queue_control(path, requested.lower(), secret)
+    with st.container(key="terminal_lots", width="content"):
+        lot_key = f"size_{path.stem}_{mode}_{lots}"
+        requested_lots = st.number_input(
+            "Lots per trade",
+            min_value=1,
+            max_value=MAX_ORDER_UNITS,
+            value=lots or 1,
+            step=1,
+            label_visibility="collapsed",
+            width=114,
+            key=lot_key,
+            help=f"Effective size: {quantity}" if lots is not None else None,
+            disabled=local_disabled or lots is None or not lots_enabled,
+            on_change=queue_lot_change,
+            args=(path, mode, lot_key),
+        )
+        if lots is not None and requested_lots != lots:
+            st.caption(f"Confirmed: {quantity}")
+        if queued := st.session_state.pop(f"queued_{path.stem}", ""):
+            st.info(queued)
 
 
 def live_readiness(
@@ -1935,35 +1942,40 @@ def monitor() -> None:
                     native_execution_details(path, quote_age)
         tabs = st.tabs(TABS)
         with tabs[0]:
-            settings_controls(
-                path,
-                mode=mode,
-                online=online,
-                native_ready=native_ready,
-                lots=effective_fixed_lots(sizing_policy, settings, sizing_mode, status)
-                if sizing_policy
-                else None,
-                quantity=quantity,
-                lots_enabled=status.get("lot_controls") == "enabled"
-                and not (
-                    native_view
-                    and sizing_mode == "LIVE"
-                    and settings
-                    and settings.dynamic_sizing_enabled
-                ),
-                secret=secret,
-            )
-            trade_actions(
-                path,
-                online=online,
-                native_ready=native_ready,
-                needs_live=live_pending or mode == "LIVE",
-                activates_live=live_pending and mode != "LIVE",
-                paused=status.get("paused") == "true",
-                entry_state=entry_state,
-                size=next_quantity.partition(" · ")[0],
-                secret=secret,
-            )
+            with st.container(
+                key="terminal_controls", horizontal=True, vertical_alignment="center"
+            ):
+                settings_controls(
+                    path,
+                    mode=mode,
+                    online=online,
+                    native_ready=native_ready,
+                    lots=effective_fixed_lots(
+                        sizing_policy, settings, sizing_mode, status
+                    )
+                    if sizing_policy
+                    else None,
+                    quantity=quantity,
+                    lots_enabled=status.get("lot_controls") == "enabled"
+                    and not (
+                        native_view
+                        and sizing_mode == "LIVE"
+                        and settings
+                        and settings.dynamic_sizing_enabled
+                    ),
+                    secret=secret,
+                )
+                trade_actions(
+                    path,
+                    online=online,
+                    native_ready=native_ready,
+                    needs_live=live_pending or mode == "LIVE",
+                    activates_live=live_pending and mode != "LIVE",
+                    paused=status.get("paused") == "true",
+                    entry_state=entry_state,
+                    size=next_quantity.partition(" · ")[0],
+                    secret=secret,
+                )
             if config_error:
                 st.error("Trading configuration unavailable. See Settings.")
             if (

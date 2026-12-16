@@ -179,3 +179,47 @@
   .st-key-pnl_surface, .st-key-trade_controls { padding-inline: .82rem; }
   .ares-runtime { row-gap: .25rem; }
 }
+/* Keep command widgets grouped while preserving native keyboard interaction. */
+.st-key-terminal_controls {
+  padding: .62rem .75rem;
+  background: var(--ares-surface);
+  border: 1px solid var(--ares-rule);
+  border-radius: .55rem;
+  margin-bottom: .35rem;
+}
+.st-key-terminal_controls [data-testid="stHorizontalBlock"] { gap: .5rem; }
+.st-key-terminal_mode [role="radiogroup"] {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--ares-rule);
+  border-radius: .44rem;
+  background: var(--ares-bg);
+}
+.st-key-terminal_mode [role="radiogroup"] label {
+  position: relative;
+  min-height: 1.78rem;
+  margin: 0;
+  padding: .18rem .55rem;
+  border-radius: .28rem;
+}
+.st-key-terminal_mode [role="radiogroup"] label > div:first-child {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+.st-key-terminal_mode [role="radiogroup"] label:has(input:checked) { background: var(--ares-hover); }
+.st-key-terminal_mode [role="radiogroup"] label:has(input:focus-visible) { outline: 2px solid var(--ares-faint); }
+.st-key-terminal_mode [role="radiogroup"] label:has(input[value="LIVE"]:checked) p { color: var(--ares-profit); }
+.st-key-terminal_mode [role="radiogroup"] label p { font-size: .72rem; font-weight: 650; letter-spacing: .025em; }
+.st-key-terminal_lots input { text-align: center; font-size: .82rem; }
+.st-key-terminal_lots button { min-width: 1.7rem; }
+.st-key-trade_controls { border: 0; padding: 0; }
+.st-key-trade_controls .ares-admission { min-height: 1.8rem; gap: .55rem; }
+.st-key-trade_controls .ares-admission b { font-size: .8rem; }
+.st-key-terminal_controls button { font-size: .8rem; font-weight: 550; white-space: nowrap; }
+.st-key-terminal_controls [data-testid="stPopoverButton"]:has([data-testid="stMarkdownContainer"]) { min-height: 2.1rem; }
+.st-key-pnl_surface { background: var(--ares-surface); border-color: var(--ares-rule); }
+.ares-pnl strong { font-size: clamp(1.6rem, 2.8vw, 2.75rem); }
+.ares-table th, .ares-table td { padding-block: .4rem; }
