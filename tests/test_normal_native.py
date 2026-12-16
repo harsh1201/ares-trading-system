@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import time, timedelta
 from decimal import Decimal
 from pathlib import Path
+from time import perf_counter_ns
 from typing import Any
 
 import httpx
@@ -19,7 +20,7 @@ from ares.execution import Engine
 from ares.ledger import Ledger, enqueue_command
 from ares.manual_exit import candidate, evidence, record
 from ares.market_data import Quotes
-from ares.models import Mode, Side, Ticket
+from ares.models import Mode, Quote, Side, Ticket
 from ares.replay import SOURCE
 from ares.super_orders import SuperOrderAdapter
 
@@ -293,6 +294,8 @@ def test_dhan_order_snapshot_shape_and_ownership(shape: str, valid: bool) -> Non
         ("partial_exit", 2),
         ("stop_ack", 1),
         ("validation", 1),
+        ("startup_resume_signature", 1),
+        ("scheduled_live", 1),
         ("funds", 1),
         ("expired_without_quote", 1),
         ("partial_t1", 2),
@@ -352,6 +355,7 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
         normal_live_verified=False,
         normal_live_validation_day=NOW.date(),
         native_startup_live=True,
+        native_auto_resume_day=NOW.date() if scenario == "scheduled_live" else None,
         max_active=1,
         trusted_senders={SOURCE: frozenset({SOURCE})},
     )
@@ -395,9 +399,66 @@ def test_normal_orders_reconcile_owned_stops_and_residual(
         engine = open_engine()
         try:
             await engine.reconcile_once()
+            if scenario == "scheduled_live":
+                engine.paused = True
+                engine.ledger.status("paused", "true")
+                SessionClock.current = NOW.replace(hour=9, minute=14)
+                engine.control()
+                assert engine.paused and engine.mode == Mode.SHADOW
+                SessionClock.current = NOW.replace(hour=9, minute=15)
+                engine.control()
+                assert engine.paused and engine.mode == Mode.SHADOW
+                engine.observe_market_quote(
+                    CONTRACT.security_id,
+                    Quote(
+                        Decimal("95"),
+                        Decimal("96"),
+                        650,
+                        650,
+                        perf_counter_ns(),
+                        Decimal("95.5"),
+                    ),
+                )
+                engine.control()
+                assert not engine.paused and engine.mode == Mode.LIVE
+                enqueue_command(path, "pause")
+                engine.control()
+                assert engine.paused and not remote.mutations
+                return
             assert engine.live_ready() and engine.startup_live_pending
             assert not settings.normal_live_verified
             assert not engine.live_configured(NOW + timedelta(days=1))
+            if scenario == "startup_resume_signature":
+                engine.paused = True
+                engine.ledger.status("paused", "true")
+                enqueue_command(path, "resume")
+                engine.control()
+                assert engine.mode == Mode.SHADOW and engine.startup_live_pending
+                assert engine.paused and engine.ledger.setting("paused") == "true"
+                rejected = engine.ledger.one(
+                    "SELECT result FROM commands ORDER BY rowid DESC"
+                )
+                assert rejected is not None
+                assert rejected["result"] == "invalid control authorization"
+
+                engine.market_state(False)
+                enqueue_command(path, "resume", "controls")
+                engine.control()
+                assert engine.paused and engine.mode == Mode.SHADOW
+                blocked = engine.ledger.one(
+                    "SELECT result FROM commands ORDER BY rowid DESC"
+                )
+                assert (
+                    blocked is not None
+                    and blocked["result"] == "LIVE readiness blocked"
+                )
+
+                engine.market_state(True)
+                enqueue_command(path, "resume", "controls")
+                engine.control()
+                assert engine.mode == Mode.LIVE and not engine.startup_live_pending
+                assert not engine.paused and not remote.mutations
+                return
             engine.control()
             assert engine.mode == Mode.LIVE
             if scenario == "validation":

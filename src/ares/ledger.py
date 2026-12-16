@@ -212,6 +212,8 @@ class Ledger:
                 "first_stop_price": "TEXT",
                 "rejected_quantity": "INTEGER",
                 "rejected_trigger": "TEXT",
+                "rejected_retry_at": "TEXT",
+                "rejected_retry_used": "INTEGER NOT NULL DEFAULT 0",
             },
         }
         with self.db:

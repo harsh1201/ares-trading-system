@@ -75,3 +75,5 @@ PASS refers to the stated software behavior under repository evidence. PARTIAL i
 The README remains the operator runbook. The TALOS lifecycle reference is [TALOS native execution](talos-parity.md), and the architecture page describes ownership and ingestion. Historical incident records were preserved.
 
 Automatic LIVE release awaits the regular stop wire contract, triggered/partial amendment and cancellation evidence, venue quantity and price constraints, and upstream confirmation of the Telegram entry anchor. Moving beyond the configured mutation window would also require broker-supported session handling and acceptance evidence. An operator must reconcile unresolved exposure outside that window.
+
+The audit above is historical. Follow-up regressions cover the rejected-amendment budget across restart, signed resume-to-LIVE, and dated automatic activation after executable quotes. Account-specific broker execution evidence remains pending.

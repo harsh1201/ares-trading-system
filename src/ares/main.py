@@ -405,14 +405,16 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                 intraday_only=settings.live.exclusive_intraday,
             )
         if connected:
-            expiry = settings.shadow.expiry
+            policy = settings.live if native_live and settings.live else settings.shadow
+            profile = "LIVE" if native_live else "SHADOW"
+            expiry = policy.expiry
             reasons = []
             if expiry is None:
-                reasons.append("explicit SHADOW expiry pending")
+                reasons.append(f"explicit {profile} expiry pending")
             elif expiry < datetime.now(IST).date() or not any(
                 row.expiry == expiry for row in instruments.by_id.values()
             ):
-                reasons.append("SHADOW expiry unavailable in the current master")
+                reasons.append(f"{profile} expiry unavailable in the current master")
             if not settings.provider_format_confirmed:
                 reasons.append("genuine provider format unconfirmed")
             if changed_shadow_account:

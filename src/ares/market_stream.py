@@ -91,11 +91,15 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
         quote_pending.update(dict.fromkeys(chunk, started))
         lifecycle("market_subscription_started", securities=chunk, observed_ns=started)
 
-    expiry = engine.settings.shadow.expiry
+    settings = engine.settings
+    policy = (
+        settings.live if engine.normal_native and settings.live else settings.shadow
+    )
+    expiry = policy.expiry
     warm = {
         contract.security_id
         for contract in engine.instruments.by_id.values()
-        if contract.expiry == expiry and contract.strike in engine.settings.warm_strikes
+        if contract.expiry == expiry and contract.strike in settings.warm_strikes
     }
 
     async def update_subscriptions() -> None:

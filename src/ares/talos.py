@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import sqlite3
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 UNFILLED = {"CANCELLED", "EXPIRED"}
 WORKING_STOP = {"PENDING", "PART_TRADED", "OPEN"}
+STOP_AMEND_RETRY_DELAY = timedelta(seconds=5)
 
 
 def round_tick(value: Decimal, tick: Decimal) -> Decimal:
@@ -243,8 +244,8 @@ class TalosExecution:
                 quantity, price, trigger = result.terms
                 self.db.write(
                     """UPDATE orders SET quantity=?,price=?,trigger_price=?,pending_quantity=NULL,
-                       pending_price=NULL,pending_trigger=NULL,rejected_quantity=NULL,rejected_trigger=NULL
-                       WHERE id=?""",
+                       pending_price=NULL,pending_trigger=NULL,rejected_quantity=NULL,rejected_trigger=NULL,
+                       rejected_retry_at=NULL,rejected_retry_used=0 WHERE id=?""",
                     (quantity, str(price), str(trigger), order["id"]),
                 )
                 if result.status in WORKING_STOP:
@@ -584,11 +585,16 @@ class TalosExecution:
         row = self.db.trade(key)
         trigger = Decimal(order["pending_trigger"])
         covered = result.terms[0] - sum(fill.quantity for fill in result.fills)
+        retry_at = (
+            None
+            if order["rejected_retry_used"]
+            else (self.now() + STOP_AMEND_RETRY_DELAY).isoformat()
+        )
         with self.db.db:
             self.db.write(
                 """UPDATE orders SET pending_quantity=NULL,pending_price=NULL,pending_trigger=NULL,
-                   rejected_quantity=NULL,rejected_trigger=NULL WHERE id=?""",
-                (order["id"],),
+                   rejected_retry_at=? WHERE id=?""",
+                (retry_at, order["id"]),
             )
             if (
                 row["highest_milestone"] >= 2
@@ -634,6 +640,17 @@ class TalosExecution:
             self.note(key, "SL_MODIFICATION_LIMIT")
             return
         quantity = self.filled(stop) + desired
+        same_rejection = (
+            stop["rejected_quantity"] == quantity
+            and stop["rejected_trigger"] is not None
+            and Decimal(stop["rejected_trigger"]) == trigger
+        )
+        if same_rejection and (
+            stop["rejected_retry_used"]
+            or not stop["rejected_retry_at"]
+            or self.now() < datetime.fromisoformat(stop["rejected_retry_at"])
+        ):
+            return
 
         def before() -> bool:
             if not self.allowed(self.db.trade(key)):
@@ -641,9 +658,15 @@ class TalosExecution:
             with self.db.db:
                 self.db.write(
                     """UPDATE orders SET pending_quantity=?,pending_price=?,pending_trigger=?,
-                       rejected_quantity=NULL,rejected_trigger=NULL,modify_count=modify_count+1
-                       WHERE id=?""",
-                    (quantity, str(price), str(trigger), stop["id"]),
+                       rejected_quantity=NULL,rejected_trigger=NULL,rejected_retry_at=NULL,
+                       rejected_retry_used=?,modify_count=modify_count+1 WHERE id=?""",
+                    (
+                        quantity,
+                        str(price),
+                        str(trigger),
+                        int(same_rejection),
+                        stop["id"],
+                    ),
                 )
             self.engine.ready_ns = 0
             return True

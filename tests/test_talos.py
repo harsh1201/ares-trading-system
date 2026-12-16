@@ -188,6 +188,11 @@ class DhanBook:
                         "errorMessage": "temporary rejection",
                     },
                 )
+            if self.scenario == "atr-retry-budget" and body["triggerPrice"] == 103:
+                return httpx.Response(
+                    400,
+                    json={"errorCode": "DH-FIXTURE", "errorMessage": "invalid trigger"},
+                )
             if self.scenario == "atr-rejected" and body["triggerPrice"] > 145:
                 return httpx.Response(
                     400,
@@ -397,6 +402,7 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "wick",
         "external-stop",
         "atr-rejected",
+        "atr-retry-budget",
         "partial-stop",
         "external-trim",
         "external-flat",
@@ -610,6 +616,71 @@ def test_native_talos_lifecycle(
                 await pump(5)
                 assert remote.net == 0 and ledger.trade(row["id"])["state"] == "CLOSED"
                 return
+            if broker_case == "atr-retry-budget":
+                initial = remote.orders["2"].copy()
+                atr = (
+                    "#LAB-472 TRADE UPDATE\nAction: ATR trailing stop tightened.\n"
+                    "Status: T1_HIT\nActive Option SL: \u20b9 103.00"
+                )
+                now += timedelta(seconds=1)
+                assert (
+                    engine.ingest(replay_message(atr, 2, now))
+                    == "provider update recorded"
+                )
+                await pump(30, 0.1, bid="105.00")
+                rejected = [
+                    body for method, _, body in remote.mutations if method == "PUT"
+                ]
+                assert len(rejected) == 1
+                assert remote.orders["2"] == initial
+
+                ledger.db.close()
+                ledger = Ledger(tmp_path / "talos.sqlite3")
+                engine = Engine(
+                    settings,
+                    ledger,
+                    base.instruments,
+                    Quotes(3, 8),
+                    adapter,
+                    "secret",
+                    native=SuperOrderAdapter(
+                        adapter, approved_account="9901", intraday_only=True
+                    ),
+                    normal_native=True,
+                )
+                engine.recover()
+                engine.mode = Mode.LIVE
+                engine.startup_live_pending = False
+                engine.telegram_ready = engine.native_order_access = True
+                engine.market_state(True)
+                await pump(6, 5.0, bid="105.00")
+                rejected = [
+                    body for method, _, body in remote.mutations if method == "PUT"
+                ]
+                assert len(rejected) == 2
+                assert remote.orders["2"] == initial
+                stored = ledger.one("SELECT * FROM orders WHERE broker_id='2'")
+                assert stored is not None and stored["modify_count"] == 2
+                assert stored["pending_quantity"] is None
+
+                now += timedelta(seconds=1)
+                assert (
+                    engine.ingest(
+                        replay_message(atr.replace("103.00", "104.00"), 3, now)
+                    )
+                    == "provider update recorded"
+                )
+                await pump(3, bid="105.00")
+                assert remote.orders["2"]["triggerPrice"] == 104
+                assert (
+                    remote.orders["2"]["quantity"] == initial["quantity"] == remote.net
+                )
+                assert len([m for m in remote.mutations if m[0] == "PUT"]) == 3
+                assert {order_id for _, order_id, _ in remote.mutations} <= {
+                    "orders",
+                    "orders/2",
+                }
+                return
             if broker_case == "external-stop":
                 remote.orders["2"]["orderStatus"] = "CANCELLED"
                 await pump(3)
@@ -632,6 +703,10 @@ def test_native_talos_lifecycle(
                 if broker_case == "be-retry":
                     remote.reject_breakeven = False
                     await pump(3, bid="105.00")
+                    assert (
+                        remote.orders["2"]["triggerPrice"] < remote.orders["1"]["price"]
+                    )
+                    await pump(1, 5, bid="105.00")
                     assert (
                         remote.orders["2"]["triggerPrice"]
                         == remote.orders["1"]["price"]

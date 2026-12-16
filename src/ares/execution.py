@@ -896,7 +896,27 @@ class Engine:
                       AND o.quantity-coalesce((SELECT sum(quantity) FROM fills WHERE order_id=o.id),0)=t.remaining) LIMIT 1"""
             ):
                 return "existing LIVE order or protection must be reconciled"
-            return "" if self.market_connected else "market stream unavailable"
+            if not self.market_connected:
+                return "market stream unavailable"
+            if (
+                self.startup_live_pending
+                and self.settings.native_auto_resume_day == now.astimezone(IST).date()
+            ):
+                if (
+                    lot_override(self.ledger.setting("lots_override_LIVE"), policy.lots)
+                    != 1
+                ):
+                    return "automatic LIVE startup requires one fixed lot"
+                if not any(
+                    (contract := self.instruments.by_id.get(key)) is not None
+                    and contract.expiry == policy.expiry
+                    and (quote := self.quotes.get(key)) is not None
+                    and quote.ltp is not None
+                    and min(quote.bid_qty, quote.ask_qty) >= contract.lot
+                    for key in self.quotes.values
+                ):
+                    return "awaiting a fresh executable LIVE option book"
+            return ""
         age = self.quotes.age_ms()
         return (
             ""
@@ -932,6 +952,12 @@ class Engine:
 
     def control(self) -> None:
         db = self.ledger
+        today = self.current_time().astimezone(IST).date()
+        scheduled_day = (
+            today.isoformat()
+            if self.normal_native and self.settings.native_auto_resume_day == today
+            else ""
+        )
         for row in db.all(
             "SELECT * FROM commands WHERE result IS NULL ORDER BY rowid LIMIT 32"
         ):
@@ -939,10 +965,17 @@ class Engine:
             verified = bool(self.secret) and hmac.compare_digest(
                 row["proof"], command_proof(key, action, created, self.secret)
             )
+            activates_live = (
+                action == "resume"
+                and self.startup_live_pending
+                and self.mode == Mode.SHADOW
+            )
             result = "applied"
             if not 0 <= time() - created <= 15:
                 result = "expired"
-            elif action in {"live", "shadow", "emergency"} and not verified:
+            elif not verified and (
+                action in {"live", "shadow", "emergency"} or activates_live
+            ):
                 result = "invalid control authorization"
             elif action.startswith("sl:"):
                 if verified and self.talos:
@@ -980,8 +1013,19 @@ class Engine:
                     db.status("startup_live_pending", "no")
             elif action in {"pause", "resume"}:
                 self.paused = action == "pause"
-                db.status("paused", str(self.paused).lower())
+                with db.db:
+                    db.write(
+                        "UPDATE status SET value=? WHERE key='paused'",
+                        (str(self.paused).lower(),),
+                    )
+                    if self.paused and scheduled_day:
+                        db.write(
+                            "INSERT OR REPLACE INTO status VALUES ('native_auto_resume_handled_day',?)",
+                            (scheduled_day,),
+                        )
             elif action == "emergency":
+                if scheduled_day:
+                    db.status("native_auto_resume_handled_day", scheduled_day)
                 self.emergency()
                 if self.native and db.one(
                     "SELECT 1 FROM trades WHERE mode='LIVE' AND option_sl IS NOT NULL AND close_all=1 AND state IN ('ENTRY','EXIT') LIMIT 1"
@@ -991,14 +1035,31 @@ class Engine:
                 result = "unknown command"
             with db.db:
                 db.write("UPDATE commands SET result=? WHERE id=?", (result, key))
-        if self.startup_live_pending and not self.paused and self.live_ready():
-            self.mode = Mode.LIVE
-            self.startup_live_pending = False
+        scheduled_resume = bool(
+            scheduled_day
+            and db.setting("native_auto_resume_handled_day") != scheduled_day
+        )
+        if (
+            self.startup_live_pending
+            and (not self.paused or scheduled_resume)
+            and self.live_ready()
+        ):
             with db.db:
-                db.write("UPDATE status SET value=? WHERE key='mode'", (self.mode,))
+                db.write("UPDATE status SET value='LIVE' WHERE key='mode'")
                 db.write(
                     "UPDATE status SET value='no' WHERE key='startup_live_pending'"
                 )
+                db.write("UPDATE status SET value='false' WHERE key='paused'")
+                if scheduled_day:
+                    db.write(
+                        "INSERT OR REPLACE INTO status VALUES ('native_auto_resume_handled_day',?)",
+                        (scheduled_day,),
+                    )
+            self.mode = Mode.LIVE
+            self.startup_live_pending = False
+            self.paused = False
+            if scheduled_resume:
+                lifecycle("scheduled_live_activated", session=scheduled_day)
         self.wakeup.set()
 
     def apply_lot_request(self, action: str) -> str:

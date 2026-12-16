@@ -30,6 +30,7 @@ CONNECTED = os.environ.get("ARES_CONNECTED_SHADOW") == "1"
 SHADOW_PATH = ROOT / "data/ares.sqlite3"
 NATIVE_PATH = ROOT / "data/ares-native.sqlite3"
 TABS = ("Overview", "Analytics")
+UNCONFIRMED_STOP = ("Unconfirmed", "num loss")
 DISPATCH = "local_receipt_to_dispatch"
 STAGES = (
     (
@@ -649,6 +650,8 @@ def overview(
         )
     with st.container(key="positions_surface"):
         st.subheader("Open positions")
+        if any(row[8] == UNCONFIRMED_STOP for row in positions):
+            st.error("Full stop-loss coverage unconfirmed.")
         table(
             (
                 "Contract",
@@ -777,6 +780,7 @@ def trade_rows(
             "runner_stop",
             "option_t2",
             "parity",
+            "normal_order",
             "t1_handled",
         )
     )
@@ -791,7 +795,9 @@ def trade_rows(
     confirmed_talos_stop = (
         """(SELECT trigger_price FROM orders p WHERE p.trade=t.id AND p.status='OPEN'
             AND p.broker_status IN ('PENDING','OPEN','PART_TRADED') AND p.cancel_sent=0
-            AND p.pending_quantity IS NULL AND p.trigger_price IS NOT NULL LIMIT 1)"""
+            AND p.pending_quantity IS NULL AND p.trigger_price IS NOT NULL
+            AND p.quantity-coalesce((SELECT sum(quantity) FROM fills WHERE order_id=p.id),0)
+                =t.remaining LIMIT 1)"""
         if "pending_quantity" in order_columns
         else "NULL"
     )
@@ -817,8 +823,11 @@ def trade_rows(
         (open_only, mode, mode, *(closed_window or ())),
     )
     result = []
-    broker_fresh = status.get("reconciliation") == "verified" and fresh(
-        status.get("reconciliation_verified_at"), datetime.now(UTC), 8
+    now = datetime.now(UTC)
+    broker_fresh = (
+        collector_online(status, now)
+        and status.get("reconciliation") == "verified"
+        and fresh(status.get("reconciliation_verified_at"), now, 8)
     )
     for row in rows:
         contract = index.by_id.get(row["security"]) if index else None
@@ -838,14 +847,19 @@ def trade_rows(
                 if open_only
                 else realized + ((mark or avg_buy) - avg_buy) * row["remaining"]
             )
-        stop = (
-            (row["confirmed_talos_stop"] if broker_fresh else None)
-            if row["parity"]
-            else row["runner_stop"] or row["option_sl"]
-        )
-        shown_stop = money(float(stop)) if stop else "—"
-        if open_only and row["runner_stop"] and not row["runner_working"]:
-            shown_stop += " · pending"
+        if (
+            open_only
+            and row["mode"] == "LIVE"
+            and (row["parity"] or row["normal_order"])
+        ):
+            stop = row["confirmed_talos_stop"] if broker_fresh else None
+            shown_stop = (money(float(stop)), "num") if stop else UNCONFIRMED_STOP
+        else:
+            stop = row["runner_stop"] or row["option_sl"]
+            price = money(float(stop)) if stop else "—"
+            if open_only and row["runner_stop"] and not row["runner_working"]:
+                price += " · pending"
+            shown_stop = (price, "num")
         target = (
             None
             if row["parity"] and row["t1_handled"]
@@ -868,7 +882,7 @@ def trade_rows(
                 (f"{row['remaining']:,}", "num"),
                 (money(avg_buy), "num"),
                 (money(mark), "num"),
-                (shown_stop, "num"),
+                shown_stop,
                 (money(float(target)) if target else "—", "num"),
                 (money(avg_sell), "num"),
                 (money(pnl, signed=True), f"num {pnl_class(pnl)}"),
@@ -1793,26 +1807,6 @@ def monitor() -> None:
             header(mode, online)
         with settings_col:
             with st.popover("Settings"):
-                settings_controls(
-                    path,
-                    mode=mode,
-                    online=online,
-                    native_ready=native_ready,
-                    lots=effective_fixed_lots(
-                        sizing_policy, settings, sizing_mode, status
-                    )
-                    if sizing_policy
-                    else None,
-                    quantity=quantity,
-                    lots_enabled=status.get("lot_controls") == "enabled"
-                    and not (
-                        native_view
-                        and sizing_mode == "LIVE"
-                        and settings
-                        and settings.dynamic_sizing_enabled
-                    ),
-                    secret=secret,
-                )
                 st.subheader(
                     f"Active configuration · {mode}"
                     if active_configuration
@@ -1941,6 +1935,24 @@ def monitor() -> None:
                     native_execution_details(path, quote_age)
         tabs = st.tabs(TABS)
         with tabs[0]:
+            settings_controls(
+                path,
+                mode=mode,
+                online=online,
+                native_ready=native_ready,
+                lots=effective_fixed_lots(sizing_policy, settings, sizing_mode, status)
+                if sizing_policy
+                else None,
+                quantity=quantity,
+                lots_enabled=status.get("lot_controls") == "enabled"
+                and not (
+                    native_view
+                    and sizing_mode == "LIVE"
+                    and settings
+                    and settings.dynamic_sizing_enabled
+                ),
+                secret=secret,
+            )
             trade_actions(
                 path,
                 online=online,

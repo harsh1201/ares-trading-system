@@ -130,6 +130,7 @@ class Settings:
     normal_live_verified: bool = False
     normal_live_validation_day: date | None = None
     native_startup_live: bool = False
+    native_auto_resume_day: date | None = None
     native_provider_max_age: int | None = None
     sl_limit_gap_pts: Decimal = Decimal("2.00")
     one_lot_hold_t1: bool = False
@@ -249,6 +250,20 @@ class Settings:
         ):
             raise ValueError(
                 "normal LIVE validation requires the exact configured session date"
+            )
+        if self.native_auto_resume_day is not None and not (
+            type(self.native_auto_resume_day) is date
+            and self.native_auto_resume_day == self.normal_live_validation_day
+            and self.native_startup_live
+            and self.live
+            and self.live.exclusive_intraday
+            and self.live.product == "INTRADAY"
+            and self.fixed_lots == self.live.lots == 1
+            and not self.dynamic_sizing_enabled
+            and not self.one_lot_hold_t1
+        ):
+            raise ValueError(
+                "automatic LIVE startup requires dated, exclusive INTRADAY authorization and one fixed lot"
             )
         if self.native_provider_max_age is not None and not (
             type(self.native_provider_max_age) is int
