@@ -416,6 +416,7 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "be-to-atr",
         "closed-retry",
         "telegram-time-only",
+        "flat-reconciliation",
     ],
 )
 def test_native_talos_lifecycle(
@@ -455,7 +456,20 @@ def test_native_talos_lifecycle(
 
         monkeypatch.setattr("ares.execution.datetime", Clock)
         remote = DhanBook(scenario=broker_case)
-        adapter = Dhan("9901", "mock-only", 1000, httpx.MockTransport(remote))
+        waiting, release = asyncio.Event(), asyncio.Event()
+        delay_positions = False
+        fail_positions = False
+
+        async def transport(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/positions"):
+                if delay_positions:
+                    waiting.set()
+                    await release.wait()
+                if fail_positions:
+                    raise httpx.ReadTimeout("fixture timeout", request=request)
+            return remote(request)
+
+        adapter = Dhan("9901", "mock-only", 1000, httpx.MockTransport(transport))
         ledger = Ledger(tmp_path / "talos.sqlite3")
         engine = Engine(
             settings,
@@ -492,6 +506,23 @@ def test_native_talos_lifecycle(
                 await engine.reconcile_once()
 
         try:
+            if broker_case == "flat-reconciliation":
+                await engine.reconcile_once()
+                assert engine.live_ready()
+                delay_positions = True
+                fail_positions = True
+                task = asyncio.create_task(engine.reconcile_once())
+                try:
+                    await asyncio.wait_for(waiting.wait(), 2)
+                    assert engine.live_ready()
+                finally:
+                    release.set()
+                    await task
+                assert engine.live_entry_block() == "broker account unavailable"
+                fail_positions = delay_positions = False
+                await engine.reconcile_once()
+                assert engine.live_ready() and not remote.mutations
+                return
             if broker_case == "telegram-time-only":
                 text = fixture("4067.txt").strip()
                 quote("185.30")

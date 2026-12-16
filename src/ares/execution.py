@@ -2171,8 +2171,15 @@ class Engine:
             return
         db = self.ledger
         previous = db.setting("reconciliation")
-        if self.native:
+        if self.native and (
+            not self.talos
+            or db.one(
+                f"SELECT 1 FROM ownership WHERE mode='LIVE' AND (remaining<>0 OR state IN {ACTIVE}) LIMIT 1"
+            )
+        ):
             self.ready_ns = 0
+        # A flat TALOS account keeps its last verified result until it expires or
+        # a read fails. Dispatch still waits for this cycle under native_cycle.
         linked, owned_parents, cancellations, problem = await self.reconcile_native()
         normal_cancels: list[tuple[Ticket, str]] = []
         for order in db.active():

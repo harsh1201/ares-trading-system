@@ -15,6 +15,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from ares.models import IST, Fill, Quote, Side, Snapshot, Ticket
+from ares.runtime_log import lifecycle
 
 SEGMENT = "NSE_FNO"
 TERMINAL = frozenset({"TRADED", "FILLED", "CANCELLED", "REJECTED", "EXPIRED"})
@@ -121,6 +122,15 @@ class Dhan:
                 self.next_request = loop.time() + self.interval
         if before and not before():
             return ABORTED
+        diagnostic_read = method == "GET" and path in {
+            "positions",
+            "orders",
+            "super/orders",
+            "profile",
+            "ip/getIP",
+            "fundlimit",
+        }
+        started = asyncio.get_running_loop().time()
         try:
             result = await self.http.request(method, path, json=body)
             if result.status_code == 204 and empty:
@@ -128,6 +138,13 @@ class Dhan:
             result.raise_for_status()
             return result.json()
         except httpx.HTTPStatusError as exc:
+            if diagnostic_read:
+                lifecycle(
+                    "dhan_read_failure",
+                    endpoint=path,
+                    status=exc.response.status_code,
+                    duration_ms=(asyncio.get_running_loop().time() - started) * 1000,
+                )
             if (
                 method in {"POST", "PUT"}
                 and path.startswith("orders")
@@ -146,7 +163,14 @@ class Dhan:
                         f"Dhan rejected order HTTP {result.status_code}"
                     ) from None
             raise BrokerError(f"Dhan HTTP {exc.response.status_code}") from None
-        except (httpx.RequestError, ValueError):
+        except (httpx.RequestError, ValueError) as exc:
+            if diagnostic_read:
+                lifecycle(
+                    "dhan_read_failure",
+                    endpoint=path,
+                    error=type(exc).__name__,
+                    duration_ms=(asyncio.get_running_loop().time() - started) * 1000,
+                )
             raise BrokerError("Dhan transport or response failure") from None
 
     async def submit(self, ticket: Ticket, before: Callable[[], bool]) -> str | None:
