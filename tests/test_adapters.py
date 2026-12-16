@@ -18,6 +18,23 @@ from ares.parsers import provisional
 from ares.replay import fixture
 
 
+def test_combined_spot_and_trade_without_provider_time() -> None:
+    message = (
+        "#4067 SIGNAL DETECTED\n"
+        "Spot: 25812.90 \u26a1 Trade: 25850 CE\n"
+        "Entry: 25812.90\nSL: 25796.90\nTarget: T1=25837.90 | T2=25900.00\n"
+        "Option Entry: \u20b9 185.30 (LTP: \u20b9 185.30)\nOption SL: \u20b9 173.70\n"
+        "Option Target: T1=\u20b9 199.65 | T2=\u20b9 234.50"
+    )
+    event = provisional(message)
+    assert event.kind == Kind.ENTRY
+    assert event.signal == "4067" and event.strike == 25850 and event.option == "CE"
+    assert event.spot == Decimal("25812.90") and event.provider_at is None
+    assert event.option_stop == Decimal("173.70")
+    assert provisional(message + "\nTrade: 25850 CE").kind == Kind.UNSUPPORTED
+    assert provisional(message + "\nTime: invalid").kind == Kind.UNSUPPORTED
+
+
 @pytest.mark.parametrize(
     ("name", "option", "stop"),
     [

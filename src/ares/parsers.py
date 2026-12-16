@@ -79,6 +79,9 @@ PACKED_ENTRY_TIME = re.compile(
     rf"(?P<time>{PROVIDER_TIME.pattern})[ \t]+📍[ \t]+Spot:[ \t]+(?P<spot>{NUMBER})"
     r"[ \t]+⚡[ \t]+Trade:[ \t]+(?P<trade>[0-9]{1,8} (?:CE|PE))"
 )
+PACKED_SPOT_TRADE = re.compile(
+    rf"(?P<spot>{NUMBER})[ \t]+\u26a1[ \t]+Trade:[ \t]+(?P<trade>[0-9]{{1,8}} (?:CE|PE))"
+)
 
 
 def provider_time(value: str | None) -> datetime | None:
@@ -135,6 +138,15 @@ def provisional(text: str) -> Event:
                     Time=packed["time"], Spot=packed["spot"], Trade=packed["trade"]
                 )
                 continue
+        if (
+            header["type"] == "SIGNAL DETECTED"
+            and match["name"] == "Spot"
+            and (packed_spot := PACKED_SPOT_TRADE.fullmatch(match["value"]))
+        ):
+            if "Trade" in fields:
+                return Event(Kind.UNSUPPORTED, "invalid or duplicate field")
+            fields.update(Spot=packed_spot["spot"], Trade=packed_spot["trade"])
+            continue
         fields[match["name"]] = match["value"]
     timestamp = provider_time(fields.get("Time"))
     base = Event(
