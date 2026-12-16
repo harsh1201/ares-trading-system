@@ -1558,7 +1558,6 @@ def analytics(
 @st.fragment(run_every=timedelta(seconds=2))
 def native_execution_details(path: Path, quote_age: float) -> None:
     # Each fragment rerun owns its connection and reads a fresh snapshot.
-    now = datetime.now(UTC)
     with closing(connect_db(path, read_only=True)) as db:
         db.execute("BEGIN")
         if "parity" not in {row[1] for row in db.execute("PRAGMA table_info(trades)")}:
@@ -1589,6 +1588,7 @@ def native_execution_details(path: Path, quote_age: float) -> None:
                    WHERE key IN ('heartbeat','runtime','reconciliation','reconciliation_verified_at')"""
             )
         )
+        now = datetime.now(UTC)
         online = collector_online(status, now)
         broker_fresh = (
             online
@@ -1731,7 +1731,6 @@ def monitor() -> None:
         if native_view
         else SHADOW_PATH
     )
-    now = datetime.now(UTC)
     settings = None
     config_error = ""
     if not DEMO:
@@ -1751,6 +1750,7 @@ def monitor() -> None:
         status = dict(
             db.execute("SELECT key,value FROM status WHERE key!='dhan_account'")
         )
+        now = datetime.now(UTC)
         mode = status.get("mode", "—")
         online = collector_online(status, now)
         window = session_window(now)
