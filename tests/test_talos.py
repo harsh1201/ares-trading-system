@@ -417,13 +417,19 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "closed-retry",
         "telegram-time-only",
         "flat-reconciliation",
+        "filled-stop-reported-as-limit",
     ],
 )
 def test_native_talos_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker_case: str
 ) -> None:
     async def run() -> None:
-        lot_count = 1 if broker_case in {"hold-one", "telegram-time-only"} else 3
+        lot_count = (
+            1
+            if broker_case
+            in {"hold-one", "telegram-time-only", "filled-stop-reported-as-limit"}
+            else 3
+        )
         base = make_engine(tmp_path / "shadow.sqlite3", lots=lot_count)
         base.ledger.db.close()
         settings = replace(
@@ -791,6 +797,22 @@ def test_native_talos_lifecycle(
                     "orders",
                     "orders/2",
                 }
+                return
+            if broker_case == "filled-stop-reported-as-limit":
+                stop = remote.orders["2"]
+                original_trigger = stop["triggerPrice"]
+                stop.update(orderType="LIMIT", triggerPrice=0)
+                await pump(1)
+                assert not engine.live_ready()
+                assert ledger.trade(row["id"])["remaining"] == 65
+                remote.fill("2", 65, original_trigger)
+                await pump(2)
+                owned = ledger.trade(row["id"])
+                assert owned["state"] == "CLOSED" and owned["remaining"] == 0
+                assert owned["avg_sell"] == original_trigger
+                assert owned["exit_trigger"] == "option SL"
+                assert ledger.setting("reconciliation") == "verified"
+                assert [m[0] for m in remote.mutations] == ["POST", "POST"]
                 return
             if broker_case == "external-stop":
                 remote.orders["2"]["orderStatus"] = "CANCELLED"

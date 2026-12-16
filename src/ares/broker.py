@@ -275,15 +275,22 @@ class Dhan:
                     Decimal(str(data["price"])),
                     Decimal(str(data["triggerPrice"])),
                 )
+                # Dhan can report a fully filled stop as a LIMIT on its original ID.
                 if (
-                    data["orderType"] != "STOP_LOSS"
-                    or terms
-                    not in (
-                        (ticket.quantity, ticket.price, ticket.trigger),
-                        pending_terms,
-                    )
-                    or (ticket.parity and data["validity"] != "DAY")
+                    ticket.parity
+                    and ticket.side == Side.SELL
+                    and broker_id == remote
+                    and status in {"TRADED", "FILLED"}
+                    and data["orderType"] == "LIMIT"
+                    and terms == (ticket.quantity, ticket.price, Decimal(0))
                 ):
+                    terms = (ticket.quantity, ticket.price, ticket.trigger)
+                elif data["orderType"] != "STOP_LOSS" or terms not in (
+                    (ticket.quantity, ticket.price, ticket.trigger),
+                    pending_terms,
+                ):
+                    raise ValueError
+                if ticket.parity and data["validity"] != "DAY":
                     raise ValueError
             if (
                 (broker_id and remote != broker_id)
