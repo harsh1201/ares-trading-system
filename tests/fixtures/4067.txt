@@ -1,0 +1,8 @@
+🚨 🐂 🟢 #4067 SIGNAL DETECTED
+📍 Spot: 25812.90 ⚡ Trade: 25850 CE
+✅ Entry: 25812.90
+🛑 SL: 25796.90
+🎯 Target: T1=25837.90 | T2=25900.00
+✅ Option Entry: ₹ 185.30 (LTP: ₹ 185.30)
+🛑 Option SL: ₹ 173.70
+🎯 Option Target: T1=₹ 199.65 | T2=₹ 234.50

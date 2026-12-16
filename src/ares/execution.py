@@ -240,10 +240,8 @@ class Engine:
                 outcome = "sample or replay signal; audit only"
             elif self.capture_only and event.kind != Kind.EXIT:
                 outcome = "capture only; SHADOW execution settings incomplete"
-            elif provider_age is not None and (
-                event.provider_at is None or not event.signal
-            ):
-                outcome = "entry requires provider timestamp and explicit signal ID"
+            elif provider_age is not None and not event.signal:
+                outcome = "entry requires explicit signal ID"
             elif (
                 event.kind == Kind.ENTRY
                 and event.provider_at
@@ -352,12 +350,8 @@ class Engine:
                 reason = f"LIVE startup pending: {blocker}"
         elif policy and policy.independent_exit:
             reason = self.managed_entry_block()
-            if (
-                not reason
-                and self.mode == Mode.LIVE
-                and (not event.signal or not event.provider_at)
-            ):
-                reason = "native LIVE entry requires provider timestamp and explicit signal ID"
+            if not reason and self.mode == Mode.LIVE and not event.signal:
+                reason = "native LIVE entry requires explicit signal ID"
             if not reason and (
                 policy.entry_cutoff is not None
                 and now.astimezone(IST).time() >= policy.entry_cutoff

@@ -25,10 +25,12 @@ from test_independent_shadow import (
 from ares.broker import BrokerError, Dhan
 from ares.config import Policy, Settings
 from ares.execution import Engine
+from ares.instruments import Instruments
 from ares.ledger import Ledger
 from ares.market_data import Quotes
 from ares.models import Kind, Mode, Quote
 from ares.parsers import provisional
+from ares.replay import fixture
 from ares.super_orders import SuperOrderAdapter
 from ares.talos import entry_ceiling, exit_seed, order_lots, round_tick, stop_limit
 
@@ -413,13 +415,14 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "be-to-floor",
         "be-to-atr",
         "closed-retry",
+        "telegram-time-only",
     ],
 )
 def test_native_talos_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker_case: str
 ) -> None:
     async def run() -> None:
-        lot_count = 1 if broker_case == "hold-one" else 3
+        lot_count = 1 if broker_case in {"hold-one", "telegram-time-only"} else 3
         base = make_engine(tmp_path / "shadow.sqlite3", lots=lot_count)
         base.ledger.db.close()
         settings = replace(
@@ -438,6 +441,9 @@ def test_native_talos_lifecycle(
             native_startup_live=True,
             trusted_senders={SOURCE: frozenset({SOURCE})},
             talos_broker_verified=True,
+            native_provider_max_age=180
+            if broker_case == "telegram-time-only"
+            else None,
             one_lot_hold_t1=broker_case == "hold-one",
         )
         now = NOW
@@ -454,7 +460,9 @@ def test_native_talos_lifecycle(
         engine = Engine(
             settings,
             ledger,
-            base.instruments,
+            Instruments([replace(CONTRACT, strike=D("25850"), option="CE")])
+            if broker_case == "telegram-time-only"
+            else base.instruments,
             Quotes(3, 8),
             adapter,
             "secret",
@@ -484,6 +492,54 @@ def test_native_talos_lifecycle(
                 await engine.reconcile_once()
 
         try:
+            if broker_case == "telegram-time-only":
+                text = fixture("4067.txt").strip()
+                quote("185.30")
+                await engine.reconcile_once()
+                assert engine.live_ready()
+                assert (
+                    engine.ingest(
+                        replace(
+                            replay_message(text, 1, now - timedelta(seconds=9)),
+                            observed_at=now,
+                        )
+                    )
+                    == "edited or stale entry"
+                )
+                assert (
+                    engine.ingest(
+                        replace(replay_message(text, 2, now), historical=True)
+                    )
+                    == "historical; audit only"
+                )
+                assert (
+                    engine.ingest(replace(replay_message(text, 3, now), sender=123))
+                    == "unverified LIVE signal sender"
+                )
+                assert (
+                    engine.ingest(
+                        replay_message(
+                            text + "\nTime: 14-Dec-2026 09:00:00 IST",
+                            4,
+                            now,
+                            rebase=False,
+                        )
+                    )
+                    == "provider and Telegram timestamps disagree"
+                )
+                assert not remote.mutations
+                signal = replay_message(text, 5, now)
+                assert engine.ingest(signal) == "entry prepared"
+                assert engine.ingest(signal) == "duplicate revision"
+                assert (
+                    engine.ingest(replay_message(text, 6, now))
+                    == "duplicate signal lifecycle"
+                )
+                await pump(6, bid="185.30")
+                assert remote.net == remote.orders["2"]["quantity"] == 65
+                assert remote.orders["2"]["triggerPrice"] == 173.70
+                assert remote.orders["2"]["price"] == 171.70
+                return
             quote()
             await engine.reconcile_once()
             assert (
