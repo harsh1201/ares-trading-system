@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 # Conservative local envelope for NIFTY option prices and INR buffers.
+TELEGRAM_FUTURE_SKEW_SECONDS = 5
 MAX_OPTION_PRICE_INR = Decimal("1000000")
 
 

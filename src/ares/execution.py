@@ -26,6 +26,7 @@ from ares.market_data import Quotes, limit_price
 from ares.models import (
     IST,
     MAX_OPTION_PRICE_INR,
+    TELEGRAM_FUTURE_SKEW_SECONDS,
     Event,
     Kind,
     Message,
@@ -337,7 +338,7 @@ class Engine:
         age = (msg.observed_at - msg.sent_at).total_seconds()
         if (
             msg.operation != "new"
-            or not -1 <= age <= self.settings.max_age
+            or not -TELEGRAM_FUTURE_SKEW_SECONDS <= age <= self.settings.max_age
             or day != now.astimezone(IST).date()
         ):
             reason = "edited or stale entry"

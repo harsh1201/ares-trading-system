@@ -528,7 +528,31 @@ def test_native_talos_lifecycle(
                     == "provider and Telegram timestamps disagree"
                 )
                 assert not remote.mutations
-                signal = replay_message(text, 5, now)
+                assert (
+                    engine.ingest(
+                        replay_message(
+                            text,
+                            7,
+                            now + timedelta(seconds=5, milliseconds=1),
+                            observed=now,
+                        )
+                    )
+                    == "edited or stale entry"
+                )
+                assert (
+                    engine.ingest(
+                        replace(
+                            replay_message(
+                                text, 8, now - timedelta(seconds=8), observed=now
+                            ),
+                            sender=123,
+                        )
+                    )
+                    == "unverified LIVE signal sender"
+                )
+                signal = replay_message(
+                    text, 5, now + timedelta(seconds=5), observed=now
+                )
                 assert engine.ingest(signal) == "entry prepared"
                 assert engine.ingest(signal) == "duplicate revision"
                 assert (

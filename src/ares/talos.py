@@ -10,7 +10,17 @@ from typing import TYPE_CHECKING
 from ares.broker import TERMINAL, BrokerError, DefinitiveRejection
 from ares.config import Settings
 from ares.ledger import MAX_ORDER_UNITS, PENDING
-from ares.models import IST, Event, Message, Mode, Side, Snapshot, Ticket, elapsed_ms
+from ares.models import (
+    IST,
+    TELEGRAM_FUTURE_SKEW_SECONDS,
+    Event,
+    Message,
+    Mode,
+    Side,
+    Snapshot,
+    Ticket,
+    elapsed_ms,
+)
 from ares.runtime_log import lifecycle
 
 if TYPE_CHECKING:
@@ -425,7 +435,7 @@ class TalosExecution:
             and not self.engine.paused
             and self.engine.mode == Mode.LIVE
             and not row["close_all"]
-            and -1
+            and -TELEGRAM_FUTURE_SKEW_SECONDS
             <= (self.now() - datetime.fromisoformat(row["opened_at"])).total_seconds()
             <= self.cfg.max_age
             and self.engine.live_ready(local)
