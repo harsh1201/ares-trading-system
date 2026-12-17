@@ -2,7 +2,9 @@
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from time import perf_counter
 
 
@@ -11,6 +13,12 @@ class Waiter:
     lane: str
     priority: int
     queued_at: float = field(default_factory=perf_counter, init=False)
+
+
+class StartResult(Enum):
+    STARTED = auto()
+    VETOED = auto()
+    EXHAUSTED = auto()
 
 
 class NativePacer:
@@ -75,16 +83,17 @@ class NativePacer:
         self.changed.set()
         self.changed = asyncio.Event()
 
-    def start(self, waiter: Waiter) -> None:
-        """Charge the grant immediately before transport, after the send fence."""
+    def _charge(self, waiter: Waiter) -> None:
         now = perf_counter()
         self.next_start[waiter.lane] = now + self.spacing[waiter.lane]
         self.starts.append(now)
         if waiter.lane == "mutation":
             self.orders.append(now)
 
-    async def acquire(self, waiter: Waiter) -> bool:
-        """Grant a slot. Call start without yielding if the request will be sent."""
+    async def acquire(
+        self, waiter: Waiter, before: Callable[[], bool] | None = None
+    ) -> StartResult:
+        """Select, fence and charge in one turn, before waking other waiters."""
         waiter.queued_at = perf_counter()
         self.pending.append(waiter)
         self.signal()
@@ -97,7 +106,7 @@ class NativePacer:
                     for seconds, limit in self.ORDER_WINDOWS
                     if seconds > 1
                 ):
-                    return False
+                    return StartResult.EXHAUSTED
                 ready = min(
                     (item for item in self.pending if self.deadline(item) <= now),
                     key=lambda item: (
@@ -113,7 +122,10 @@ class NativePacer:
                     default=None,
                 )
                 if ready is waiter:
-                    return True
+                    if before is not None and not before():
+                        return StartResult.VETOED
+                    self._charge(waiter)
+                    return StartResult.STARTED
                 changed = self.changed
                 if ready is not None:
                     # Eligibility and aging can change without any task sending.

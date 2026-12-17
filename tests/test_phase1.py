@@ -1,14 +1,16 @@
 """Candidate pacing envelope, failure propagation and passive alert identity."""
 
 import asyncio
+import json
 from collections import deque
+from collections.abc import Callable
 from time import perf_counter
 
 import httpx
 import pytest
 
-from ares.broker import BrokerError, Dhan, order_alert_id
-from ares.pacing import NativePacer
+from ares.broker import ABORTED, BrokerError, Dhan, order_alert_id
+from ares.pacing import NativePacer, StartResult, Waiter
 
 
 def test_native_pacer_bounds_and_priority() -> None:
@@ -21,8 +23,7 @@ def test_native_pacer_bounds_and_priority() -> None:
 
         async def enter(method: str, path: str) -> None:
             waiter = pacer.classify(method, path, False)
-            assert await pacer.acquire(waiter)
-            pacer.start(waiter)
+            assert await pacer.acquire(waiter) is StartResult.STARTED
             results.append((waiter.lane, perf_counter()))
 
         await asyncio.gather(
@@ -45,7 +46,10 @@ def test_native_pacer_bounds_and_priority() -> None:
 
         for seconds, limit in pacer.ORDER_WINDOWS[1:]:
             pacer.orders = deque([perf_counter() - seconds / 2] * limit, maxlen=7000)
-            assert not await pacer.acquire(pacer.classify("PUT", "orders/33", False))
+            assert (
+                await pacer.acquire(pacer.classify("PUT", "orders/33", False))
+                is StartResult.EXHAUSTED
+            )
             assert not pacer.pending
 
     asyncio.run(run())
@@ -122,8 +126,7 @@ def test_recovery_priority_and_starvation_escape(aged: bool) -> None:
         sequence = []
 
         async def invoke(waiter, name):
-            assert await pacer.acquire(waiter)
-            pacer.start(waiter)
+            assert await pacer.acquire(waiter) is StartResult.STARTED
             sequence.append(name)
 
         tasks = [
@@ -157,7 +160,227 @@ def test_waiter_rechecks_selection_without_a_queue_notification() -> None:
         pacer.next_start["scope"] = perf_counter() + 0.020
         # The selected health task is delayed. Recovery becomes eligible while
         # neither task consumes a slot or signals a queue change.
-        assert await asyncio.wait_for(pacer.acquire(recovery), 0.5)
+        assert (
+            await asyncio.wait_for(pacer.acquire(recovery), 0.5) is StartResult.STARTED
+        )
         assert pacer.pending == [health]
+
+    asyncio.run(run())
+
+
+def test_wire_slot_is_charged_before_the_grant_can_yield(monkeypatch) -> None:
+    async def run() -> None:
+        now = 100.0
+        monkeypatch.setattr("ares.pacing.perf_counter", lambda: now)
+        first_granted = asyncio.Event()
+        allow_transport = asyncio.Event()
+        first_on_wire = asyncio.Event()
+        fence_yield = asyncio.Event()
+        grant_order: list[int] = []
+        fences: list[str] = []
+        wires: list[str] = []
+
+        async def transport(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0)
+            side = json.loads(request.content)["transactionType"]
+            assert side in fences
+            wires.append(side)
+            if side == "BUY":
+                first_on_wire.set()
+            return httpx.Response(200, json={"orderId": "1"})
+
+        adapter = Dhan(
+            "fixture",
+            "mock-only",
+            2,
+            httpx.MockTransport(transport),
+            account_read_rps=4,
+            native_pacing=True,
+        )
+        pacer = adapter.pacer
+        assert pacer is not None
+        pacer.starts.extend([now] * 5)
+        acquire = pacer.acquire
+
+        async def interrupt_grant(
+            waiter: Waiter, before: Callable[[], bool] | None = None
+        ) -> StartResult:
+            await asyncio.sleep(0)
+            result = await acquire(waiter, before)
+            if result is StartResult.STARTED:
+                grant_order.append(waiter.priority)
+                if waiter.priority == 2:
+                    first_granted.set()
+                    await allow_transport.wait()
+            return result
+
+        monkeypatch.setattr(pacer, "acquire", interrupt_grant)
+
+        def fence(side: str) -> bool:
+            fences.append(side)
+            if side == "BUY":
+                # This callback can schedule work but the fence itself is synchronous.
+                asyncio.get_running_loop().call_soon(fence_yield.set)
+            return True
+
+        try:
+            buy = asyncio.create_task(
+                adapter.request(
+                    "POST",
+                    "orders",
+                    {"transactionType": "BUY"},
+                    before=lambda: fence("BUY"),
+                )
+            )
+            await first_granted.wait()
+            await fence_yield.wait()
+            assert fences == ["BUY"] and len(pacer.starts) == 6 and not wires
+
+            stop = asyncio.create_task(
+                adapter.request(
+                    "POST",
+                    "orders",
+                    {"transactionType": "SELL", "orderType": "STOP_LOSS"},
+                    before=lambda: fence("SELL"),
+                )
+            )
+            async with asyncio.timeout(1):
+                while not pacer.pending:
+                    await asyncio.sleep(0)
+            assert grant_order == [2] and fences == ["BUY"] and not wires
+            allow_transport.set()
+            await first_on_wire.wait()
+            assert len(wires) == 1 and not stop.done()
+            now += 1.011
+            pacer.signal()
+            await asyncio.wait_for(asyncio.gather(buy, stop), 1)
+            assert grant_order == [2, 0] and fences == wires == ["BUY", "SELL"]
+        finally:
+            await adapter.http.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "method,path,body",
+    [
+        ("POST", "orders", {"transactionType": "SELL", "orderType": "STOP_LOSS"}),
+        ("DELETE", "orders/7", None),
+        ("POST", "orders", {"transactionType": "SELL", "orderType": "LIMIT"}),
+    ],
+    ids=["place-stop", "cancel", "exit-sell"],
+)
+def test_protection_and_recovery_precede_queued_entry(
+    monkeypatch, method: str, path: str, body: dict[str, str] | None
+) -> None:
+    async def run() -> None:
+        now = 100.0
+        monkeypatch.setattr("ares.pacing.perf_counter", lambda: now)
+        sequence: list[str] = []
+        fences: list[str] = []
+
+        async def transport(request: httpx.Request) -> httpx.Response:
+            endpoint = request.url.path
+            if request.method == "GET":
+                sequence.append(endpoint)
+                return httpx.Response(200, json=[])
+            side = (
+                json.loads(request.content).get("transactionType")
+                if request.content
+                else None
+            )
+            name = "entry" if side == "BUY" else "protection"
+            assert name in fences
+            sequence.append(name)
+            await asyncio.sleep(0)
+            return httpx.Response(200, json={"orderId": "7"})
+
+        adapter = Dhan(
+            "fixture",
+            "mock-only",
+            2,
+            httpx.MockTransport(transport),
+            account_read_rps=4,
+            native_pacing=True,
+        )
+        pacer = adapter.pacer
+        assert pacer is not None
+        pacer.starts.extend([now] * 6)
+
+        def fence(name: str) -> bool:
+            fences.append(name)
+            return True
+
+        try:
+            entry = asyncio.create_task(
+                adapter.request(
+                    "POST",
+                    "orders",
+                    {"transactionType": "BUY"},
+                    before=lambda: fence("entry"),
+                )
+            )
+            recovery = [
+                asyncio.create_task(adapter.request("GET", endpoint, recovery=True))
+                for endpoint in ("positions", "orders/7", "trades/7")
+            ]
+            protection = asyncio.create_task(
+                adapter.request(method, path, body, before=lambda: fence("protection"))
+            )
+            await asyncio.sleep(0)
+            assert len(pacer.pending) == 5 and not fences
+            now += 1.011
+            pacer.signal()
+            await asyncio.wait_for(asyncio.gather(protection, *recovery), 1)
+            assert sequence == [
+                "protection",
+                "/v2/positions",
+                "/v2/orders/7",
+                "/v2/trades/7",
+            ]
+            assert fences == ["protection"] and not entry.done()
+            now += 0.501
+            pacer.signal()
+            await asyncio.wait_for(entry, 1)
+            assert sequence[-1] == "entry" and fences == ["protection", "entry"]
+        finally:
+            await adapter.http.aclose()
+
+    asyncio.run(run())
+
+
+def test_declined_send_fence_does_not_charge_a_slot(monkeypatch) -> None:
+    async def run() -> None:
+        monkeypatch.setattr("ares.pacing.perf_counter", lambda: 100.0)
+        calls: list[str] = []
+
+        def transport(request: httpx.Request) -> httpx.Response:
+            calls.append(request.method)
+            return httpx.Response(200, json={"orderId": "7"})
+
+        adapter = Dhan(
+            "fixture",
+            "mock-only",
+            2,
+            httpx.MockTransport(transport),
+            account_read_rps=4,
+            native_pacing=True,
+        )
+        pacer = adapter.pacer
+        assert pacer is not None
+        pacer.starts.extend([100.0] * 5)
+        try:
+            assert (
+                await adapter.request("DELETE", "orders/7", before=lambda: False)
+                is ABORTED
+            )
+            assert len(pacer.starts) == 5 and not pacer.orders and not calls
+            await asyncio.wait_for(
+                adapter.request("DELETE", "orders/7", before=lambda: True), 1
+            )
+            assert len(pacer.starts) == 6 and len(pacer.orders) == 1
+            assert calls == ["DELETE"]
+        finally:
+            await adapter.http.aclose()
 
     asyncio.run(run())

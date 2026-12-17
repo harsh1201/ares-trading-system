@@ -15,7 +15,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from ares.models import IST, Fill, Quote, Side, Snapshot, Ticket
-from ares.pacing import NativePacer
+from ares.pacing import NativePacer, StartResult
 from ares.runtime_log import lifecycle
 
 SEGMENT = "NSE_FNO"
@@ -146,9 +146,18 @@ class Dhan:
             if self.pacer
             else None
         )
+        pacing_ms = 0.0
+
+        def send_fence() -> bool:
+            nonlocal pacing_ms
+            pacing_ms = (loop.time() - queued) * 1000
+            return before is None or before()
+
         if self.pacer and waiter:
-            if not await self.pacer.acquire(waiter):
+            grant = await self.pacer.acquire(waiter, send_fence)
+            if grant is StartResult.EXHAUSTED:
                 lifecycle("dhan_mutation_budget_exhausted", method=method)
+            if grant is not StartResult.STARTED:
                 return ABORTED
         elif not quote:
             if method == "GET" and path in {"positions", "orders", "super/orders"}:
@@ -160,8 +169,7 @@ class Dhan:
                 while (delay := self.next_request - loop.time()) > 0:
                     await asyncio.sleep(delay)
                 self.next_request = loop.time() + self.interval
-        pacing_ms = (loop.time() - queued) * 1000
-        if before and not before():
+        if waiter is None and not send_fence():
             return ABORTED
         diagnostic_read = method == "GET" and path in {
             "positions",
@@ -175,8 +183,6 @@ class Dhan:
         status = None
         response_at = None
         transport_error = None
-        if self.pacer and waiter:
-            self.pacer.start(waiter)
         try:
             result = await self.http.request(method, path, json=body)
             response_at = loop.time()
