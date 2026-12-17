@@ -107,3 +107,57 @@ def test_order_alert_identity_is_passive_and_repeatable() -> None:
     assert order_alert_id({"Data": {"OrderNo": "../42"}}) is None
     assert order_alert_id({"Data": {"OrderNo": 42}}) is None
     assert order_alert_id({"Data": []}) is None
+
+
+@pytest.mark.parametrize("aged", [False, True])
+def test_recovery_priority_and_starvation_escape(aged: bool) -> None:
+    async def run() -> None:
+        pacer = NativePacer(2, 4)
+        pacer.starts.extend([perf_counter()] * 6)
+        flat = pacer.classify("GET", "positions", False)
+        recovery = pacer.classify("GET", "orders", False, recovery=True)
+        stop = pacer.classify("POST", "orders", False)
+        entry = pacer.classify("POST", "orders", False, entry=True)
+        assert stop.priority < recovery.priority < entry.priority < flat.priority
+        sequence = []
+
+        async def invoke(waiter, name):
+            assert await pacer.acquire(waiter)
+            pacer.start(waiter)
+            sequence.append(name)
+
+        tasks = [
+            asyncio.create_task(invoke(flat, "flat")),
+            asyncio.create_task(invoke(recovery, "recovery")),
+            asyncio.create_task(invoke(stop, "stop")),
+            asyncio.create_task(invoke(entry, "entry")),
+        ]
+        await asyncio.sleep(0)
+        assert len(pacer.pending) == 4
+        if aged:
+            flat.queued_at -= pacer.FAIR_WAIT + 0.1
+        pacer.starts.clear()
+        pacer.signal()
+        await asyncio.gather(*tasks)
+        assert sequence == (
+            ["stop", "flat", "recovery", "entry"]
+            if aged
+            else ["stop", "recovery", "flat", "entry"]
+        )
+
+    asyncio.run(run())
+
+
+def test_waiter_rechecks_selection_without_a_queue_notification() -> None:
+    async def run() -> None:
+        pacer = NativePacer(2, 4)
+        health = pacer.classify("GET", "ip/getIP", False)
+        recovery = pacer.classify("GET", "positions", False, recovery=True)
+        pacer.pending.append(health)
+        pacer.next_start["scope"] = perf_counter() + 0.020
+        # The selected health task is delayed. Recovery becomes eligible while
+        # neither task consumes a slot or signals a queue change.
+        assert await asyncio.wait_for(pacer.acquire(recovery), 0.5)
+        assert pacer.pending == [health]
+
+    asyncio.run(run())

@@ -138,8 +138,8 @@ class SuperOrderAdapter:
         result = await self.dhan.request("POST", "super/orders", body, before=before)
         return None if result is ABORTED else order_id(result)
 
-    async def active_parents(self) -> set[str]:
-        rows = await self.dhan.request("GET", "super/orders")
+    async def active_parents(self, *, recovery: bool = False) -> set[str]:
+        rows = await self.dhan.request("GET", "super/orders", recovery=recovery)
         try:
             if not isinstance(rows, list):
                 raise ValueError

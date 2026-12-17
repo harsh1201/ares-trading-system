@@ -2401,10 +2401,26 @@ class Engine:
                     and not cancellations
                     else None
                 )
+                # Positions, regular orders and linked orders gate the next
+                # protection or recovery mutation just like owned order details.
+                recovery = bool(
+                    self.talos
+                    and db.one(
+                        """SELECT 1 FROM ownership t
+                           WHERE t.mode='LIVE' AND t.parity=1 AND (t.remaining<>0 OR EXISTS (
+                               SELECT 1 FROM orders o WHERE o.trade=t.id
+                               AND o.status IN ('SENDING','OPEN','UNCERTAIN')
+                           )) LIMIT 1"""
+                    )
+                )
                 if exit_row is not None:
-                    broker_orders = await dhan.account_orders(intraday_only=True)
-                    parents = await self.native.active_parents()
-                    broker_net = await dhan.account_positions(intraday_only=True)
+                    broker_orders = await dhan.account_orders(
+                        intraday_only=True, recovery=True
+                    )
+                    parents = await self.native.active_parents(recovery=True)
+                    broker_net = await dhan.account_positions(
+                        intraday_only=True, recovery=True
+                    )
                     exit_scope = ExitScope(
                         exit_row["id"],
                         exit_row["remaining"],
@@ -2412,8 +2428,10 @@ class Engine:
                         perf_counter_ns(),
                     )
                 else:
-                    broker_net, broker_orders = await dhan.account(intraday_only=True)
-                    parents = await self.native.active_parents()
+                    broker_net, broker_orders = await dhan.account(
+                        intraday_only=True, recovery=recovery
+                    )
+                    parents = await self.native.active_parents(recovery=recovery)
                 if not parents <= owned_parents:
                     problem = "unowned INTRADAY Super Order or linked leg is active"
             else:

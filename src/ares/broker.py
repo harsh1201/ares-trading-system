@@ -113,6 +113,7 @@ class Dhan:
         empty: bool = False,
         before: Callable[[], bool] | None = None,
         correlation: str | None = None,
+        recovery: bool = False,
     ) -> Any:
         if self.read_only and (
             (method, path) not in {("GET", "profile"), ("POST", "marketfeed/quote")}
@@ -133,7 +134,18 @@ class Dhan:
             )
         loop = asyncio.get_running_loop()
         queued = loop.time()
-        waiter = self.pacer.classify(method, path, quote) if self.pacer else None
+        waiter = (
+            self.pacer.classify(
+                method,
+                path,
+                quote,
+                entry=method == "POST"
+                and bool(body and body.get("transactionType") == "BUY"),
+                recovery=recovery,
+            )
+            if self.pacer
+            else None
+        )
         if self.pacer and waiter:
             if not await self.pacer.acquire(waiter):
                 lifecycle("dhan_mutation_budget_exhausted", method=method)
@@ -234,6 +246,7 @@ class Dhan:
                         endpoint=endpoint,
                         method=method,
                         lane=waiter.lane,
+                        priority=waiter.priority,
                         correlation=correlation,
                         pacing_ms=round(pacing_ms, 3),
                         http_ms=round(duration_ms, 3),
@@ -488,9 +501,9 @@ class Dhan:
         return row["productType"] == "INTRADAY"
 
     async def account_positions(
-        self, *, intraday_only: bool = False
+        self, *, intraday_only: bool = False, recovery: bool = False
     ) -> dict[tuple[str, str], int]:
-        rows = await self.request("GET", "positions")
+        rows = await self.request("GET", "positions", recovery=recovery)
         try:
             if not isinstance(rows, list):
                 raise ValueError
@@ -505,8 +518,10 @@ class Dhan:
         except (AttributeError, KeyError, TypeError, ValueError):
             raise BrokerError("Dhan account snapshot invalid") from None
 
-    async def account_orders(self, *, intraday_only: bool = False) -> set[str]:
-        rows = await self.request("GET", "orders")
+    async def account_orders(
+        self, *, intraday_only: bool = False, recovery: bool = False
+    ) -> set[str]:
+        rows = await self.request("GET", "orders", recovery=recovery)
         try:
             if not isinstance(rows, list):
                 raise ValueError
@@ -520,13 +535,17 @@ class Dhan:
             raise BrokerError("Dhan account snapshot invalid") from None
 
     async def account(
-        self, *, intraday_only: bool = False
+        self, *, intraday_only: bool = False, recovery: bool = False
     ) -> tuple[dict[tuple[str, str], int], set[str]]:
-        net = await self.account_positions(intraday_only=intraday_only)
-        return net, await self.account_orders(intraday_only=intraday_only)
+        net = await self.account_positions(
+            intraday_only=intraday_only, recovery=recovery
+        )
+        return net, await self.account_orders(
+            intraday_only=intraday_only, recovery=recovery
+        )
 
     async def scoped_positions(self) -> dict[tuple[str, str], int]:
-        rows = await self.request("GET", "positions")
+        rows = await self.request("GET", "positions", recovery=True)
         try:
             if not isinstance(rows, list):
                 raise ValueError

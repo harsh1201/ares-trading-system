@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 
 
@@ -10,11 +10,13 @@ from time import perf_counter
 class Waiter:
     lane: str
     priority: int
+    queued_at: float = field(default_factory=perf_counter, init=False)
 
 
 class NativePacer:
     """Schedule eligible requests by urgency under the existing combined ceiling."""
 
+    FAIR_WAIT = 2.02  # Two aggregate windows before an eligible waiter ages ahead.
     ORDER_WINDOWS = ((1, 10), (60, 250), (3600, 1000), (86400, 7000))
 
     def __init__(self, order_rps: float, scope_rps: float):
@@ -37,20 +39,27 @@ class NativePacer:
         self.changed = asyncio.Event()
 
     @staticmethod
-    def classify(method: str, path: str, quote: bool) -> Waiter:
+    def classify(
+        method: str,
+        path: str,
+        quote: bool,
+        *,
+        entry: bool = False,
+        recovery: bool = False,
+    ) -> Waiter:
         if quote:
-            return Waiter("quote", 3)
+            return Waiter("quote", 4)
         if method != "GET":
-            return Waiter("mutation", 0)
+            return Waiter("mutation", 2 if entry else 0)
         if path.startswith("orders/"):
             return Waiter("detail", 1)
         if path.startswith("trades/"):
             return Waiter("fills", 1)
         if path == "fundlimit":
-            return Waiter("funds", 1)
+            return Waiter("funds", 2)
         if path in {"positions", "orders", "super/orders"}:
-            return Waiter("scope", 2)
-        return Waiter("health", 3)
+            return Waiter("scope", 1 if recovery else 3)
+        return Waiter("health", 4)
 
     def deadline(self, waiter: Waiter) -> float:
         deadline = self.next_start.get(waiter.lane, 0.0)
@@ -76,6 +85,7 @@ class NativePacer:
 
     async def acquire(self, waiter: Waiter) -> bool:
         """Grant a slot. Call start without yielding if the request will be sent."""
+        waiter.queued_at = perf_counter()
         self.pending.append(waiter)
         self.signal()
         try:
@@ -90,21 +100,33 @@ class NativePacer:
                     return False
                 ready = min(
                     (item for item in self.pending if self.deadline(item) <= now),
-                    key=lambda item: item.priority,
+                    key=lambda item: (
+                        0
+                        if item.priority == 0
+                        else (
+                            1
+                            if now - item.queued_at >= self.FAIR_WAIT
+                            else item.priority + 1
+                        ),
+                        item.queued_at,
+                    ),
                     default=None,
                 )
                 if ready is waiter:
                     return True
                 changed = self.changed
                 if ready is not None:
-                    await changed.wait()
+                    # Eligibility and aging can change without any task sending.
+                    # Two waiters may otherwise each defer to the other.
+                    delay = 0.010
                 else:
                     deadline = min(self.deadline(item) for item in self.pending)
-                    try:
-                        async with asyncio.timeout(max(0, deadline - perf_counter())):
-                            await changed.wait()
-                    except TimeoutError:
-                        pass
+                    delay = max(0, deadline - perf_counter())
+                try:
+                    async with asyncio.timeout(delay):
+                        await changed.wait()
+                except TimeoutError:
+                    pass
         finally:
             self.pending.remove(waiter)
             self.signal()
