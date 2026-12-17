@@ -3,8 +3,10 @@
 import asyncio
 import logging
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from time import perf_counter_ns
 from typing import TYPE_CHECKING
 
 from ares.broker import TERMINAL, BrokerError, DefinitiveRejection
@@ -80,6 +82,16 @@ def stop_limit(trigger: Decimal, tick: Decimal, gap: Decimal) -> Decimal:
 
 def exit_seed(bid: Decimal, tick: Decimal) -> Decimal:
     return round_tick(max(tick, bid - Decimal("0.50"), bid * Decimal("0.985")), tick)
+
+
+@dataclass(frozen=True)
+class ExitScope:
+    """Single-cycle positions evidence for one already verified full exit."""
+
+    trade: str
+    remaining: int
+    positions: dict[tuple[str, str], int]
+    observed_ns: int
 
 
 class TalosExecution:
@@ -229,6 +241,7 @@ class TalosExecution:
             and order["note"] == result.note
         ):
             return
+        recording = perf_counter_ns()
         with self.db.db:
             for fill in result.fills:
                 self.db.write(
@@ -358,6 +371,14 @@ class TalosExecution:
                 and not before["close_all"]
             ):
                 self.finish_if_flat(key)
+        if delta:
+            lifecycle(
+                "talos_fill_durable",
+                correlation=order["id"],
+                quantity=delta,
+                record_ms=elapsed_ms(recording),
+                observation_to_commit_ms=elapsed_ms(result.observed_ns),
+            )
         if order["side"] == Side.BUY and result.status == "REJECTED":
             self.note(key, "ENTRY_ORDER_REJECTED")
         if (
@@ -587,6 +608,8 @@ class TalosExecution:
             await self.dhan.cancel(remote, before=before)
         except BrokerError:
             pass  # The immediate read decides whether competing exposure is safe.
+        verification = perf_counter_ns()
+        terminal = False
         try:
             current = self.db.one("SELECT * FROM orders WHERE id=?", (order["id"],))
             assert current is not None
@@ -601,10 +624,18 @@ class TalosExecution:
                 assert current is not None
                 result = await self.snapshot(current)
                 reason = "ENTRY_PARTIAL_CANCEL_UNCONFIRMED"
-            if result.status not in TERMINAL:
+            terminal = result.status in TERMINAL
+            if not terminal:
                 self.note(row["id"], reason)
         except BrokerError:
             self.note(row["id"], reason)
+        finally:
+            lifecycle(
+                "talos_cancel_verification",
+                correlation=order["id"],
+                terminal=terminal,
+                verification_ms=elapsed_ms(verification),
+            )
         self.engine.reconcile_wakeup.set()
 
     def recover_rejected_amendment(self, order: sqlite3.Row, result: Snapshot) -> None:
@@ -858,10 +889,21 @@ class TalosExecution:
         )
         return round_tick(cost / sum(fill["quantity"] for fill in fills), tick)
 
-    async def position_matches(self, row: sqlite3.Row) -> bool:
+    async def position_matches(
+        self, row: sqlite3.Row, scope: ExitScope | None = None
+    ) -> bool:
         """An account net is a ceiling. It never assigns another signal's units."""
         try:
-            net = await self.dhan.scoped_positions()
+            if (
+                scope
+                and row["id"] == scope.trade
+                and row["remaining"] == scope.remaining
+                and elapsed_ms(scope.observed_ns) <= 250
+                and self.engine.account_fresh()
+            ):
+                net = scope.positions
+            else:
+                net = await self.dhan.scoped_positions()
         except BrokerError:
             self.note(row["id"], "SELL_BLOCKED_POSITIONS_UNAVAILABLE")
             return False
@@ -882,7 +924,11 @@ class TalosExecution:
         return True
 
     async def protect_or_exit(
-        self, row: sqlite3.Row, stop: sqlite3.Row | None, buy_open: bool
+        self,
+        row: sqlite3.Row,
+        stop: sqlite3.Row | None,
+        buy_open: bool,
+        scope: ExitScope | None = None,
     ) -> None:
         key, remaining = row["id"], row["remaining"]
         tick = Decimal(row["tick"])
@@ -945,7 +991,7 @@ class TalosExecution:
         kind = row["exit_kind"]
         if kind and not buy_open and quote is not None and not row["exit_block"]:
             if row["exit_units"] and row["exit_attempt"] <= self.cfg.exit_max_retries:
-                await self.sell(row, stop, current, covered, tick)
+                await self.sell(row, stop, current, covered, tick, scope)
                 return
             with self.db.db:
                 self.db.write(
@@ -1011,9 +1057,10 @@ class TalosExecution:
         current: Decimal,
         covered: int,
         tick: Decimal,
+        scope: ExitScope | None = None,
     ) -> None:
         key = row["id"]
-        if not await self.position_matches(row):
+        if not await self.position_matches(row, scope if stop is None else None):
             return
         current_row = self.db.trade(key)
         if current_row["close_all"] and row["exit_kind"] in {"T1", "T1_FULL"}:
@@ -1102,7 +1149,9 @@ class TalosExecution:
         ):
             await self.amend(row, stop, quantity, Decimal(stop["trigger_price"]))
 
-    async def advance(self, row: sqlite3.Row, verified: bool) -> None:
+    async def advance(
+        self, row: sqlite3.Row, verified: bool, scope: ExitScope | None = None
+    ) -> None:
         if not self.allowed(row):
             return
         orders = self.orders(row["id"])
@@ -1154,6 +1203,6 @@ class TalosExecution:
         if row["remaining"] == 0 and row["bought"] and stop:
             await self.cancel(row, stop, "ORPHAN_SL_CANCEL_FAILED")
         elif row["remaining"] > 0:
-            await self.protect_or_exit(row, stop, regular is not None)
+            await self.protect_or_exit(row, stop, regular is not None, scope)
         elif not row["bought"] and (not regular or regular["status"] == "PREPARED"):
             await self.buy(row, regular)

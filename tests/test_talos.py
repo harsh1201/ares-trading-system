@@ -32,7 +32,14 @@ from ares.models import Kind, Mode, Quote
 from ares.parsers import provisional
 from ares.replay import fixture
 from ares.super_orders import SuperOrderAdapter
-from ares.talos import entry_ceiling, exit_seed, order_lots, round_tick, stop_limit
+from ares.talos import (
+    ExitScope,
+    entry_ceiling,
+    exit_seed,
+    order_lots,
+    round_tick,
+    stop_limit,
+)
 
 D = Decimal
 
@@ -205,6 +212,12 @@ class DhanBook:
             if self.scenario == "lost-put":
                 raise httpx.ReadTimeout("fixture lost acknowledgement", request=request)
         elif method == "DELETE":
+            if (
+                self.scenario == "phase1-late-stop-fill"
+                and row["orderType"] == "STOP_LOSS"
+            ):
+                self.fill(oid, row["quantity"], row["price"])
+                return httpx.Response(202, json={"orderId": oid})
             if (
                 self.scenario
                 not in {"uncertain-exit", "uncertain-entry", "partial-entry-working"}
@@ -419,6 +432,10 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "telegram-time-only",
         "flat-reconciliation",
         "filled-stop-reported-as-limit",
+        "phase1-crash-after-cancel",
+        "phase1-same-contract",
+        "phase1-buy-ack-timeout",
+        "phase1-late-stop-fill",
     ],
 )
 def test_native_talos_lifecycle(
@@ -472,6 +489,7 @@ def test_native_talos_lifecycle(
         waiting, release = asyncio.Event(), asyncio.Event()
         delay_positions = False
         fail_positions = False
+        lose_buy_ack = broker_case == "phase1-buy-ack-timeout"
 
         async def transport(request: httpx.Request) -> httpx.Response:
             if request.url.path.endswith("/positions"):
@@ -480,7 +498,12 @@ def test_native_talos_lifecycle(
                     await release.wait()
                 if fail_positions:
                     raise httpx.ReadTimeout("fixture timeout", request=request)
-            return remote(request)
+            nonlocal lose_buy_ack
+            response = remote(request)
+            if lose_buy_ack and request.method == "POST":
+                lose_buy_ack = False
+                raise httpx.ReadTimeout("lost BUY acknowledgement", request=request)
+            return response
 
         adapter = Dhan("9901", "mock-only", 1000, httpx.MockTransport(transport))
         ledger = Ledger(tmp_path / "talos.sqlite3")
@@ -649,6 +672,17 @@ def test_native_talos_lifecycle(
             await pump(5)
             row = ledger.one("SELECT * FROM ownership")
             assert row is not None
+            if broker_case == "phase1-buy-ack-timeout":
+                assert row["remaining"] == 195
+                assert any(
+                    path.startswith("orders/external/")
+                    for _, path, _ in remote.transcript
+                )
+                assert (
+                    len(remote.mutations) == 2
+                    and remote.orders["2"]["orderType"] == "STOP_LOSS"
+                )
+                return
             if broker_case == "hard-stop-failure":
                 assert row["remaining"] == 0 and row["state"] == "CLOSED"
                 assert [order["orderType"] for order in remote.orders.values()] == [
@@ -695,6 +729,98 @@ def test_native_talos_lifecycle(
                 else:
                     assert remote.orders["2"]["orderStatus"] == "CANCELLED"
                 assert len(remote.orders) == 2
+                return
+            if broker_case.startswith("phase1-"):
+                first_id = row["id"]
+                before_fills = ledger.all("SELECT * FROM fills")
+                engine.reconcile_wakeup.clear()
+                monkeypatch.setattr("ares.execution.lifecycle", log)
+                for stamp in (1, 2):
+                    engine.observe_order_alert("1", stamp)
+                engine.observe_order_alert("9999", 3)
+                assert engine.reconcile_wakeup.is_set()
+                assert ledger.all("SELECT * FROM fills") == before_fills
+                assert [
+                    fields["observed_ns"]
+                    for name, fields in events
+                    if name == "owned_order_alert"
+                ] == [1, 2]
+
+                if broker_case == "phase1-same-contract":
+                    second = FIXTURES[0].replace("#LAB-472", "#LAB-473")
+                    assert (
+                        engine.ingest(replay_message(second, 8, now))
+                        == "entry prepared"
+                    )
+                    await pump(4)
+                    assert (
+                        remote.net == 390
+                        and remote.orders["4"]["orderStatus"] == "PENDING"
+                    )
+
+                with ledger.db:
+                    engine.request_close(first_id, "telegram")
+                await engine.dispatch_once()
+                if broker_case == "phase1-late-stop-fill":
+                    await pump(2)
+                    assert remote.net == 0
+                    assert [m[0] for m in remote.mutations] == [
+                        "POST",
+                        "POST",
+                        "DELETE",
+                    ]
+                    return
+
+                assert remote.orders["2"]["orderStatus"] == "CANCELLED"
+                if broker_case == "phase1-crash-after-cancel":
+                    assert engine.pending_cancelled_full_exit() is not None
+                    assert engine.talos is not None
+                    aged = ExitScope(first_id, 195, {}, perf_counter_ns() - 300_000_000)
+                    position_check_start = len(remote.transcript)
+                    engine.ready_ns = perf_counter_ns()
+                    assert await engine.talos.position_matches(
+                        ledger.trade(first_id), aged
+                    )
+                    assert remote.transcript[position_check_start][1] == "positions"
+                    ledger.db.close()
+                    ledger = Ledger(tmp_path / "talos.sqlite3")
+                    engine = Engine(
+                        settings,
+                        ledger,
+                        base.instruments,
+                        Quotes(3, 8),
+                        adapter,
+                        "secret",
+                        native=SuperOrderAdapter(
+                            adapter, approved_account="9901", intraday_only=True
+                        ),
+                        normal_native=True,
+                    )
+                    engine.recover()
+                    engine.mode = Mode.LIVE
+                    engine.startup_live_pending = False
+                    engine.telegram_ready = engine.native_order_access = True
+                    engine.market_state(True)
+                else:
+                    assert engine.pending_cancelled_full_exit() is None
+                request_start = len(remote.transcript)
+                await pump(1)
+                paths = [item[1] for item in remote.transcript[request_start:]]
+                if broker_case == "phase1-crash-after-cancel":
+                    assert paths[:4] == [
+                        "orders",
+                        "super/orders",
+                        "positions",
+                        "orders",
+                    ]
+                    assert paths.count("positions") == 1
+                else:
+                    assert paths.count("positions") == 2
+                await pump(2)
+                assert ledger.trade(first_id)["remaining"] == 0
+                assert remote.net == (
+                    195 if broker_case == "phase1-same-contract" else 0
+                )
                 return
             if broker_case == "after-close":
                 before = remote.mutations.copy()

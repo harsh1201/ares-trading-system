@@ -15,6 +15,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from ares.models import IST, Fill, Quote, Side, Snapshot, Ticket
+from ares.pacing import NativePacer
 from ares.runtime_log import lifecycle
 
 SEGMENT = "NSE_FNO"
@@ -75,6 +76,7 @@ class Dhan:
         read_only: bool = False,
         account_read: bool = False,
         account_read_rps: float | None = None,
+        native_pacing: bool = False,
     ):
         self.client_id = client_id
         self.token = token
@@ -84,6 +86,12 @@ class Dhan:
         self.account_interval = (
             1 / account_read_rps if account_read_rps else self.interval
         )
+        self.pacer = (
+            NativePacer(order_rps, account_read_rps or order_rps)
+            if native_pacing
+            else None
+        )
+        self.scope_reads = 0
         self.next_request = 0.0
         self.next_account_read = 0.0
         self.http = httpx.AsyncClient(
@@ -104,6 +112,7 @@ class Dhan:
         quote: bool = False,
         empty: bool = False,
         before: Callable[[], bool] | None = None,
+        correlation: str | None = None,
     ) -> Any:
         if self.read_only and (
             (method, path) not in {("GET", "profile"), ("POST", "marketfeed/quote")}
@@ -122,8 +131,14 @@ class Dhan:
             raise BrokerError(
                 "connected SHADOW transport allows read-only endpoints only"
             )
-        if not quote:
-            loop = asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
+        queued = loop.time()
+        waiter = self.pacer.classify(method, path, quote) if self.pacer else None
+        if self.pacer and waiter:
+            if not await self.pacer.acquire(waiter):
+                lifecycle("dhan_mutation_budget_exhausted", method=method)
+                return ABORTED
+        elif not quote:
             if method == "GET" and path in {"positions", "orders", "super/orders"}:
                 while (delay := self.next_account_read - loop.time()) > 0:
                     await asyncio.sleep(delay)
@@ -133,6 +148,7 @@ class Dhan:
                 while (delay := self.next_request - loop.time()) > 0:
                     await asyncio.sleep(delay)
                 self.next_request = loop.time() + self.interval
+        pacing_ms = (loop.time() - queued) * 1000
         if before and not before():
             return ABORTED
         diagnostic_read = method == "GET" and path in {
@@ -143,9 +159,16 @@ class Dhan:
             "ip/getIP",
             "fundlimit",
         }
-        started = asyncio.get_running_loop().time()
+        started = loop.time()
+        status = None
+        response_at = None
+        transport_error = None
+        if self.pacer and waiter:
+            self.pacer.start(waiter)
         try:
             result = await self.http.request(method, path, json=body)
+            response_at = loop.time()
+            status = result.status_code
             if result.status_code == 204 and empty:
                 return None
             result.raise_for_status()
@@ -177,6 +200,7 @@ class Dhan:
                     ) from None
             raise BrokerError(f"Dhan HTTP {exc.response.status_code}") from None
         except (httpx.RequestError, ValueError) as exc:
+            transport_error = type(exc).__name__
             if diagnostic_read:
                 lifecycle(
                     "dhan_read_failure",
@@ -185,6 +209,37 @@ class Dhan:
                     duration_ms=(asyncio.get_running_loop().time() - started) * 1000,
                 )
             raise BrokerError("Dhan transport or response failure") from None
+        finally:
+            if waiter:
+                duration_ms = (
+                    (response_at if response_at is not None else loop.time()) - started
+                ) * 1000
+                if waiter.lane == "scope":
+                    self.scope_reads += 1
+                if (
+                    waiter.lane != "scope"
+                    or self.scope_reads % 64 == 0
+                    or duration_ms >= 200
+                    or status is None
+                    or status >= 400
+                ):
+                    # Do not record payloads, headers, raw URLs, or exception strings.
+                    endpoint = path
+                    if path.startswith("orders/external/"):
+                        endpoint = "orders/external/{correlation}"
+                    elif "/" in path and path.split("/")[0] in {"orders", "trades"}:
+                        endpoint = path.split("/")[0] + "/{order}"
+                    lifecycle(
+                        "dhan_request_timing",
+                        endpoint=endpoint,
+                        method=method,
+                        lane=waiter.lane,
+                        correlation=correlation,
+                        pacing_ms=round(pacing_ms, 3),
+                        http_ms=round(duration_ms, 3),
+                        status=status,
+                        error=transport_error,
+                    )
 
     async def submit(self, ticket: Ticket, before: Callable[[], bool]) -> str | None:
         data = await self.request(
@@ -208,6 +263,7 @@ class Dhan:
                 "afterMarketOrder": False,
             },
             before=before,
+            correlation=ticket.correlation,
         )
         return None if data is ABORTED else order_id(data)
 
@@ -275,7 +331,7 @@ class Dhan:
             if broker_id
             else f"orders/external/{ticket.correlation}"
         )
-        data = await self.request("GET", path)
+        data = await self.request("GET", path, correlation=ticket.correlation)
         data = snapshot_order(data)
         try:
             remote = order_id(data)
@@ -352,7 +408,9 @@ class Dhan:
                     note=note,
                     terms=terms,
                 )
-            raw_fills = await self.request("GET", f"trades/{remote}")
+            raw_fills = await self.request(
+                "GET", f"trades/{remote}", correlation=ticket.correlation
+            )
             if not isinstance(raw_fills, list):
                 raise ValueError
             fills = []
@@ -429,31 +487,43 @@ class Dhan:
             raise ValueError
         return row["productType"] == "INTRADAY"
 
-    async def account(
+    async def account_positions(
         self, *, intraday_only: bool = False
-    ) -> tuple[dict[tuple[str, str], int], set[str]]:
-        positions = await self.request("GET", "positions")
-        orders = await self.request("GET", "orders")
+    ) -> dict[tuple[str, str], int]:
+        rows = await self.request("GET", "positions")
         try:
-            if not isinstance(positions, list) or not isinstance(orders, list):
+            if not isinstance(rows, list):
                 raise ValueError
             net: dict[tuple[str, str], int] = {}
-            for row in positions:
+            for row in rows:
                 if self.in_account_scope(row, intraday_only):
                     units = broker_units(row["netQty"])
                     if units:
                         key = str(row["securityId"]), row["productType"]
                         net[key] = net.get(key, 0) + units
-            active = set()
-            for row in orders:
-                if (
-                    self.in_account_scope(row, intraday_only)
-                    and row["orderStatus"] not in TERMINAL
-                ):
-                    active.add(order_id(row))
-            return net, active
+            return net
         except (AttributeError, KeyError, TypeError, ValueError):
             raise BrokerError("Dhan account snapshot invalid") from None
+
+    async def account_orders(self, *, intraday_only: bool = False) -> set[str]:
+        rows = await self.request("GET", "orders")
+        try:
+            if not isinstance(rows, list):
+                raise ValueError
+            return {
+                order_id(row)
+                for row in rows
+                if self.in_account_scope(row, intraday_only)
+                and row["orderStatus"] not in TERMINAL
+            }
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise BrokerError("Dhan account snapshot invalid") from None
+
+    async def account(
+        self, *, intraday_only: bool = False
+    ) -> tuple[dict[tuple[str, str], int], set[str]]:
+        net = await self.account_positions(intraday_only=intraday_only)
+        return net, await self.account_orders(intraday_only=intraday_only)
 
     async def scoped_positions(self) -> dict[tuple[str, str], int]:
         rows = await self.request("GET", "positions")
@@ -559,7 +629,7 @@ class Dhan:
 
     async def order_updates(
         self,
-        notify: Callable[[], None],
+        notify: Callable[[str | None, int], None],
         status: Callable[[str], None],
     ) -> None:
         while True:
@@ -582,17 +652,30 @@ class Dhan:
                     status("connected; awaiting a broker order update")
                     observed = False
                     async for message in socket:
+                        received = perf_counter_ns()
                         data = json.loads(message)
                         if isinstance(data, dict) and data.get("Type") == "order_alert":
                             if not observed:
                                 status("receiving broker order updates")
                                 observed = True
-                            notify()
+                            notify(order_alert_id(data), received)
             except (OSError, TimeoutError, WebSocketException, ValueError):
                 pass
             finally:
                 status("disconnected; REST reconciliation continues")
             await asyncio.sleep(3)
+
+
+def order_alert_id(data: dict[str, Any]) -> str | None:
+    body = data.get("Data")
+    if not isinstance(body, dict):
+        return None
+    value = body.get("OrderNo", body.get("orderNo"))
+    return (
+        value
+        if isinstance(value, str) and value.isascii() and value.isdigit()
+        else None
+    )
 
 
 def snapshot_order(data: Any) -> dict[str, Any]:

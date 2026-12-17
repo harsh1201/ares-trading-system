@@ -73,8 +73,9 @@ async def reconcile(engine: Engine) -> None:
         started_at = utc() if engine.native else None
         started_ns = perf_counter_ns()
         completed = False
+        lock_wait_ms = None
         try:
-            await engine.reconcile_once()
+            lock_wait_ms = await engine.reconcile_once()
             completed = True
         finally:
             if started_at is not None:
@@ -82,6 +83,7 @@ async def reconcile(engine: Engine) -> None:
                     "reconciliation_cycle",
                     reconciliation_started_at=started_at,
                     duration_ms=elapsed_ms(started_ns, perf_counter_ns()),
+                    lock_wait_ms=lock_wait_ms,
                     completed=completed,
                     status=engine.ledger.setting("reconciliation")
                     if completed
@@ -363,6 +365,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                 secrets.dhan_token,
                 settings.order_rps,
                 account_read_rps=4,
+                native_pacing=native_live,
             )
             try:
                 await broker.verify_profile()
@@ -491,10 +494,6 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
         if demo:
             await replay_demo(engine)
 
-        def order_update_received() -> None:
-            engine.reconcile_wakeup.set()
-            db.status("order_stream_observed_at", utc())
-
         async with asyncio.TaskGroup() as group:
             group.create_task(dispatcher(engine))
             group.create_task(controls(engine, demo, connected))
@@ -512,7 +511,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                     group.create_task(native_order_access(engine, broker))
                 group.create_task(
                     broker.order_updates(
-                        order_update_received,
+                        engine.observe_order_alert,
                         lambda text: db.status("order_stream", text),
                     )
                 )

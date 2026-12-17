@@ -46,7 +46,7 @@ from ares.super_orders import (
     SuperOrderJournal,
     payload,
 )
-from ares.talos import TalosExecution
+from ares.talos import ExitScope, TalosExecution
 
 MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL, Kind.STOP})
 OUTSIDE_ENTRY_BRACKET = "executable quote outside option SL/T1 bracket"
@@ -691,6 +691,23 @@ class Engine:
             else "SHADOW waiting for market stream",
         )
         self.wakeup.set()
+
+    def observe_order_alert(self, order_id: str | None, received_ns: int) -> None:
+        """An alert wakes REST verification; it never attributes a fill."""
+        self.reconcile_wakeup.set()
+        self.ledger.status("order_stream_observed_at", utc())
+        if self.native and order_id:
+            owned = self.ledger.one(
+                """SELECT o.id FROM orders o JOIN trades t ON t.id=o.trade
+                   WHERE o.broker_id=? AND t.mode='LIVE' AND t.parity=1""",
+                (order_id,),
+            )
+            if owned:
+                lifecycle(
+                    "owned_order_alert",
+                    correlation=owned["id"],
+                    observed_ns=received_ns,
+                )
 
     def observe_market_quote(self, security: str, quote: Quote) -> None:
         if not self.market_connected:
@@ -1822,7 +1839,11 @@ class Engine:
                     self.reconcile_wakeup.set()
 
     async def dispatch_once(self) -> None:
+        queued = perf_counter_ns()
         async with self.native_cycle:
+            wait_ms = elapsed_ms(queued)
+            if self.native and wait_ms >= 5:
+                lifecycle("native_dispatch_lock", lock_wait_ms=round(wait_ms, 3))
             await self.dispatch_owned()
 
     async def dispatch_owned(self) -> None:
@@ -2151,7 +2172,9 @@ class Engine:
                     )
         db.status("unprotected_positions", str(unprotected))
 
-    async def advance_talos(self, verified: bool) -> None:
+    async def advance_talos(
+        self, verified: bool, scope: ExitScope | None = None
+    ) -> None:
         if not self.talos:
             return
         rows = self.ledger.all(
@@ -2160,11 +2183,50 @@ class Engine:
         )
         self.talos.report_session_recovery(rows)
         for row in rows:
-            await self.talos.advance(row, verified and self.account_fresh())
+            await self.talos.advance(
+                row,
+                verified and self.account_fresh(),
+                scope if len(rows) == 1 else None,
+            )
 
-    async def reconcile_once(self) -> None:
+    def pending_cancelled_full_exit(self) -> sqlite3.Row | None:
+        # A single consumer, no active competing orders and a durable owned cancel.
+        rows = self.ledger.all(
+            f"SELECT * FROM ownership WHERE mode='LIVE' AND state IN {ACTIVE} LIMIT 2"
+        )
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        if (
+            not row["parity"]
+            or row["exit_kind"] not in {"FULL", "T1_FULL"}
+            or row["remaining"] <= 0
+            or row["exit_units"] < row["remaining"]
+            or row["exit_attempt"]
+            or row["exit_block"]
+            or self.ledger.active()
+        ):
+            return None
+        cancelled = self.ledger.one(
+            """SELECT status,broker_status,cancel_sent,broker_id FROM orders
+               WHERE trade=? AND trigger_price IS NOT NULL ORDER BY rowid DESC LIMIT 1""",
+            (row["id"],),
+        )
+        if (
+            cancelled
+            and cancelled["status"] == cancelled["broker_status"] == "CANCELLED"
+            and cancelled["cancel_sent"]
+            and cancelled["broker_id"]
+        ):
+            return row
+        return None
+
+    async def reconcile_once(self) -> float:
+        queued = perf_counter_ns()
         async with self.native_cycle:
+            wait_ms = elapsed_ms(queued)
             await self.reconcile_owned()
+        return wait_ms
 
     async def reconcile_owned(self) -> None:
         if not self.broker:
@@ -2327,12 +2389,31 @@ class Engine:
                             order["id"],
                         ),
                     )
+        exit_scope = None
         try:
             if self.native and self.native.intraday_only:
-                broker_net, broker_orders = await self.native.dhan.account(
-                    intraday_only=True
+                dhan = self.native.dhan
+                exit_row = (
+                    self.pending_cancelled_full_exit()
+                    if self.talos
+                    and not problem
+                    and not normal_cancels
+                    and not cancellations
+                    else None
                 )
-                parents = await self.native.active_parents()
+                if exit_row is not None:
+                    broker_orders = await dhan.account_orders(intraday_only=True)
+                    parents = await self.native.active_parents()
+                    broker_net = await dhan.account_positions(intraday_only=True)
+                    exit_scope = ExitScope(
+                        exit_row["id"],
+                        exit_row["remaining"],
+                        broker_net,
+                        perf_counter_ns(),
+                    )
+                else:
+                    broker_net, broker_orders = await dhan.account(intraday_only=True)
+                    parents = await self.native.active_parents()
                 if not parents <= owned_parents:
                     problem = "unowned INTRADAY Super Order or linked leg is active"
             else:
@@ -2473,7 +2554,7 @@ class Engine:
                         "Native cancel uncertain; read-only reconciliation pending",
                     )
         current = db.setting("reconciliation")
-        await self.advance_talos(current == "verified")
+        await self.advance_talos(current == "verified", exit_scope)
         if current != previous:
             lifecycle(
                 "reconciliation",
