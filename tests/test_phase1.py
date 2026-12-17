@@ -179,6 +179,13 @@ def test_wire_slot_is_charged_before_the_grant_can_yield(monkeypatch) -> None:
         grant_order: list[int] = []
         fences: list[str] = []
         wires: list[str] = []
+        tasks: list[asyncio.Task[object]] = []
+
+        async def wait_for_event(event: asyncio.Event, phase: str) -> None:
+            try:
+                await asyncio.wait_for(event.wait(), timeout=1)
+            except TimeoutError:
+                pytest.fail(f"Timed out waiting for {phase}")
 
         async def transport(request: httpx.Request) -> httpx.Response:
             await asyncio.sleep(0)
@@ -211,7 +218,7 @@ def test_wire_slot_is_charged_before_the_grant_can_yield(monkeypatch) -> None:
                 grant_order.append(waiter.priority)
                 if waiter.priority == 2:
                     first_granted.set()
-                    await allow_transport.wait()
+                    await wait_for_event(allow_transport, "transport release")
             return result
 
         monkeypatch.setattr(pacer, "acquire", interrupt_grant)
@@ -232,8 +239,9 @@ def test_wire_slot_is_charged_before_the_grant_can_yield(monkeypatch) -> None:
                     before=lambda: fence("BUY"),
                 )
             )
-            await first_granted.wait()
-            await fence_yield.wait()
+            tasks.append(buy)
+            await wait_for_event(first_granted, "the first pacing grant")
+            await wait_for_event(fence_yield, "the durable send fence")
             assert fences == ["BUY"] and len(pacer.starts) == 6 and not wires
 
             stop = asyncio.create_task(
@@ -244,18 +252,22 @@ def test_wire_slot_is_charged_before_the_grant_can_yield(monkeypatch) -> None:
                     before=lambda: fence("SELL"),
                 )
             )
+            tasks.append(stop)
             async with asyncio.timeout(1):
                 while not pacer.pending:
                     await asyncio.sleep(0)
             assert grant_order == [2] and fences == ["BUY"] and not wires
             allow_transport.set()
-            await first_on_wire.wait()
+            await wait_for_event(first_on_wire, "the first transport start")
             assert len(wires) == 1 and not stop.done()
             now += 1.011
             pacer.signal()
             await asyncio.wait_for(asyncio.gather(buy, stop), 1)
             assert grant_order == [2, 0] and fences == wires == ["BUY", "SELL"]
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             await adapter.http.aclose()
 
     asyncio.run(run())
