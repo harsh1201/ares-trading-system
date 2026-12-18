@@ -27,6 +27,7 @@ from ares.config import Policy, Settings
 from ares.execution import Engine
 from ares.instruments import Instruments
 from ares.ledger import Ledger
+from ares.main import reconcile
 from ares.market_data import Quotes
 from ares.models import Kind, Mode, Quote
 from ares.parsers import provisional
@@ -436,6 +437,7 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "phase1-same-contract",
         "phase1-buy-ack-timeout",
         "phase1-late-stop-fill",
+        "phase2-adaptive-stop",
     ],
 )
 def test_native_talos_lifecycle(
@@ -821,6 +823,137 @@ def test_native_talos_lifecycle(
                 assert remote.net == (
                     195 if broker_case == "phase1-same-contract" else 0
                 )
+                return
+            if broker_case == "phase2-adaptive-stop":
+                assert engine.talos is not None
+                stop = remote.orders["2"]
+                trade = row["id"]
+                stop_clock = perf_counter_ns()
+                monkeypatch.setattr("ares.talos.perf_counter_ns", lambda: stop_clock)
+
+                def count(method: str, path: str, start: int) -> int:
+                    return sum(
+                        verb == method and endpoint == path
+                        for verb, endpoint, _ in remote.transcript[start:]
+                    )
+
+                # Compare identical stable-stop windows under Phase 1 fallback
+                # and the healthy stream. Scope REST stays at its original rate.
+                baseline = len(remote.transcript)
+                await pump(12)
+                assert count("GET", "orders/2", baseline) == 12
+                engine.observe_order_stream_status("receiving broker order updates")
+                await pump(1)
+                adaptive = len(remote.transcript)
+                for _ in range(12):
+                    stop_clock += 2_630_000_000
+                    await pump(1)
+                assert count("GET", "orders/2", adaptive) == 4
+                for path in ("orders", "positions", "super/orders"):
+                    assert count("GET", path, adaptive) == 12
+
+                # An alert invalidates cached detail even if it arrives between
+                # selection of a deferred stop and the response to scope REST.
+                delay_positions = True
+                alert_cycle = asyncio.create_task(engine.reconcile_once())
+                try:
+                    await asyncio.wait_for(waiting.wait(), 2)
+                    alert = len(remote.transcript)
+                    engine.observe_order_alert("2", perf_counter_ns())
+                finally:
+                    release.set()
+                    await alert_cycle
+                delay_positions = False
+                assert count("GET", "orders/2", alert) == 1
+
+                engine.observe_order_stream_status(
+                    "disconnected; REST reconciliation continues"
+                )
+                disconnected = len(remote.transcript)
+                await pump(2)
+                assert count("GET", "orders/2", disconnected) == 2
+                engine.observe_order_stream_status("receiving broker order updates")
+                await pump(1)
+
+                # A book row with changed stop terms cannot satisfy an
+                # unchanged-stop check, even with a healthy stream.
+                original = stop["triggerPrice"]
+                stop["triggerPrice"] += 1
+                changed = len(remote.transcript)
+                await pump(1)
+                assert count("GET", "orders/2", changed) == 1
+                assert (
+                    ledger.setting("reconciliation") == "tracked TALOS order unresolved"
+                )
+                assert not engine.live_ready()
+                assert len(remote.mutations) == 2
+                stop["triggerPrice"] = original
+                await pump(2)
+
+                # A new unowned working ID makes the whole scope ambiguous.
+                remote.orders["9"] = {
+                    **stop,
+                    "orderId": "9",
+                    "correlationId": "external",
+                }
+                mismatch = len(remote.transcript)
+                await pump(1)
+                assert count("GET", "orders/2", mismatch) == 1
+                assert "differ" in ledger.setting("reconciliation")
+                assert len(remote.mutations) == 2
+                del remote.orders["9"]
+                await pump(2)
+
+                class IntervalObserved(Exception):
+                    pass
+
+                async def interval() -> float:
+                    intervals: list[float] = []
+
+                    async def inspect(waiting, timeout: float) -> None:
+                        waiting.close()
+                        intervals.append(timeout)
+                        raise IntervalObserved
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr("ares.main.asyncio.wait_for", inspect)
+                        with pytest.raises(IntervalObserved):
+                            await reconcile(engine)
+                    return intervals[0]
+
+                # TRANSIT is immediately read despite an earlier stable proof.
+                # It uses the urgent timer until the detail confirms protection.
+                assert await interval() == settings.reconcile_interval
+                stop["orderStatus"] = "TRANSIT"
+                assert await interval() == 0.25
+                assert ledger.setting("unprotected_positions") == "1"
+                stop["orderStatus"] = "PENDING"
+                assert await interval() == settings.reconcile_interval
+                assert ledger.setting("unprotected_positions") == "0"
+                with ledger.db:
+                    ledger.write("UPDATE orders SET cancel_sent=1 WHERE broker_id='2'")
+                assert await interval() == 0.25
+                with ledger.db:
+                    ledger.write("UPDATE orders SET cancel_sent=0 WHERE broker_id='2'")
+                await interval()
+
+                # A dispatcher wake after a deferred cycle must obtain direct
+                # detail before touching the stop on a newly requested exit.
+                deferred = len(remote.transcript)
+                await pump(1)
+                assert count("GET", "orders/2", deferred) == 0
+                with ledger.db:
+                    engine.request_close(trade, "telegram")
+                exit_start = len(remote.transcript)
+                await engine.dispatch_once()
+                exit_calls = [
+                    (method, path) for method, path, _ in remote.transcript[exit_start:]
+                ]
+                assert exit_calls.index(("GET", "orders/2")) < exit_calls.index(
+                    ("DELETE", "orders/2")
+                )
+                await pump(3)
+                assert ledger.trade(trade)["remaining"] == remote.net == 0
                 return
             if broker_case == "after-close":
                 before = remote.mutations.copy()

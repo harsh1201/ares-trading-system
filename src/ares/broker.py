@@ -527,18 +527,58 @@ class Dhan:
     async def account_orders(
         self, *, intraday_only: bool = False, recovery: bool = False
     ) -> set[str]:
+        return set(
+            await self.working_order_book(
+                intraday_only=intraday_only, recovery=recovery
+            )
+        )
+
+    async def working_order_book(
+        self, *, intraday_only: bool = False, recovery: bool = False
+    ) -> dict[str, dict[str, Any] | None]:
         rows = await self.request("GET", "orders", recovery=recovery)
         try:
             if not isinstance(rows, list):
                 raise ValueError
-            return {
-                order_id(row)
-                for row in rows
-                if self.in_account_scope(row, intraday_only)
-                and row["orderStatus"] not in TERMINAL
-            }
+            book: dict[str, dict[str, Any] | None] = {}
+            for row in rows:
+                if (
+                    self.in_account_scope(row, intraday_only)
+                    and row["orderStatus"] not in TERMINAL
+                ):
+                    remote = order_id(row)
+                    # The ID still belongs to scope, but duplicate rows do not
+                    # supply unambiguous terms for adaptive polling.
+                    book[remote] = None if remote in book else row
+            return book
         except (AttributeError, KeyError, TypeError, ValueError):
             raise BrokerError("Dhan account snapshot invalid") from None
+
+    def same_working_stop(
+        self, row: dict[str, Any], ticket: Ticket, remote: str, status: str
+    ) -> bool:
+        """Require complete, matching REST order-book evidence to defer a detail read."""
+        try:
+            return (
+                ticket.trigger is not None
+                and status in {"PENDING", "OPEN"}
+                and row["orderStatus"] == status
+                and order_id(row) == remote
+                and str(row.get("dhanClientId", self.client_id)) == self.client_id
+                and row["correlationId"] == ticket.correlation
+                and str(row["securityId"]) == ticket.security_id
+                and row["transactionType"] == ticket.side
+                and row["exchangeSegment"] == SEGMENT
+                and row["productType"] == ticket.product
+                and row["orderType"] == "STOP_LOSS"
+                and row["validity"] == "DAY"
+                and broker_units(row["quantity"]) == ticket.quantity
+                and broker_units(row.get("filledQty", row.get("filled_qty"))) == 0
+                and Decimal(str(row["price"])) == ticket.price
+                and Decimal(str(row["triggerPrice"])) == ticket.trigger
+            )
+        except (BrokerError, KeyError, TypeError, ValueError, InvalidOperation):
+            return False
 
     async def account(
         self, *, intraday_only: bool = False, recovery: bool = False

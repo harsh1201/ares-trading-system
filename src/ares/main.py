@@ -93,8 +93,11 @@ async def reconcile(engine: Engine) -> None:
             interval = engine.settings.reconcile_interval
             if engine.talos and engine.ledger.one(
                 """SELECT 1 FROM orders o JOIN trades t ON t.id=o.trade
-                   WHERE t.parity=1 AND o.trigger_price IS NULL AND o.status='OPEN'
-                     AND o.cancel_sent=0 LIMIT 1"""
+                   WHERE t.parity=1 AND o.status IN ('OPEN','UNCERTAIN') AND (
+                     o.trigger_price IS NULL OR o.status='UNCERTAIN'
+                     OR o.pending_quantity IS NOT NULL OR o.cancel_sent>0
+                     OR coalesce(o.broker_status,'') NOT IN ('OPEN','PENDING','PART_TRADED')
+                   ) LIMIT 1"""
             ):
                 interval = min(interval, 0.25)
             await asyncio.wait_for(engine.reconcile_wakeup.wait(), interval)
@@ -512,7 +515,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                 group.create_task(
                     broker.order_updates(
                         engine.observe_order_alert,
-                        lambda text: db.status("order_stream", text),
+                        engine.observe_order_stream_status,
                     )
                 )
     except Exception as exc:

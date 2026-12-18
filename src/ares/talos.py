@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from time import perf_counter_ns
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ares.broker import TERMINAL, BrokerError, DefinitiveRejection
 from ares.config import Settings
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 UNFILLED = {"CANCELLED", "EXPIRED"}
 WORKING_STOP = {"PENDING", "PART_TRADED", "OPEN"}
+STABLE_STOP_DETAIL_MS = 6500
 STOP_AMEND_RETRY_DELAY = timedelta(seconds=5)
 
 
@@ -103,6 +104,69 @@ class TalosExecution:
         self.db = engine.ledger
         self.cfg = engine.settings
         self.dhan = engine.native.dhan
+        self.order_stream_ready = False
+        self.order_detail_generation = 0
+        self.stable_stop_details: dict[str, int] = {}
+        self.deferred_stop_details: set[str] = set()
+
+    def invalidate_stop_details(self) -> None:
+        self.order_detail_generation += 1
+        self.stable_stop_details.clear()
+
+    def can_defer_stop(self, order: sqlite3.Row) -> bool:
+        verified = self.stable_stop_details.get(order["id"])
+        if not (
+            self.order_stream_ready
+            and self.engine.mode == Mode.LIVE
+            and verified is not None
+            and elapsed_ms(verified, perf_counter_ns()) < STABLE_STOP_DETAIL_MS
+            and order["trigger_price"] is not None
+            and order["status"] == "OPEN"
+            and order["broker_status"] in {"PENDING", "OPEN"}
+            and not order["cancel_sent"]
+            and order["pending_quantity"] is None
+        ):
+            return False
+        trade = self.db.trade(order["trade"])
+        return bool(
+            trade["state"] == "OPEN"
+            and self.allowed(trade)
+            and trade["remaining"] == order["quantity"]
+            and not trade["close_all"]
+            and not trade["exit_kind"]
+        )
+
+    def defer_stop_if_unchanged(
+        self, order: sqlite3.Row, book: dict[str, dict[str, Any] | None]
+    ) -> bool:
+        remote = order["broker_id"]
+        evidence = book.get(remote)
+        if evidence is None or not self.can_defer_stop(order):
+            return False
+        ticket = self.ticket(self.db.trade(order["trade"]), order)
+        if not self.dhan.same_working_stop(
+            evidence, ticket, remote, order["broker_status"]
+        ):
+            return False
+        self.deferred_stop_details.add(order["id"])
+        return True
+
+    async def verify_stop_for_mutation(self, order: sqlite3.Row) -> bool:
+        if order["id"] not in self.deferred_stop_details:
+            return True
+        try:
+            result = await self.snapshot(order)
+            if (
+                result.status == order["broker_status"]
+                and not result.fills
+                and self.engine.account_fresh()
+            ):
+                return True
+        except (BrokerError, sqlite3.IntegrityError):
+            pass
+        self.engine.ready_ns = 0
+        self.engine.reconcile_wakeup.set()
+        return False
 
     def observe(self, row: sqlite3.Row, event: Event, msg: Message) -> None:
         stamp = msg.sent_at.astimezone(UTC).isoformat()
@@ -192,6 +256,8 @@ class TalosExecution:
             if order["pending_quantity"] is not None
             else None
         )
+        generation = self.order_detail_generation
+        self.stable_stop_details.pop(order["id"], None)
         snapshot = await self.dhan.snapshot(
             self.ticket(row, order),
             order["broker_id"],
@@ -205,6 +271,17 @@ class TalosExecution:
             order["rejected_trigger"],
         ) == (pending[0], str(pending[2]))
         self.record(order, snapshot, pending)
+        self.deferred_stop_details.discard(order["id"])
+        if (
+            self.order_stream_ready
+            and generation == self.order_detail_generation
+            and order["trigger_price"] is not None
+            and snapshot.status in {"PENDING", "OPEN"}
+            and not snapshot.fills
+            and pending is None
+            and not order["cancel_sent"]
+        ):
+            self.stable_stop_details[order["id"]] = perf_counter_ns()
         if rejected and snapshot.status in WORKING_STOP and snapshot.terms != pending:
             self.recover_rejected_amendment(order, snapshot)
         return snapshot
@@ -592,6 +669,8 @@ class TalosExecution:
         remote = order["broker_id"]
         if not remote or order["cancel_sent"]:
             return
+        if not await self.verify_stop_for_mutation(order):
+            return
 
         def before() -> bool:
             if not self.allowed(self.db.trade(row["id"])):
@@ -709,6 +788,9 @@ class TalosExecution:
             or not stop["rejected_retry_at"]
             or self.now() < datetime.fromisoformat(stop["rejected_retry_at"])
         ):
+            return
+
+        if not await self.verify_stop_for_mutation(stop):
             return
 
         def before() -> bool:

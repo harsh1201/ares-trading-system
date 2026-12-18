@@ -692,8 +692,19 @@ class Engine:
         )
         self.wakeup.set()
 
+    def observe_order_stream_status(self, status: str) -> None:
+        self.ledger.status("order_stream", status)
+        if self.talos:
+            ready = status == "receiving broker order updates"
+            if ready != self.talos.order_stream_ready:
+                self.talos.order_stream_ready = ready
+                self.talos.invalidate_stop_details()
+                self.reconcile_wakeup.set()
+
     def observe_order_alert(self, order_id: str | None, received_ns: int) -> None:
         """An alert wakes REST verification; it never attributes a fill."""
+        if self.talos:
+            self.talos.invalidate_stop_details()
         self.reconcile_wakeup.set()
         self.ledger.status("order_stream_observed_at", utc())
         if self.native and order_id:
@@ -2228,6 +2239,24 @@ class Engine:
             await self.reconcile_owned()
         return wait_ms
 
+    def owned_native_scope(self) -> tuple[dict[tuple[str, str], int], set[str]]:
+        db = self.ledger
+        net = {
+            (row["security"], row["product"]): row["quantity"]
+            for row in db.all(
+                """SELECT security,product,sum(remaining) quantity FROM ownership
+                   WHERE mode='LIVE' GROUP BY security,product HAVING sum(remaining)<>0"""
+            )
+        }
+        orders = {
+            row["broker_id"]
+            for row in db.all(
+                """SELECT o.broker_id FROM orders o JOIN trades t ON t.id=o.trade
+                   WHERE t.mode='LIVE' AND o.status='OPEN' AND o.broker_id IS NOT NULL"""
+            )
+        }
+        return net, orders
+
     async def reconcile_owned(self) -> None:
         if not self.broker:
             return
@@ -2244,6 +2273,7 @@ class Engine:
         # a read fails. Dispatch still waits for this cycle under native_cycle.
         linked, owned_parents, cancellations, problem = await self.reconcile_native()
         normal_cancels: list[tuple[Ticket, str]] = []
+        deferred_stops: list[sqlite3.Row] = []
         for order in db.active():
             if order["mode"] != Mode.LIVE or order["status"] not in {
                 "OPEN",
@@ -2259,6 +2289,13 @@ class Engine:
                 continue
             if self.talos and order["normal_order"]:
                 if db.trade(order["trade"])["parity"]:
+                    if (
+                        self.native
+                        and self.native.intraday_only
+                        and self.talos.can_defer_stop(order)
+                    ):
+                        deferred_stops.append(order)
+                        continue
                     try:
                         await self.talos.snapshot(order)
                     except (BrokerError, sqlite3.IntegrityError):
@@ -2390,6 +2427,7 @@ class Engine:
                         ),
                     )
         exit_scope = None
+        working_book = None
         try:
             if self.native and self.native.intraday_only:
                 dhan = self.native.dhan
@@ -2427,6 +2465,15 @@ class Engine:
                         broker_net,
                         perf_counter_ns(),
                     )
+                elif deferred_stops:
+                    broker_net = await dhan.account_positions(
+                        intraday_only=True, recovery=True
+                    )
+                    working_book = await dhan.working_order_book(
+                        intraday_only=True, recovery=True
+                    )
+                    broker_orders = set(working_book)
+                    parents = await self.native.active_parents(recovery=True)
                 else:
                     broker_net, broker_orders = await dhan.account(
                         intraday_only=True, recovery=recovery
@@ -2437,29 +2484,39 @@ class Engine:
             else:
                 broker_net, broker_orders = await self.broker.account()
         except BrokerError:
+            if self.talos:
+                self.talos.invalidate_stop_details()
             self.ready_ns = 0
             db.status("broker", "account read failed")
             db.status("reconciliation", "broker account unavailable")
         else:
             db.status("broker", "connected (account read)")
-            own = {
-                (row["security"], row["product"]): row["quantity"]
-                for row in db.all(
-                    """SELECT security,product,sum(remaining) quantity FROM ownership
-                       WHERE mode='LIVE' GROUP BY security,product HAVING sum(remaining)<>0"""
-                )
-            }
-            known_orders = {
-                row["broker_id"]
-                for row in db.all(
-                    """SELECT o.broker_id FROM orders o JOIN trades t ON t.id=o.trade
-                       WHERE t.mode='LIVE' AND o.status='OPEN' AND o.broker_id IS NOT NULL"""
-                )
-            }
-
+            own, known_orders = self.owned_native_scope()
             order_scope_ok = (
                 known_orders - linked <= broker_orders <= known_orders | linked
             )
+            if self.talos and deferred_stops:
+                scope_unchanged = not problem and order_scope_ok and broker_net == own
+                rechecked = False
+                for stop in deferred_stops:
+                    if (
+                        scope_unchanged
+                        and working_book is not None
+                        and self.talos.defer_stop_if_unchanged(stop, working_book)
+                    ):
+                        continue
+                    rechecked = True
+                    try:
+                        await self.talos.snapshot(stop)
+                    except (BrokerError, sqlite3.IntegrityError):
+                        problem = "tracked TALOS order unresolved"
+                        scope_unchanged = False
+                if rechecked:
+                    own, known_orders = self.owned_native_scope()
+                    order_scope_ok = (
+                        known_orders - linked <= broker_orders <= known_orders | linked
+                    )
+
             if (
                 self.talos
                 and not problem
