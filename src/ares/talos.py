@@ -151,17 +151,33 @@ class TalosExecution:
         self.deferred_stop_details.add(order["id"])
         return True
 
-    async def verify_stop_for_mutation(self, order: sqlite3.Row) -> bool:
-        if order["id"] not in self.deferred_stop_details:
+    def stop_mutation_generation(self, order: sqlite3.Row) -> int | None:
+        if order["id"] in self.deferred_stop_details:
+            return self.order_detail_generation
+        return None
+
+    def stop_mutation_evidence_current(
+        self, order: sqlite3.Row, generation: int | None
+    ) -> bool:
+        if generation is None or (
+            generation == self.order_detail_generation and self.engine.account_fresh()
+        ):
+            return True
+        # A later cycle must verify detail again before mutating this stop.
+        self.deferred_stop_details.add(order["id"])
+        self.engine.ready_ns = 0
+        self.engine.reconcile_wakeup.set()
+        return False
+
+    async def verify_stop_for_mutation(
+        self, order: sqlite3.Row, generation: int | None
+    ) -> bool:
+        if generation is None:
             return True
         try:
             result = await self.snapshot(order)
-            if (
-                result.status == order["broker_status"]
-                and not result.fills
-                and self.engine.account_fresh()
-            ):
-                return True
+            if result.status == order["broker_status"] and not result.fills:
+                return self.stop_mutation_evidence_current(order, generation)
         except (BrokerError, sqlite3.IntegrityError):
             pass
         self.engine.ready_ns = 0
@@ -669,10 +685,13 @@ class TalosExecution:
         remote = order["broker_id"]
         if not remote or order["cancel_sent"]:
             return
-        if not await self.verify_stop_for_mutation(order):
+        generation = self.stop_mutation_generation(order)
+        if not await self.verify_stop_for_mutation(order, generation):
             return
 
         def before() -> bool:
+            if not self.stop_mutation_evidence_current(order, generation):
+                return False
             if not self.allowed(self.db.trade(row["id"])):
                 return False
             with self.db.db:
@@ -790,11 +809,18 @@ class TalosExecution:
         ):
             return
 
-        if not await self.verify_stop_for_mutation(stop):
+        generation = self.stop_mutation_generation(stop)
+        if not await self.verify_stop_for_mutation(stop, generation):
             return
 
         def before() -> bool:
-            if not self.allowed(self.db.trade(key)):
+            if not self.stop_mutation_evidence_current(stop, generation):
+                return False
+            current = self.db.trade(key)
+            if generation is not None and current["close_all"] != row["close_all"]:
+                self.engine.reconcile_wakeup.set()
+                return False
+            if not self.allowed(current):
                 return False
             with self.db.db:
                 self.db.write(

@@ -438,6 +438,7 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "phase1-buy-ack-timeout",
         "phase1-late-stop-fill",
         "phase2-adaptive-stop",
+        "phase2-stop-fill-during-verification",
     ],
 )
 def test_native_talos_lifecycle(
@@ -490,6 +491,7 @@ def test_native_talos_lifecycle(
         remote = DhanBook(scenario=broker_case)
         waiting, release = asyncio.Event(), asyncio.Event()
         delay_positions = False
+        delay_stop_detail = False
         fail_positions = False
         lose_buy_ack = broker_case == "phase1-buy-ack-timeout"
 
@@ -502,6 +504,14 @@ def test_native_talos_lifecycle(
                     raise httpx.ReadTimeout("fixture timeout", request=request)
             nonlocal lose_buy_ack
             response = remote(request)
+            if (
+                delay_stop_detail
+                and request.method == "GET"
+                and request.url.path.endswith("/orders/2")
+                and not waiting.is_set()
+            ):
+                waiting.set()
+                await asyncio.wait_for(release.wait(), 2)
             if lose_buy_ack and request.method == "POST":
                 lose_buy_ack = False
                 raise httpx.ReadTimeout("lost BUY acknowledgement", request=request)
@@ -823,6 +833,37 @@ def test_native_talos_lifecycle(
                 assert remote.net == (
                     195 if broker_case == "phase1-same-contract" else 0
                 )
+                return
+            if broker_case == "phase2-stop-fill-during-verification":
+                engine.observe_order_stream_status("receiving broker order updates")
+                await pump(2)
+                assert engine.talos is not None
+                stop = remote.orders["2"]
+                assert stop["quantity"] == remote.net and remote.net > 0
+                assert stop["correlationId"] in engine.talos.deferred_stop_details
+                trade = row["id"]
+                with ledger.db:
+                    engine.request_close(trade, "telegram")
+                delay_stop_detail = True
+                exit_dispatch = asyncio.create_task(engine.dispatch_once())
+                try:
+                    await asyncio.wait_for(waiting.wait(), 2)
+                    remote.fill("2", stop["quantity"], stop["price"])
+                    engine.observe_order_alert("2", perf_counter_ns())
+                    release.set()
+                    await asyncio.wait_for(exit_dispatch, 2)
+                finally:
+                    release.set()
+                    exit_dispatch.cancel()
+                    await asyncio.gather(exit_dispatch, return_exceptions=True)
+                assert [(verb, path) for verb, path, _ in remote.mutations] == [
+                    ("POST", "orders"),
+                    ("POST", "orders"),
+                ]
+                delay_stop_detail = False
+                await pump(2)
+                assert ledger.trade(trade)["remaining"] == remote.net == 0
+                assert len(remote.mutations) == 2
                 return
             if broker_case == "phase2-adaptive-stop":
                 assert engine.talos is not None
