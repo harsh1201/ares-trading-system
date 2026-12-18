@@ -439,6 +439,7 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "phase1-late-stop-fill",
         "phase2-adaptive-stop",
         "phase2-stop-fill-during-verification",
+        "scheduled-three-lots",
     ],
 )
 def test_native_talos_lifecycle(
@@ -451,6 +452,7 @@ def test_native_talos_lifecycle(
             in {"hold-one", "telegram-time-only", "filled-stop-reported-as-limit"}
             else 3
         )
+        scheduled = broker_case == "scheduled-three-lots"
         base = make_engine(tmp_path / "shadow.sqlite3", lots=lot_count)
         base.ledger.db.close()
         settings = replace(
@@ -467,6 +469,8 @@ def test_native_talos_lifecycle(
             native_live_account="9901",
             normal_live_validation_day=NOW.date(),
             native_startup_live=True,
+            native_auto_resume_day=NOW.date() if scheduled else None,
+            fixed_lots=lot_count if scheduled else 1,
             trusted_senders={SOURCE: frozenset({SOURCE})},
             talos_broker_verified=True,
             native_provider_max_age=180
@@ -534,8 +538,9 @@ def test_native_talos_lifecycle(
             normal_native=True,
         )
         engine.recover()
-        engine.mode = Mode.LIVE
-        engine.startup_live_pending = False
+        if not scheduled:
+            engine.mode = Mode.LIVE
+            engine.startup_live_pending = False
         engine.telegram_ready = engine.native_order_access = True
         engine.market_state(True)
 
@@ -655,6 +660,39 @@ def test_native_talos_lifecycle(
                 assert dispatch["pricing_ltp"] == dispatch["bid"] == D("185.30")
                 assert dispatch["ask"] == D("185.40") and dispatch["quote_age_ms"] >= 0
                 return
+            if scheduled:
+                with pytest.raises(ValueError, match="matching fixed lots"):
+                    replace(settings, fixed_lots=2)
+                now = NOW.replace(hour=9, minute=14)
+                await pump(1)
+                engine.paused = True
+                engine.control()
+                assert engine.mode == Mode.SHADOW and engine.startup_live_pending
+
+                now = now.replace(minute=15)
+                engine.observe_market_quote(
+                    CONTRACT.security_id,
+                    Quote(D("96"), D("96.10"), 195, 130, perf_counter_ns(), D("96")),
+                )
+                assert (
+                    engine.live_entry_block()
+                    == "awaiting a fresh executable LIVE option book"
+                )
+                engine.control()
+                assert engine.mode == Mode.SHADOW
+
+                quote()
+                ledger.status("lots_override_LIVE", "1")
+                assert engine.live_entry_block() == (
+                    "automatic LIVE startup lot override differs from authorized fixed lots"
+                )
+                engine.control()
+                assert engine.mode == Mode.SHADOW
+                ledger.status("lots_override_LIVE", "")
+                engine.control()
+                assert engine.mode == Mode.LIVE and not engine.startup_live_pending
+                assert not engine.paused and not remote.mutations
+
             quote()
             await engine.reconcile_once()
             assert (
@@ -1247,6 +1285,9 @@ def test_native_talos_lifecycle(
                     ("POST", "orders"),
                     ("PUT", "orders/2"),
                 ]
+            if scheduled:
+                assert remote.orders["1"]["quantity"] == 195
+                assert remote.orders["2"]["triggerPrice"] == remote.orders["1"]["price"]
             now += timedelta(seconds=1)
             t2 = "#LAB-472 TRADE UPDATE\nAction: Target 2 Reached!\nStatus: T2_REACHED"
             if broker_case == "atr-rejected":

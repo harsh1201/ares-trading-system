@@ -925,17 +925,21 @@ class Engine:
                 self.startup_live_pending
                 and self.settings.native_auto_resume_day == now.astimezone(IST).date()
             ):
+                authorized_lots = policy.lots
                 if (
-                    lot_override(self.ledger.setting("lots_override_LIVE"), policy.lots)
-                    != 1
+                    lot_override(
+                        self.ledger.setting("lots_override_LIVE"), authorized_lots
+                    )
+                    != authorized_lots
                 ):
-                    return "automatic LIVE startup requires one fixed lot"
+                    return "automatic LIVE startup lot override differs from authorized fixed lots"
                 if not any(
                     (contract := self.instruments.by_id.get(key)) is not None
                     and contract.expiry == policy.expiry
                     and (quote := self.quotes.get(key)) is not None
                     and quote.ltp is not None
-                    and min(quote.bid_qty, quote.ask_qty) >= contract.lot
+                    and authorized_lots * contract.lot
+                    <= min(quote.bid_qty, quote.ask_qty, MAX_ORDER_UNITS)
                     for key in self.quotes.values
                 ):
                     return "awaiting a fresh executable LIVE option book"

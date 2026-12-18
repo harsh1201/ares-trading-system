@@ -258,12 +258,12 @@ class Settings:
             and self.live
             and self.live.exclusive_intraday
             and self.live.product == "INTRADAY"
-            and self.fixed_lots == self.live.lots == 1
+            and self.fixed_lots == self.live.lots
             and not self.dynamic_sizing_enabled
             and not self.one_lot_hold_t1
         ):
             raise ValueError(
-                "automatic LIVE startup requires dated, exclusive INTRADAY authorization and one fixed lot"
+                "automatic LIVE startup requires dated, exclusive INTRADAY authorization and matching fixed lots"
             )
         if self.native_provider_max_age is not None and not (
             type(self.native_provider_max_age) is int
