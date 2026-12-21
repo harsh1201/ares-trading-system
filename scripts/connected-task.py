@@ -4,6 +4,7 @@ import argparse
 import subprocess
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryFile
 
 
 def main() -> int:
@@ -24,25 +25,33 @@ def main() -> int:
         command.append("-Native")
     if args.session_managed:
         command.append("-SessionManaged")
+    logs = script.parent.parent / "logs"
+    logs.mkdir(exist_ok=True)
     marker = None
     if args.action in {"market-start", "monday-start"}:
-        marker = script.parent.parent / "logs" / "scheduled-startup-state.log"
-        marker.parent.mkdir(exist_ok=True)
+        marker = logs / "scheduled-startup-state.log"
         marker.write_text(
             f"{datetime.now().astimezone().isoformat()} {args.action} started\n",
             encoding="utf-8",
         )
     try:
-        result = subprocess.run(
-            command,
-            cwd=script.parent.parent,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            check=False,
-        )
-        code, output = result.returncode, result.stdout.decode(errors="replace")
+        # A detached collector or dashboard can retain its launcher's output handle.
+        # A file lets the task return when PowerShell exits without waiting for pipe EOF.
+        with TemporaryFile(dir=logs) as console:
+            result = subprocess.run(
+                command,
+                cwd=script.parent.parent,
+                stdin=subprocess.DEVNULL,
+                stdout=console,
+                stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                check=False,
+            )
+            code = result.returncode
+            output = ""
+            if code:
+                console.seek(0)
+                output = console.read().decode(errors="replace")
     except OSError as exc:
         code, output = 1, f"Unable to start ARES PowerShell ({exc.winerror})."
     if marker:
@@ -51,8 +60,7 @@ def main() -> int:
                 f"{datetime.now().astimezone().isoformat()} {args.action} returned {code}\n"
             )
     if code:
-        log = script.parent.parent / "logs" / f"scheduled-{args.action}.err.log"
-        log.parent.mkdir(exist_ok=True)
+        log = logs / f"scheduled-{args.action}.err.log"
         log.write_text(
             f"{datetime.now().astimezone().isoformat()} ({code})\n{output}",
             encoding="utf-8",
