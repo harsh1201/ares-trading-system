@@ -22,6 +22,7 @@ from ares.instruments import Instruments
 from ares.ledger import ACTIVE, Ledger, connect_db, utc
 from ares.locks import exclusive, file_stamp
 from ares.market_data import Quotes
+from ares.market_recorder import MarketRecorder, capture
 from ares.market_stream import market_stream
 from ares.models import IST, Mode, elapsed_ms
 from ares.native_preflight import preflight
@@ -351,7 +352,12 @@ async def independent_market_data(engine: Engine, broker: Dhan) -> None:
             await market_stream(engine, broker.client_id, broker.token)
 
 
-async def run(demo: bool, connected: bool = False, native_live: bool = False) -> None:
+async def run(
+    demo: bool,
+    connected: bool = False,
+    native_live: bool = False,
+    market_recorder: MarketRecorder | None = None,
+) -> None:
     path = ROOT / (
         "data/demo.sqlite3"
         if demo
@@ -495,6 +501,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
             normal_native=native_live,
             master_path=master if native_live else None,
             master_stamp=master_stamp,
+            market_recorder=market_recorder,
         )
     db = engine.ledger
     try:
@@ -621,21 +628,36 @@ async def connected_runtime(native_live: bool = False) -> None:
     def fingerprint() -> tuple[tuple[int, int, int] | None, ...]:
         return tuple(file_stamp(path) for path in paths)
 
-    while True:
-        initial = fingerprint()
-        current = asyncio.create_task(
-            run(False, connected=True, native_live=native_live)
-        )
+    recorder = None
+    if native_live:
         try:
-            while fingerprint() == initial:
-                done, _ = await asyncio.wait((current,), timeout=2)
-                if done:
-                    await current
-                    return
-        finally:
-            if not current.done():
-                current.cancel()
-                await asyncio.gather(current, return_exceptions=True)
+            recorder = MarketRecorder(PRIVATE / "market-capture")
+        except (OSError, RuntimeError):
+            pass
+    try:
+        while True:
+            initial = fingerprint()
+            current = asyncio.create_task(
+                run(
+                    False,
+                    connected=True,
+                    native_live=native_live,
+                    market_recorder=recorder,
+                )
+            )
+            try:
+                while fingerprint() == initial:
+                    done, _ = await asyncio.wait((current,), timeout=2)
+                    if done:
+                        await current
+                        return
+            finally:
+                if not current.done():
+                    current.cancel()
+                    await asyncio.gather(current, return_exceptions=True)
+    finally:
+        if recorder is not None:
+            capture(recorder.stop, recorder)
 
 
 async def login() -> None:

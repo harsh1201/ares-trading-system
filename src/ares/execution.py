@@ -26,6 +26,7 @@ from ares.ledger import (
 )
 from ares.locks import exclusive, file_stamp
 from ares.market_data import Quotes, limit_price
+from ares.market_recorder import MarketRecorder, capture
 from ares.models import (
     IST,
     MAX_OPTION_PRICE_INR,
@@ -89,6 +90,7 @@ class Engine:
         legacy_native_fixture: bool = False,
         master_path: Path | None = None,
         master_stamp: tuple[int, int, int] | None = None,
+        market_recorder: MarketRecorder | None = None,
     ):
         self.settings = settings
         self.ledger = ledger
@@ -101,6 +103,7 @@ class Engine:
         self.normal_native = normal_native
         self.master_path = master_path
         self.master_stamp = master_stamp
+        self.market_recorder = market_recorder
         self.talos = (
             TalosExecution(self)
             if normal_native and native and not legacy_native_fixture
@@ -288,7 +291,8 @@ class Engine:
                 (outcome, trade, record),
             )
         durable = perf_counter_ns()
-        mode = db.trade(trade)["mode"] if trade else self.mode
+        admitted = db.trade(trade) if trade else None
+        mode = admitted["mode"] if admitted is not None else self.mode
         if order:
             self.receipts[order] = msg.received_ns
             self.intents[order] = durable
@@ -338,6 +342,18 @@ class Engine:
             correlation=order,
             recovered=msg.recovered,
         )
+        recorder = self.market_recorder
+        if (
+            recorder is not None
+            and admitted is not None
+            and order
+            and trade
+            and mode == Mode.LIVE
+        ):
+            capture(
+                lambda: recorder.entry(admitted["security"], trade, order, durable),
+                recorder,
+            )
         return outcome
 
     def admit_entry(

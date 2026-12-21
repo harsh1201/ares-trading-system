@@ -15,6 +15,7 @@ from websockets.exceptions import WebSocketException
 
 from ares.execution import Engine
 from ares.ledger import ACTIVE
+from ares.market_recorder import capture
 from ares.models import Quote, elapsed_ms
 from ares.runtime_log import lifecycle
 
@@ -90,6 +91,7 @@ async def subscription(
 async def stream_session(socket: MarketSocket, engine: Engine) -> None:
     subscribed: set[str] = set()
     quote_pending: dict[str, int] = {}
+    recorder = engine.market_recorder
 
     def observe_subscription(chunk: list[str]) -> None:
         started = perf_counter_ns()
@@ -123,13 +125,16 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
         while True:
             await engine.subscriptions_changed.wait()
             engine.subscriptions_changed.clear()
-            active = {
-                row["security"]
-                for row in engine.ledger.all(
-                    f"SELECT DISTINCT security FROM trades WHERE (mode='SHADOW' OR ?) AND state IN {ACTIVE}",
-                    (engine.native is not None,),
-                )
-            }
+            ownership = (
+                ", CASE WHEN mode='LIVE' THEN id END AS live_trade" if recorder else ""
+            )
+            rows = engine.ledger.all(
+                f"SELECT DISTINCT security{ownership} FROM trades WHERE (mode='SHADOW' OR ?) AND state IN {ACTIVE}",
+                (engine.native is not None,),
+            )
+            active = {row["security"] for row in rows}
+            if recorder is not None:
+                capture(lambda: recorder.sync(rows), recorder)
             room = max(0, engine.settings.quote_batch - len(active))
             wanted = active | set(sorted(warm - active)[:room])
             removed = subscribed - wanted
@@ -153,7 +158,9 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
             if isinstance(packet, bytes):
                 if dynamic and len(packet) == TICKER.size and packet[0] == 2:
                     _, _, segment, security_id, ltp, stamp = TICKER.unpack(packet)
-                    age = datetime.now(UTC).timestamp() - stamp
+                    received = datetime.now(UTC)
+                    received_ns = perf_counter_ns() if recorder is not None else 0
+                    age = received.timestamp() - stamp
                     spot = Decimal(str(ltp))
                     if (
                         segment == 0
@@ -175,10 +182,16 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                         if wanted != warm:
                             warm = wanted
                             engine.subscriptions_changed.set()
+                        if recorder is not None:
+                            capture(
+                                lambda: recorder.ticker(
+                                    str(NIFTY_INDEX), received, spot, stamp, received_ns
+                                ),
+                                recorder,
+                            )
                     continue
-                decoded = full_book(
-                    packet, engine.settings.market_trade_age, datetime.now(UTC)
-                )
+                received = datetime.now(UTC)
+                decoded = full_book(packet, engine.settings.market_trade_age, received)
                 if decoded and decoded[0] in subscribed:
                     security, quote = decoded
                     engine.observe_market_quote(security, quote)
@@ -195,9 +208,22 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                                 started, quote.received_ns
                             ),
                         )
+                    if recorder is not None and security in recorder.owned:
+                        usable = engine.quotes.values.get(security) is quote
+                        capture(
+                            lambda: recorder.quote(security, received, quote, usable),
+                            recorder,
+                        )
 
     engine.market_state(True)
     engine.subscriptions_changed.set()
+    if recorder is not None:
+        capture(
+            lambda: recorder.connected(
+                str(NIFTY_INDEX) if dynamic else None, settings.quote_age
+            ),
+            recorder,
+        )
     tasks = (
         asyncio.create_task(update_subscriptions()),
         asyncio.create_task(read_quotes()),
@@ -210,6 +236,8 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if recorder is not None:
+            capture(recorder.disconnected, recorder)
 
 
 async def market_stream(engine: Engine, client_id: str, token: str) -> None:
@@ -225,6 +253,8 @@ async def market_stream(engine: Engine, client_id: str, token: str) -> None:
         except (OSError, WebSocketException, TimeoutError):
             # WebSocket exception strings can contain the credential-bearing URI.
             engine.ledger.status("data_access", "Dhan WebSocket disconnected; retrying")
+            if engine.market_recorder is not None:
+                capture(engine.market_recorder.disconnected, engine.market_recorder)
         finally:
             engine.market_state(False)
         await asyncio.sleep(3)
