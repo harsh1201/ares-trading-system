@@ -478,6 +478,7 @@ def config_rows(
     index: Instruments | None,
     status: dict[str, str],
     db: sqlite3.Connection,
+    now: datetime,
 ) -> list[tuple[str, str]]:
     policy: Policy | None = None
     if settings is not None:
@@ -508,14 +509,43 @@ def config_rows(
         else set()
     )
     quantity = "—"
+    expiry_note = ""
     if policy:
         lots = effective_fixed_lots(policy, settings, mode, status)
         quantity = f"{lots} lot{'s' if lots != 1 else ''}"
-        quantity += (
-            f" · {next(iter(lot_sizes)) * lots:,} units"
-            if len(lot_sizes) == 1
-            else " · units resolve by contract"
-        )
+        if mode == "LIVE" and settings and settings.native_unattended:
+            online = collector_online(status, now)
+            expiry = None
+            if (
+                online
+                and status.get("runtime_session")
+                == now.astimezone(IST).date().isoformat()
+                and status.get("runtime_live_inputs_verified") == "yes"
+            ):
+                try:
+                    expiry = date.fromisoformat(status.get("runtime_live_expiry", ""))
+                except ValueError:
+                    pass
+            if expiry:
+                size = lot_override(status.get("runtime_live_lot_size", ""), 0)
+                quantity += (
+                    f" · {size * lots:,} units"
+                    if size
+                    else " · units resolve by contract"
+                )
+            else:
+                expiry_note = (
+                    "Awaiting runtime verification"
+                    if online
+                    else "Unavailable while offline"
+                )
+                quantity += " configured · units unverified"
+        else:
+            quantity += (
+                f" · {next(iter(lot_sizes)) * lots:,} units"
+                if len(lot_sizes) == 1
+                else " · units resolve by contract"
+            )
     if mode == "LIVE" and settings and settings.dynamic_sizing_enabled:
         quantity = f"Dynamic · {settings.risk_per_trade_pct:g}% risk per entry"
     buffer = "—"
@@ -571,7 +601,7 @@ def config_rows(
             else "—",
         ),
         ("Product", policy.product if policy else "—"),
-        ("Expiry", expiry.strftime("%d %b %Y") if expiry else "—"),
+        ("Expiry", expiry.strftime("%d %b %Y") if expiry else expiry_note or "—"),
         ("Quantity", quantity),
         ("Entry pricing", "Immediate · marketable limit" if policy else "—"),
         ("Entry buffer", buffer),
@@ -1773,17 +1803,17 @@ def monitor() -> None:
             status, online, exposure.contracts, frozenset(marks), entry_state
         )
         active_configuration = (
-            config_rows(settings, mode, index, status, db)
+            config_rows(settings, mode, index, status, db, now)
             if online and mode in {"SHADOW", "LIVE"}
             else []
         )
         offline_shadow_configuration = (
-            config_rows(settings, "SHADOW", index, status, db)
+            config_rows(settings, "SHADOW", index, status, db, now)
             if not online and not native_view and settings
             else []
         )
         staged_configuration = (
-            config_rows(settings, "LIVE", index, status, db)
+            config_rows(settings, "LIVE", index, status, db, now)
             if native_view
             and settings
             and settings.live
@@ -1869,7 +1899,12 @@ def monitor() -> None:
                             else "LIVE readiness checks passed."
                         )
                         if settings and settings.native_startup_live:
-                            st.caption("Startup request: LIVE at 08:30 IST weekdays")
+                            st.caption(
+                                "Startup at 08:30 IST on verified NSE sessions. "
+                                "LIVE eligible after the exchange opens."
+                                if settings.native_unattended
+                                else "Startup request: LIVE at 08:30 IST weekdays"
+                            )
                         contract = (
                             "upstream payload approved in configuration"
                             if settings and settings.talos_broker_verified

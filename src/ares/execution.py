@@ -5,9 +5,11 @@ import hmac
 import json
 import logging
 import sqlite3
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from datetime import time as clock_time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, DecimalException
+from pathlib import Path
 from time import perf_counter_ns, time
 
 from ares.broker import TERMINAL, BrokerError, LiveBroker, Shadow
@@ -22,6 +24,7 @@ from ares.ledger import (
     lot_override,
     utc,
 )
+from ares.locks import exclusive, file_stamp
 from ares.market_data import Quotes, limit_price
 from ares.models import (
     IST,
@@ -47,6 +50,7 @@ from ares.super_orders import (
     payload,
 )
 from ares.talos import ExitScope, TalosExecution
+from ares.trading_calendar import expiry_eligible, trading_open
 
 MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL, Kind.STOP})
 OUTSIDE_ENTRY_BRACKET = "executable quote outside option SL/T1 bracket"
@@ -64,6 +68,9 @@ NATIVE_EXIT_BLOCKED = (
     "Native exit requested. Protected early exit is not verified. "
     "Existing protective legs remain in place; review the owned Super Order in Dhan."
 )
+MASTER_REFRESH_BLOCK = "instrument master replacement in progress"
+MASTER_RELOAD_BLOCK = "waiting to load the replacement instrument master"
+CALENDAR_BLOCK = "NSE F&O session or expiry is not currently verified"
 
 
 class Engine:
@@ -80,6 +87,8 @@ class Engine:
         native: SuperOrderAdapter | None = None,
         normal_native: bool = False,
         legacy_native_fixture: bool = False,
+        master_path: Path | None = None,
+        master_stamp: tuple[int, int, int] | None = None,
     ):
         self.settings = settings
         self.ledger = ledger
@@ -90,6 +99,8 @@ class Engine:
         )
         self.native = native
         self.normal_native = normal_native
+        self.master_path = master_path
+        self.master_stamp = master_stamp
         self.talos = (
             TalosExecution(self)
             if normal_native and native and not legacy_native_fixture
@@ -212,7 +223,7 @@ class Engine:
                 provider_age = self.settings.shadow_provider_max_age
             elif self.native and self.native_authorized:
                 provider_age = self.settings.native_provider_max_age
-        with db.db:
+        with ExitStack() as admission, db.db:
             recovered_close = self.authenticated_recovered_close(msg, event)
             record = db.message(msg, event)
             if record is None and recovered_close:
@@ -259,7 +270,17 @@ class Engine:
             ):
                 outcome = "mutation already applied for message"
             elif event.kind == Kind.ENTRY:
-                outcome, trade, order, validated = self.admit_entry(msg, event)
+                if self.mode == Mode.LIVE and self.master_path is not None:
+                    try:
+                        admission.enter_context(
+                            exclusive(self.master_path.with_suffix(".lock"))
+                        )
+                    except (OSError, RuntimeError):
+                        outcome = MASTER_REFRESH_BLOCK
+                    else:
+                        outcome, trade, order, validated = self.admit_entry(msg, event)
+                else:
+                    outcome, trade, order, validated = self.admit_entry(msg, event)
             else:
                 outcome, trade = self.apply_update(msg, event)
             db.write(
@@ -345,6 +366,10 @@ class Engine:
             reason = "edited or stale entry"
         elif self.paused:
             reason = "new entries paused"
+        elif self.mode == Mode.LIVE and (
+            blocked := self.native_session_input_block(now)
+        ):
+            reason = blocked
         elif self.startup_live_pending:
             blocker = self.live_entry_block(now)
             reason = "LIVE startup requested; waiting for runtime safety checks"
@@ -867,11 +892,34 @@ class Engine:
             and policy.in_session(now or datetime.now(UTC))
         )
 
+    def native_session_input_block(self, now: datetime) -> str:
+        if self.master_path is None:
+            return ""
+        try:
+            if file_stamp(self.master_path) != self.master_stamp:
+                return MASTER_RELOAD_BLOCK
+        except OSError:
+            return MASTER_RELOAD_BLOCK
+        if self.settings.native_unattended:
+            local = now.astimezone(IST)
+            policy = self.settings.live
+            opening = trading_open(local.date(), now=local)
+            if (
+                opening is None
+                or policy is None
+                or policy.expiry is None
+                or not expiry_eligible(policy.expiry, local.date(), now=local)
+            ):
+                return CALENDAR_BLOCK
+        return ""
+
     def live_entry_block(self, now: datetime | None = None) -> str:
         now = now or datetime.now(UTC)
         policy = self.settings.live
         if not policy or not policy.in_session(now):
             return "outside the configured LIVE entry session"
+        if blocked := self.native_session_input_block(now):
+            return blocked
         if self.native and not self.native_order_access:
             return "Dhan order access or source IP is not verified"
         if not self.telegram_ready:

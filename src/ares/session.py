@@ -25,19 +25,27 @@ class LedgerState:
 def ledger_state(path: Path, *, live_only: bool = False) -> LedgerState:
     with closing(connect_db(path, read_only=True)) as db:
         db.execute("BEGIN")
-        scope = "AND mode!='SHADOW'" if live_only else ""
+        scope = "AND coalesce(mode,'')!='SHADOW'" if live_only else ""
         active = db.execute(
             f"SELECT 1 FROM ownership WHERE (remaining<>0 OR state IN {ACTIVE}) {scope} LIMIT 1"
         ).fetchone()
+        amendment = (
+            "OR orders.pending_quantity IS NOT NULL"
+            if any(
+                row["name"] == "pending_quantity"
+                for row in db.execute("PRAGMA table_info(orders)")
+            )
+            else ""
+        )
         pending = db.execute(
-            f"""SELECT 1 FROM orders JOIN trades ON trades.id=orders.trade
-                WHERE (orders.status IN {PENDING} OR pending_quantity IS NOT NULL)
+            f"""SELECT 1 FROM orders LEFT JOIN trades ON trades.id=orders.trade
+                WHERE (orders.status IN {PENDING} {amendment})
                 {scope} LIMIT 1"""
         ).fetchone()
         live = db.execute(
-            """SELECT 1 FROM orders JOIN trades ON trades.id=orders.trade
-               WHERE trades.mode!='SHADOW'
-               UNION ALL SELECT 1 FROM trades WHERE mode!='SHADOW'
+            """SELECT 1 FROM orders LEFT JOIN trades ON trades.id=orders.trade
+               WHERE coalesce(trades.mode,'')!='SHADOW'
+               UNION ALL SELECT 1 FROM trades WHERE coalesce(mode,'')!='SHADOW'
                    AND state IN ('ENTRY','OPEN','EXIT') LIMIT 1"""
         ).fetchone()
         linked = None
@@ -54,7 +62,9 @@ def ledger_state(path: Path, *, live_only: bool = False) -> LedgerState:
             "SELECT value FROM status WHERE key='dhan_account'"
         ).fetchone()
         return LedgerState(
-            not (active or pending or linked), bool(live), binding[0] if binding else ""
+            not (active or pending or linked),
+            bool(live or linked),
+            binding[0] if binding else "",
         )
 
 

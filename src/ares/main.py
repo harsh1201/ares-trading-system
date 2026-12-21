@@ -7,10 +7,8 @@ import json
 import logging
 import os
 import sqlite3
-import sys
 import tempfile
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing
 from datetime import date, datetime
 from decimal import InvalidOperation
 from pathlib import Path
@@ -22,6 +20,7 @@ from ares.execution import Engine
 from ares.ingestion import client_for, run_telegram
 from ares.instruments import Instruments
 from ares.ledger import ACTIVE, Ledger, connect_db, utc
+from ares.locks import exclusive, file_stamp
 from ares.market_data import Quotes
 from ares.market_stream import market_stream
 from ares.models import IST, Mode, elapsed_ms
@@ -33,33 +32,6 @@ from ares.super_orders import SuperOrderAdapter
 from ares.trading_calendar import resolve_session
 
 WINDOWS_EPOCH_TICKS = 621355968000000000
-
-
-@contextmanager
-def exclusive(path: Path) -> Iterator[None]:
-    """Use an OS lock that releases when the engine process exits."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as stream:
-        if sys.platform == "win32":
-            import msvcrt
-
-            stream.seek(0)
-            try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError:
-                raise RuntimeError(
-                    "another ARES process holds this workspace lock"
-                ) from None
-        else:
-            import fcntl
-
-            try:
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                raise RuntimeError(
-                    "another ARES process holds this workspace lock"
-                ) from None
-        yield
 
 
 async def dispatcher(engine: Engine) -> None:
@@ -144,7 +116,7 @@ def scheduled_master_ready(day: date, loaded_stamp: tuple[int, int] | None) -> b
 
 
 async def verify_new_live_session(
-    engine: Engine, master_stamp: tuple[int, int] | None = None
+    engine: Engine, master_stamp: tuple[int, int, int] | None = None
 ) -> None:
     """Authorize new entries only after the flat-session preflight."""
     policy = engine.settings.live
@@ -155,7 +127,7 @@ async def verify_new_live_session(
         return
     now = datetime.now(IST)
     while day == now.date() and now.time() < end:
-        if not scheduled_master_ready(day, master_stamp):
+        if not scheduled_master_ready(day, master_stamp[:2] if master_stamp else None):
             engine.ledger.status("session_preflight", "awaiting verified daily master")
         elif engine.native_order_access and engine.account_fresh():
             try:
@@ -232,6 +204,17 @@ async def controls(engine: Engine, demo: bool, connected: bool = False) -> None:
                 "INSERT INTO status VALUES ('live_blocker',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (blocker,),
             )
+            if engine.settings.native_unattended:
+                db.write(
+                    "INSERT INTO status VALUES ('runtime_live_inputs_verified',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (
+                        "yes"
+                        if engine.session_preflight_ready
+                        and not engine.native_session_input_block(engine.current_time())
+                        else "no",
+                    ),
+                )
         if demo:
             seed_quote(engine)
             db.status("quotes", "fresh fixture depth")
@@ -417,8 +400,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
         if not master.is_file() and not connected:
             raise ValueError("data/instruments.csv is missing; see the README")
         try:
-            stat = master.stat()
-            master_stamp = (stat.st_size, stat.st_mtime_ns)
+            master_stamp = file_stamp(master)
             instruments = Instruments.load(
                 master,
                 default_nifty_lot_size=settings.default_nifty_lot_size
@@ -432,7 +414,8 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
             instruments = Instruments([])
             master_status = f"unavailable ({type(exc).__name__})"
         if native_live:
-            settings = resolve_session(settings, instruments, datetime.now(IST).date())
+            now = datetime.now(IST)
+            settings = resolve_session(settings, instruments, now.date(), now=now)
         if native_live:
             broker = Dhan(
                 secrets.dhan_id,
@@ -510,6 +493,8 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
             lock_shadow_expiry=connected,
             native=native,
             normal_native=native_live,
+            master_path=master if native_live else None,
+            master_stamp=master_stamp,
         )
     db = engine.ledger
     try:
@@ -520,6 +505,19 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
             day = datetime.now(IST).date().isoformat()
             db.status("runtime_session", day)
             if engine.settings.native_unattended:
+                live_policy = engine.settings.live
+                expiry = live_policy.expiry if live_policy else None
+                sizes = {
+                    contract.lot
+                    for contract in engine.instruments.by_id.values()
+                    if expiry is not None and contract.expiry == expiry
+                }
+                db.status("runtime_live_inputs_verified", "no")
+                db.status("runtime_live_expiry", expiry.isoformat() if expiry else "")
+                db.status(
+                    "runtime_live_lot_size",
+                    str(next(iter(sizes))) if len(sizes) == 1 else "",
+                )
                 db.status("session_preflight", "pending")
             lifecycle(
                 "runtime_started",
@@ -620,15 +618,8 @@ async def connected_runtime(native_live: bool = False) -> None:
     if native_live:
         paths += (PRIVATE / ".env.native", PRIVATE / "native.toml")
 
-    def fingerprint() -> tuple[tuple[int, int] | None, ...]:
-        stamps: list[tuple[int, int] | None] = []
-        for path in paths:
-            try:
-                stat = path.stat()
-                stamps.append((stat.st_size, stat.st_mtime_ns))
-            except FileNotFoundError:
-                stamps.append(None)
-        return tuple(stamps)
+    def fingerprint() -> tuple[tuple[int, int, int] | None, ...]:
+        return tuple(file_stamp(path) for path in paths)
 
     while True:
         initial = fingerprint()

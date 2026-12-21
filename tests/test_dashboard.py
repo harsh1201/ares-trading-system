@@ -53,6 +53,59 @@ def assert_command_signed(request, action: str) -> None:
     )
 
 
+def test_standing_dashboard_displays_only_current_verified_contract(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from test_unattended import authorization
+
+    script = config.ROOT / "src/ares/dashboard.py"
+    ledger = Ledger(tmp_path / "data/ares-native.sqlite3")
+    today = datetime.now(IST).date()
+    expiry = today + timedelta(days=3)
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(config, "PRIVATE", tmp_path / "data/private")
+    monkeypatch.setattr(config, "load_settings", lambda **_: authorization())
+    monkeypatch.setenv("ARES_CONNECTED_SHADOW", "1")
+    monkeypatch.delenv("ARES_DASHBOARD_DEMO", raising=False)
+    dashboard_request(monkeypatch)
+    try:
+        for name, value in {
+            "runtime": "running",
+            "heartbeat": utc(),
+            "mode": "LIVE",
+            "native_live_enabled": "yes",
+            "runtime_session": today.isoformat(),
+            "runtime_live_inputs_verified": "yes",
+            "runtime_live_expiry": expiry.isoformat(),
+            "runtime_live_lot_size": "65",
+            "live_ready": "yes",
+            "lots_override_LIVE": "2",
+        }.items():
+            ledger.status(name, value)
+
+        app = AppTest.from_file(str(script)).run()
+        assert not app.exception
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert expiry.strftime("%d %b %Y") in body and "2 lots · 130 units" in body
+
+        ledger.status("runtime_session", (today - timedelta(days=1)).isoformat())
+        ledger.status("heartbeat", utc())
+        app.run()
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert (
+            "Awaiting runtime verification" in body and "2 lots · 130 units" not in body
+        )
+        assert expiry.strftime("%d %b %Y") not in body
+
+        ledger.status("runtime", "stopped")
+        app.run()
+        body = " ".join(item.proto.body for item in app.get("html"))
+        assert "Unavailable while offline" in body and "2 lots configured" in body
+        assert expiry.strftime("%d %b %Y") not in body
+    finally:
+        ledger.db.close()
+
+
 def seed_talos_dashboard(path: Path) -> Ledger:
     from ares.models import Side
 

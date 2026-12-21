@@ -1,7 +1,7 @@
 """Verified NSE F&O sessions used to admit new native LIVE orders."""
 
 import json
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -43,6 +43,17 @@ HOLIDAYS = {
 # NSE/FAOP/76940: F&O continuous trading 14:20–15:40 IST.
 SPECIAL_OPENS = {date(2026, 11, 8): time(14, 20)}
 NSE_HOLIDAY_URL = "https://www.nseindia.in/api/holiday-master"
+CALENDAR_REFRESH_INTERVAL = timedelta(hours=1)
+CALENDAR_RETRY_INTERVAL = timedelta(minutes=5)
+CALENDAR_MAX_AGE = timedelta(hours=24)
+BUNDLED_VERIFIED_AT = datetime(2026, 12, 21, 20, tzinfo=IST)
+
+
+@dataclass(frozen=True)
+class Calendar:
+    holidays: frozenset[date] | None = None
+    verified_at: datetime | None = None
+    checked_at: datetime | None = None
 
 
 def calendar_path(year: int) -> Path:
@@ -58,34 +69,58 @@ def complete_year(dates: frozenset[date], year: int) -> bool:
     )
 
 
-def holidays_for(year: int) -> frozenset[date] | None:
-    if year in HOLIDAYS:
-        return HOLIDAYS[year]
+def load_calendar(year: int) -> Calendar:
+    calendar = Calendar(
+        HOLIDAYS.get(year), BUNDLED_VERIFIED_AT if year in HOLIDAYS else None
+    )
     try:
         stored = json.loads(calendar_path(year).read_text(encoding="utf-8"))
         if stored["source"] == NSE_HOLIDAY_URL:
+            checked = datetime.fromisoformat(stored["checked_at"])
+            raw_verified = stored.get("verified_at", stored["checked_at"])
+            verified = datetime.fromisoformat(raw_verified) if raw_verified else None
             dates = frozenset(date.fromisoformat(d) for d in stored["holidays"])
-            if complete_year(dates, year):
-                return dates
+            if checked.utcoffset() is None:
+                return calendar
+            if (
+                verified is not None
+                and verified.utcoffset() is not None
+                and verified <= checked
+                and (calendar.verified_at is None or verified >= calendar.verified_at)
+                and complete_year(dates, year)
+            ):
+                return Calendar(dates, verified, checked)
+            return replace(calendar, checked_at=checked)
     except (OSError, ValueError, KeyError, TypeError):
         pass
+    return calendar
+
+
+def holidays_for(year: int, *, now: datetime | None = None) -> frozenset[date] | None:
+    calendar = load_calendar(year)
+    if now is None or (
+        calendar.verified_at is not None
+        and timedelta(0) <= now - calendar.verified_at < CALENDAR_MAX_AGE
+    ):
+        return calendar.holidays
     return None
 
 
 def refresh_calendar(now: datetime) -> None:
-    """Load the next published annual F&O calendar without extrapolating it."""
+    """Revalidate the current annual list and retain the last verified response."""
     year = now.year
-    if holidays_for(year) is not None:
+    calendar = load_calendar(year)
+    interval = (
+        CALENDAR_REFRESH_INTERVAL
+        if calendar.checked_at == calendar.verified_at
+        else CALENDAR_RETRY_INTERVAL
+    )
+    if (
+        calendar.checked_at is not None
+        and timedelta(0) <= now - calendar.checked_at < interval
+    ):
         return
     target = calendar_path(year)
-    try:
-        cached = json.loads(target.read_text(encoding="utf-8"))
-        age = now - datetime.fromisoformat(cached["checked_at"])
-        if timedelta(0) <= age < timedelta(minutes=5):
-            return
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    dates: frozenset[date] = frozenset()
     try:
         response = httpx.get(
             NSE_HOLIDAY_URL,
@@ -104,7 +139,7 @@ def refresh_calendar(now: datetime) -> None:
             for row in response.json()["FO"]
         )
         if complete_year(candidate, year):
-            dates = candidate
+            calendar = Calendar(candidate, now, now)
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         pass
     target.parent.mkdir(exist_ok=True)
@@ -116,7 +151,10 @@ def refresh_calendar(now: datetime) -> None:
             {
                 "source": NSE_HOLIDAY_URL,
                 "checked_at": now.isoformat(),
-                "holidays": sorted(day.isoformat() for day in dates),
+                "verified_at": calendar.verified_at.isoformat()
+                if calendar.verified_at
+                else None,
+                "holidays": sorted(day.isoformat() for day in calendar.holidays or ()),
             },
             stream,
         )
@@ -126,34 +164,53 @@ def refresh_calendar(now: datetime) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def trading_open(day: date) -> time | None:
+def trading_open(day: date, *, now: datetime | None = None) -> time | None:
+    holidays = holidays_for(day.year, now=now)
+    if holidays is None:
+        return None
     if day in SPECIAL_OPENS:
         return SPECIAL_OPENS[day]
-    holidays = holidays_for(day.year)
-    if holidays is None or day.weekday() >= 5 or day in holidays:
+    if day.weekday() >= 5 or day in holidays:
         return None
     return time(9, 15)
 
 
+def expiry_eligible(expiry: date, day: date, *, now: datetime | None = None) -> bool:
+    if expiry.year > day.year and holidays_for(expiry.year) is None:
+        # The broker master can list a next-year expiry before the annual calendar is published.
+        return expiry.weekday() < 5
+    return trading_open(expiry, now=now) is not None
+
+
+def eligible_expiry(
+    instruments: Instruments, day: date, *, now: datetime | None = None
+) -> date | None:
+    if holidays_for(day.year, now=now) is None:
+        return None
+    return instruments.nearest_expiry(
+        day, lambda expiry: expiry_eligible(expiry, day, now=now)
+    )
+
+
 def resolve_session(
-    settings: Settings, instruments: Instruments, day: date
+    settings: Settings,
+    instruments: Instruments,
+    day: date,
+    *,
+    now: datetime | None = None,
 ) -> Settings:
     """Bind the standing authorization to verified instruments and one exchange session."""
     policy = settings.live
     if not settings.native_unattended or not policy:
         return settings
-    opening = trading_open(day)
-    expiry = instruments.nearest_expiry(
-        day,
-        lambda expiry: holidays_for(expiry.year) is None
-        or trading_open(expiry) is not None,
-    )
+    opening = trading_open(day, now=now)
+    expiry = eligible_expiry(instruments, day, now=now) if opening else None
     if opening is None or expiry is None:
-        return settings
+        return replace(settings, live=replace(policy, session_day=None, expiry=None))
     assert policy.session_start and policy.session_end and policy.entry_cutoff
     start = max(opening, policy.session_start)
     if start >= min(policy.session_end, policy.entry_cutoff):
-        return settings
+        return replace(settings, live=replace(policy, session_day=None, expiry=None))
     return replace(
         settings,
         live=replace(policy, session_day=day, expiry=expiry, session_start=start),
@@ -167,8 +224,8 @@ if __name__ == "__main__":
         refresh_calendar(now)
     print(
         "open"
-        if trading_open(day) is not None
+        if trading_open(day, now=now) is not None
         else "closed"
-        if holidays_for(day.year) is not None
+        if holidays_for(day.year, now=now) is not None
         else "unverified"
     )

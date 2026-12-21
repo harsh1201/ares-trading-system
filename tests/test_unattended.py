@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -17,9 +18,15 @@ from ares import main, session, trading_calendar
 from ares import master as master_download
 from ares.broker import Dhan
 from ares.config import Policy, Settings
-from ares.execution import Engine
+from ares.execution import (
+    CALENDAR_BLOCK,
+    MASTER_REFRESH_BLOCK,
+    MASTER_RELOAD_BLOCK,
+    Engine,
+)
 from ares.instruments import Instruments
-from ares.ledger import Ledger, enqueue_command
+from ares.ledger import SCHEMA, Ledger, enqueue_command
+from ares.locks import file_stamp
 from ares.market_data import Quotes
 from ares.market_stream import TICKER, WARM_BOOK_LIMIT, stream_session
 from ares.models import IST, Contract, Mode, Quote
@@ -247,7 +254,10 @@ def test_master_retains_last_verified_copy_and_accepts_retry(
     target.write_text(old, encoding="utf-8", newline="")
     Clock.moment = datetime.combine(EXPIRY, time(8, 30), IST)
     monkeypatch.setattr(master_download, "datetime", Clock)
-    replies = iter(((503, ""), (200, "bad instrument master"), (200, new)))
+    holidays_only = old.replace(str(EXPIRY), "2026-12-25")
+    replies = iter(
+        ((503, ""), (200, "bad instrument master"), (200, holidays_only), (200, new))
+    )
 
     @contextmanager
     def stream(method: str, url: str, **kwargs: Any):
@@ -261,8 +271,79 @@ def test_master_retains_last_verified_copy_and_accepts_retry(
     with pytest.raises(ValueError):
         master_download.refresh(target)
     assert target.read_bytes() == old.encode()
+    with pytest.raises(ValueError, match="current NIFTY CE and PE"):
+        master_download.refresh(target)
+    assert target.read_bytes() == old.encode()
     assert set(master_download.refresh(target).by_id) == {"121", "123"}
     assert target.read_bytes() == new.encode()
+
+
+@pytest.mark.parametrize("outstanding", [None, "PREPARED", "OPEN", "UNCERTAIN"])
+def test_master_handoff_fences_live_admission_and_requires_flatness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outstanding: str | None
+) -> None:
+    monkeypatch.setattr("ares.execution.datetime", Clock)
+    monkeypatch.setattr(master_download, "datetime", Clock)
+    monkeypatch.setattr(master_download, "ROOT", tmp_path)
+    monkeypatch.setattr(trading_calendar, "ROOT", tmp_path)
+    path = tmp_path / "data/ares-native.sqlite3"
+    remote = DhanBook()
+    broker = Dhan("9901", "mock", 1000, httpx.MockTransport(remote))
+    engine = start(path, broker, EXPIRY)
+    target = path.with_name("instruments.csv")
+    target.write_text("last verified master", encoding="utf-8")
+    engine.master_path = target
+    engine.master_stamp = file_stamp(target)
+    engine.control()
+    assert engine.mode == Mode.LIVE
+    if outstanding:
+        assert (
+            engine.ingest(replay_message(FIXTURES[0], 1, Clock.moment))
+            == "entry prepared"
+        )
+        with engine.ledger.db:
+            engine.ledger.write("UPDATE orders SET status=?", (outstanding,))
+
+    candidate = (
+        "EXCH_ID,SEGMENT,INSTRUMENT,UNDERLYING_SYMBOL,SM_EXPIRY_DATE,"
+        "SECURITY_ID,STRIKE_PRICE,OPTION_TYPE,LOT_SIZE,TICK_SIZE\n"
+        "NSE,D,OPTIDX,NIFTY,2026-12-22,990473,25000,CE,65,5\n"
+        "NSE,D,OPTIDX,NIFTY,2026-12-22,990472,25000,PE,65,5\n"
+    )
+
+    @contextmanager
+    def stream(method: str, url: str, **kwargs: Any):
+        assert (
+            engine.ingest(replay_message(FIXTURES[0], 2, Clock.moment))
+            == MASTER_REFRESH_BLOCK
+        )
+        yield httpx.Response(200, text=candidate, request=httpx.Request(method, url))
+
+    async def reconcile(profile: str) -> dict[str, bool]:
+        assert profile == "native"
+        return {"shadow_flat": True, "native_flat": session.ledger_state(path).flat}
+
+    monkeypatch.setattr(master_download.httpx, "stream", stream)
+    monkeypatch.setattr(master_download, "session_state", reconcile)
+    try:
+        if outstanding:
+            with pytest.raises(RuntimeError, match="reconcile flat"):
+                master_download.refresh_while_flat(target)
+            assert target.read_text(encoding="utf-8") == "last verified master"
+        else:
+            master_download.refresh_while_flat(target)
+            assert target.read_text(encoding="utf-8") == candidate
+            assert (
+                engine.ingest(replay_message(FIXTURES[0], 3, Clock.moment))
+                == MASTER_RELOAD_BLOCK
+            )
+        assert not remote.orders
+        assert engine.ledger.one("SELECT count(*) FROM orders")[0] == int(
+            outstanding is not None
+        )
+    finally:
+        engine.ledger.db.close()
+        asyncio.run(broker.http.aclose())
 
 
 def test_flat_preflight_retries_and_stays_out_of_owned_recovery(
@@ -367,6 +448,119 @@ def test_verified_holiday_feed_retries_and_rejects_empty_year(
         assert trading_open(date(2027, 1, 26)) is None
     finally:
         get.undo()
+
+
+def test_calendar_revalidates_cached_year_and_bounds_failure_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(trading_calendar, "ROOT", tmp_path)
+    moment = datetime.combine(EXPIRY, time(8, 30), IST)
+    holidays = trading_calendar.HOLIDAYS[EXPIRY.year]
+    replies = iter((holidays, holidays | {EXPIRY}, None))
+    requests = []
+
+    def respond(url: str, **kwargs: Any) -> httpx.Response:
+        requests.append(kwargs["params"]["year"])
+        days = next(replies)
+        rows = [{"tradingDate": d.strftime("%d-%b-%Y")} for d in days or ()]
+        return httpx.Response(
+            200 if days else 503, json={"FO": rows}, request=httpx.Request("GET", url)
+        )
+
+    monkeypatch.setattr(trading_calendar.httpx, "get", respond)
+    assert trading_open(EXPIRY, now=moment) == time(9, 15)
+    trading_calendar.refresh_calendar(moment)
+    trading_calendar.refresh_calendar(moment + timedelta(minutes=5))
+    assert requests == [2026]
+    amended_at = moment + trading_calendar.CALENDAR_REFRESH_INTERVAL
+    trading_calendar.refresh_calendar(amended_at)
+    assert trading_open(EXPIRY, now=amended_at) is None
+    assert (
+        resolve_session(authorization(), master(), EXPIRY, now=amended_at).live.expiry
+        is None
+    )
+
+    failed_at = amended_at + trading_calendar.CALENDAR_REFRESH_INTERVAL
+    trading_calendar.refresh_calendar(failed_at)
+    assert requests == [2026, 2026, 2026]
+    assert trading_calendar.holidays_for(2026, now=failed_at) == holidays | {EXPIRY}
+    assert trading_calendar.load_calendar(2026).verified_at == amended_at
+    assert (
+        trading_calendar.holidays_for(
+            2026, now=amended_at + trading_calendar.CALENDAR_MAX_AGE
+        )
+        is None
+    )
+
+
+def test_amended_calendar_blocks_entries_in_an_already_loaded_collector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ares.execution.datetime", Clock)
+    monkeypatch.setattr(trading_calendar, "ROOT", tmp_path)
+    remote = DhanBook()
+    broker = Dhan("9901", "mock", 1000, httpx.MockTransport(remote))
+    engine = start(tmp_path / "native.sqlite3", broker, EXPIRY)
+    target = tmp_path / "instruments.csv"
+    target.write_text("verified master", encoding="utf-8")
+    engine.master_path = target
+    engine.master_stamp = file_stamp(target)
+    engine.control()
+    assert engine.mode == Mode.LIVE
+    cache = trading_calendar.calendar_path(EXPIRY.year)
+    cache.parent.mkdir()
+    days = trading_calendar.HOLIDAYS[EXPIRY.year] | {EXPIRY}
+    cache.write_text(
+        json.dumps(
+            {
+                "source": trading_calendar.NSE_HOLIDAY_URL,
+                "holidays": sorted(day.isoformat() for day in days),
+                "checked_at": Clock.moment.isoformat(),
+                "verified_at": Clock.moment.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    try:
+        assert engine.live_entry_block() == CALENDAR_BLOCK
+        assert (
+            engine.ingest(replay_message(FIXTURES[0], 1, Clock.moment))
+            == CALENDAR_BLOCK
+        )
+        assert engine.ledger.one("SELECT count(*) FROM orders")[0] == 0
+    finally:
+        engine.ledger.db.close()
+        asyncio.run(broker.http.aclose())
+
+
+def test_legacy_shadow_flatness_is_read_only_and_detects_uncertain_orders(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "old-shadow.sqlite3"
+    old = sqlite3.connect(path)
+    try:
+        old.executescript(SCHEMA)
+        old.commit()
+        before = path.read_bytes()
+        assert session.ledger_state(path).flat
+        assert path.read_bytes() == before
+        old.execute(
+            """INSERT INTO trades(id,source,message,strategy,bias,day,security,expiry,lot,
+               tick,mode,product,requested,buffer_ticks,fee,opened_at,state)
+               VALUES('native',1,1,'','BULLISH','2026-12-22','1','2026-12-22',65,
+               '.05','LIVE','INTRADAY',65,0,'0','2026-12-22T04:00:00+00:00','CLOSED')"""
+        )
+        old.execute(
+            """INSERT INTO orders(id,trade,side,quantity,status,created_at)
+               VALUES('uncertain','native','BUY',65,'UNCERTAIN','2026-12-22T04:00:00+00:00')"""
+        )
+        old.commit()
+        before = path.read_bytes()
+        state = session.ledger_state(path, live_only=True)
+        assert not state.flat and state.has_live_orders
+        assert path.read_bytes() == before
+    finally:
+        old.close()
 
 
 def test_flat_native_shutdown_ignores_only_simulated_exposure(

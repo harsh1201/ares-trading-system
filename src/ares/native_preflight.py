@@ -22,8 +22,9 @@ async def preflight(
         ROOT / "data/instruments.csv",
         default_nifty_lot_size=settings.default_nifty_lot_size,
     )
-    today = datetime.now(IST).date()
-    settings = resolve_session(settings, instruments, today)
+    now = datetime.now(IST)
+    today = now.date()
+    settings = resolve_session(settings, instruments, today, now=now)
     secrets = load_secrets(native=True)
     policy = settings.live
     blockers: list[str] = []
