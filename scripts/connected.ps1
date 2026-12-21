@@ -3,7 +3,10 @@ param(
     [ValidateSet('start', 'recover', 'monday-start', 'market-start', 'schedule', 'schedule-market', 'schedule-recovery', 'status', 'stop', 'dashboard-start', 'schedule-dashboard')]
     [string]$Action,
     [switch]$Native,
-    [switch]$SessionManaged
+    [switch]$SessionManaged,
+    [string]$SchedulerShell,
+    [ValidateSet('Interactive','S4U')]
+    [string]$SchedulerLogon = 'Interactive'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,6 +17,7 @@ $aresManifest = Join-Path $aresData 'connected-runtime.json'
 $aresStopped = Join-Path $aresData 'connected-stopped.lock'
 $aresSessionState = Join-Path $aresData 'connected-session.json'
 $aresReconciliation = Join-Path $aresData 'connected-reconciliation.json'
+$aresMasterProof = Join-Path $aresData 'connected-master.json'
 $aresPythonPath = (Join-Path $aresRoot 'src') + ';' + (Join-Path $aresRoot '.venv/Lib/site-packages')
 $aresTask = 'ARES Trading System - Connected SHADOW 2026-12-14'
 $aresMarketTask = 'ARES Trading System - Connected SHADOW Weekday Startup'
@@ -24,6 +28,7 @@ $aresShutdownTime = [TimeSpan]::FromMinutes(935)
 $env:PYTHONPATH = Join-Path $aresRoot 'src'
 $env:ARES_CONNECTED_SHADOW = '1'
 $env:ARES_NATIVE_LIVE_DASHBOARD = if ($Native) { '1' } else { '0' }
+$env:ARES_SESSION_MANAGED = if ($Native -and $SessionManaged) { '1' } else { '0' }
 $env:ARES_DASHBOARD_DEMO = '0'
 $env:STREAMLIT_BROWSER_GATHER_USAGE_STATS = 'false'
 [void][IO.Directory]::CreateDirectory($aresData)
@@ -133,6 +138,28 @@ function New-AresTaskAction([string]$Startup, [string]$Shell, [bool]$UseNative, 
     New-ScheduledTaskAction -Execute (Get-AresGuiPython) -Argument $arguments -WorkingDirectory $aresRoot
 }
 
+function Get-AresSchedulerShell {
+    $shell = if ($SchedulerShell) { (Resolve-Path -LiteralPath $SchedulerShell).ProviderPath }
+        else { (Get-Process -Id $PID).Path }
+    if ($shell -match '[\\/]codex-runtimes[\\/]' -or (Split-Path -Leaf $shell) -ne 'pwsh.exe') {
+        throw 'Register ARES with a durable PowerShell 7 executable.'
+    }
+    $shell
+}
+
+function Get-AresMasterStamp {
+    $master = Get-Item -LiteralPath (Join-Path $aresData 'instruments.csv') -ErrorAction SilentlyContinue
+    if ($master) { "$($master.Length)/$($master.LastWriteTimeUtc.Ticks)" }
+}
+
+function Test-AresMasterRefreshed([string]$Day) {
+    if (-not (Test-Path -LiteralPath $aresMasterProof)) { return $false }
+    try {
+        $proof = Get-Content -LiteralPath $aresMasterProof -Raw | ConvertFrom-Json -DateKind String
+        return ($proof.Date -eq $Day -and $proof.Stamp -and $proof.Stamp -eq (Get-AresMasterStamp))
+    } catch { return $false }
+}
+
 function Assert-NativeProfile {
     Invoke-AresTool (Get-AresGuiPython) @('-c', "from ares.config import load_secrets,load_settings; s=load_settings(native=True); c=load_secrets(native=True); raise SystemExit(0 if s.normal_live_authorized and s.native_live_account and s.native_live_account == c.dhan_id and c.dhan_token and c.control else 1)")
     if ($LASTEXITCODE) { throw 'Native ARES profile is not authorized or its account configuration is incomplete.' }
@@ -204,14 +231,14 @@ function Get-AresSessionState([string]$Profile, [string]$Phase, [DateTimeOffset]
 }
 
 if ($Action -eq 'schedule-dashboard') {
-    $shell = (Get-Process -Id $PID).Path
-    $taskAction = New-AresTaskAction 'dashboard-start' $shell $false $false
+    $shell = Get-AresSchedulerShell
+    $taskAction = New-AresTaskAction 'dashboard-start' $shell ([bool]$Native) $false
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $triggers = @(
         New-ScheduledTaskTrigger -AtLogOn -User $identity
         New-ScheduledTaskTrigger -Once -At ([DateTime]::Now.AddMinutes(1)) -RepetitionInterval ([TimeSpan]::FromMinutes(1))
     )
-    $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
+    $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType $SchedulerLogon -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::FromMinutes(2))
     Register-ScheduledTask -TaskName $aresDashboardTask -TaskPath '\' -Action $taskAction -Trigger $triggers -Principal $principal -Settings $settings -Description 'Keep only the ARES loopback dashboard available independently of the trading collector.' -Force | Out-Null
     Get-ScheduledTaskInfo -TaskPath '\' -TaskName $aresDashboardTask | Select-Object TaskName,NextRunTime
@@ -241,16 +268,21 @@ if ($Action -in 'schedule','schedule-market','schedule-recovery') {
         }
         $at = [DateTimeOffset]::new($next, $ist).LocalDateTime
     }
-    $shell = (Get-Process -Id $PID).Path
+    $shell = Get-AresSchedulerShell
     $startup = if ($recovery) { 'recover' } elseif ($weekdays) { 'market-start' } else { 'monday-start' }
     $taskAction = New-AresTaskAction $startup $shell ([bool]$Native) ($weekdays -or $recovery)
     $trigger = if ($recovery) {
         New-ScheduledTaskTrigger -Once -At $at -RepetitionInterval ([TimeSpan]::FromMinutes(1))
+    } elseif ($weekdays -and $Native) {
+        New-ScheduledTaskTrigger -Daily -At $at
     } elseif ($weekdays) {
         New-ScheduledTaskTrigger -Weekly -At $at -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday
     } else { New-ScheduledTaskTrigger -Once -At $at }
-    $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::FromMinutes(5))
+    $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType $SchedulerLogon -RunLevel Limited
+    $power = if ($Native) { @{AllowStartIfOnBatteries=$true;DontStopIfGoingOnBatteries=$true} }
+        else { @{} }
+    if ($Native -and $weekdays) { $power.WakeToRun = $true }
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::FromMinutes(5)) @power
     $registration = @{
         TaskName = if ($recovery) { $aresRecoveryTask } elseif ($weekdays) { $aresMarketTask } else { $aresTask }
         TaskPath = '\'
@@ -285,6 +317,9 @@ try {
         Get-Content -LiteralPath $aresManifest -Raw | ConvertFrom-Json -AsHashtable
     } else { @{} }
     $profile = if ($Native) { 'native' } else { 'shadow' }
+    $now = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromMinutes(330))
+    $today = $now.ToString('yyyy-MM-dd')
+    $inWindow = $false
     $currentProfile = if ($state.Profile) { $state.Profile } else { 'shadow' }
     if ($Action -eq 'dashboard-start') {
         Start-AresDashboard $state
@@ -296,9 +331,12 @@ try {
     if ($SessionManaged -and $Action -in 'recover','market-start') {
         # Manual stop always wins. The scheduled flat shutdown leaves no manual-stop marker.
         if (Test-Path -LiteralPath $aresStopped) { return }
-        $now = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromMinutes(330))
-        $weekday = $now.DayOfWeek -notin 'Saturday','Sunday'
-        $inWindow = $weekday -and
+        $tradingDay = $now.DayOfWeek -notin 'Saturday','Sunday'
+        if ($Native) {
+            $calendar = Invoke-AresTool (Get-AresGuiPython) @('-m','ares.trading_calendar')
+            $tradingDay = ($LASTEXITCODE -eq 0 -and ([string]$calendar).Trim() -eq 'open')
+        }
+        $inWindow = $tradingDay -and
             $now.TimeOfDay -ge [TimeSpan]::FromHours(8.5) -and
             $now.TimeOfDay -lt $aresShutdownTime
         $running = Get-AresProcess $state.Collector
@@ -314,7 +352,7 @@ try {
         if (-not $inWindow) {
             if (-not ($running -or $Native)) { return }
             if (-not $running -and (Test-AresClosedSessionFlat $profile $now)) { return }
-            if (-not $weekday -or $now.TimeOfDay -ge $aresShutdownTime) {
+            if (-not $tradingDay -or $now.TimeOfDay -ge $aresShutdownTime) {
                 if (Get-AresSessionState $profile 'shutdown' $now) {
                     Stop-AresCollector $state
                     'ARES collector stopped after confirming both ledgers flat.'
@@ -327,12 +365,23 @@ try {
             if (-not $Native -or $Action -ne 'recover') { return }
         }
     }
-    if ($Action -in 'monday-start','market-start') {
+    if ($Action -in 'monday-start','market-start' -or ($Native -and $inWindow -and $Action -eq 'recover')) {
         Push-Location $aresRoot
         try {
-            $masterLog = if ($Action -eq 'market-start') { 'market-master.log' } else { 'monday-master.log' }
-            Invoke-AresTool (Get-AresGuiPython) @("-m", "ares.master") *> (Join-Path $aresLog $masterLog)
-            if ($LASTEXITCODE) { Write-Warning 'Dhan master refresh failed; using the last verified file if available.' }
+            if (-not (Test-AresMasterRefreshed $today)) {
+                # Replacing the file reloads the collector. Defer that while it manages exposure.
+                if (-not $Native -or -not (Get-AresProcess $state.Collector) -or
+                    (Get-AresSessionState $profile 'master-refresh' $now)) {
+                    $masterLog = if ($Action -eq 'monday-start') { 'monday-master.log' } else { 'market-master.log' }
+                    Invoke-AresTool (Get-AresGuiPython) @('-m','ares.master') *> (Join-Path $aresLog $masterLog)
+                    if ($LASTEXITCODE) {
+                        Write-Warning 'Dhan master refresh failed; using the last verified file for recovery if available.'
+                    } else {
+                        @{ Date=$today; Stamp=(Get-AresMasterStamp) } | ConvertTo-Json |
+                            Set-Content -LiteralPath $aresMasterProof -Encoding utf8
+                    }
+                }
+            }
         }
         finally { Pop-Location }
     }

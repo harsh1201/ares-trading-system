@@ -19,12 +19,7 @@ MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master-detailed.csv"
 def validate(path: Path) -> Instruments:
     instruments = Instruments.load(path)
     today = datetime.now(IST).date()
-    options = {
-        contract.option
-        for contract in instruments.by_id.values()
-        if contract.expiry >= today
-    }
-    if options != {"CE", "PE"}:
+    if instruments.nearest_expiry(today, lambda _: True) is None:
         raise ValueError(
             "current NIFTY CE and PE contracts are required in the Dhan master"
         )

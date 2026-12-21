@@ -22,18 +22,23 @@ class LedgerState:
     binding: str = ""
 
 
-def ledger_state(path: Path) -> LedgerState:
+def ledger_state(path: Path, *, live_only: bool = False) -> LedgerState:
     with closing(connect_db(path, read_only=True)) as db:
         db.execute("BEGIN")
+        scope = "AND mode!='SHADOW'" if live_only else ""
         active = db.execute(
-            f"SELECT 1 FROM ownership WHERE remaining<>0 OR state IN {ACTIVE} LIMIT 1"
+            f"SELECT 1 FROM ownership WHERE (remaining<>0 OR state IN {ACTIVE}) {scope} LIMIT 1"
         ).fetchone()
         pending = db.execute(
-            f"SELECT 1 FROM orders WHERE status IN {PENDING} LIMIT 1"
+            f"""SELECT 1 FROM orders JOIN trades ON trades.id=orders.trade
+                WHERE (orders.status IN {PENDING} OR pending_quantity IS NOT NULL)
+                {scope} LIMIT 1"""
         ).fetchone()
         live = db.execute(
             """SELECT 1 FROM orders JOIN trades ON trades.id=orders.trade
-               WHERE trades.mode='LIVE' LIMIT 1"""
+               WHERE trades.mode!='SHADOW'
+               UNION ALL SELECT 1 FROM trades WHERE mode!='SHADOW'
+                   AND state IN ('ENTRY','OPEN','EXIT') LIMIT 1"""
         ).fetchone()
         linked = None
         if db.execute(
@@ -87,17 +92,23 @@ async def broker_flat(binding: str) -> bool:
 
 async def session_state(profile: str) -> dict[str, bool]:
     shadow_ok = native_ok = False
+    unattended = False
+    if profile == "native":
+        try:
+            unattended = load_settings(native=True).native_unattended
+        except (OSError, ValueError):
+            pass
     try:
         shadow = ledger_state(ROOT / "data/ares.sqlite3")
-        shadow_ok = shadow.flat and not shadow.has_live_orders
-    except (OSError, sqlite3.Error):
+        shadow_ok = not shadow.has_live_orders and (shadow.flat or unattended)
+    except (OSError, ValueError, sqlite3.Error):
         pass
     path = ROOT / "data/ares-native.sqlite3"
     try:
         if not path.exists() and profile == "shadow":
             native_ok = True
         else:
-            native = ledger_state(path)
+            native = ledger_state(path, live_only=unattended)
             native_ok = native.flat and (
                 (profile == "shadow" and not native.has_live_orders)
                 or await broker_flat(native.binding)

@@ -1,6 +1,7 @@
 """Startup-only Dhan detailed CSV index."""
 
 import csv
+from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -59,7 +60,11 @@ class Instruments:
                     row["UNDERLYING_SYMBOL"],
                 ) != ("NSE", "D", "OPTIDX", "NIFTY"):
                     continue
-                raw_expiry = row["SM_EXPIRY_DATE"].split()[0].split("T")[0]
+                if any(row[key] is None for key in required):
+                    raise ValueError("incomplete NIFTY contract metadata")
+                raw_expiry = (
+                    row["SM_EXPIRY_DATE"].strip().partition(" ")[0].split("T")[0]
+                )
                 raw_lot = row["LOT_SIZE"].strip()
                 lot = Decimal(raw_lot or str(default_nifty_lot_size or 0))
                 if not lot.is_finite() or lot != lot.to_integral_value() or lot <= 0:
@@ -88,3 +93,20 @@ class Instruments:
         if expiry is None or expiry < today or strike is None or option is None:
             return None
         return self.by_contract.get((expiry, strike, option))
+
+    def nearest_expiry(
+        self, today: date, is_session: Callable[[date], bool]
+    ) -> date | None:
+        """Keep expiry-day contracts eligible until the session cutoff."""
+        sides: dict[date, set[str]] = {}
+        for contract in self.by_id.values():
+            if contract.expiry >= today:
+                sides.setdefault(contract.expiry, set()).add(contract.option)
+        return min(
+            (
+                expiry
+                for expiry, options in sides.items()
+                if len(options) == 2 and is_session(expiry)
+            ),
+            default=None,
+        )

@@ -19,7 +19,8 @@ provider_format_confirmed = false
 # Put native [runtime] overrides and [live] into data/private/native.toml.
 # native_live_account = "<verified Dhan client ID>"
 # normal_live_verified = false  # Set only after actual broker lifecycle verification.
-# normal_live_validation_day = 2026-12-15  # Explicit authorization for this configured IST session only.
+# native_unattended = true  # Standing authorization. Omit all rollout dates and the pinned LIVE expiry.
+# normal_live_validation_day = 2026-12-15  # Legacy dated authorization only.
 # native_startup_live = false  # Explicit request. Account, protection and runtime gates still apply.
 # native_provider_max_age = 180  # Optional native LIVE policy. Telegram freshness remains max_age.
 # Native TALOS defaults. Broker verification is a separate LIVE release gate.

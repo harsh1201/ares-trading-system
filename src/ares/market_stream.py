@@ -25,6 +25,9 @@ DEPTH = Struct("<IIHHff")
 FULL_SIZE = 162
 FULL_DEPTH_OFFSET = 62
 BATCH = 100
+NIFTY_INDEX = 13
+TICKER = Struct("<BHBIfI")
+WARM_BOOK_LIMIT = 12
 
 
 class MarketSocket(Protocol):
@@ -64,6 +67,8 @@ async def subscription(
     code: int,
     keys: set[str],
     before_send: Callable[[list[str]], None] | None = None,
+    *,
+    segment: str = "NSE_FNO",
 ) -> None:
     identifiers = sorted(keys)
     for index in range(0, len(identifiers), BATCH):
@@ -73,7 +78,7 @@ async def subscription(
                 "RequestCode": code,
                 "InstrumentCount": len(chunk),
                 "InstrumentList": [
-                    {"ExchangeSegment": "NSE_FNO", "SecurityId": key} for key in chunk
+                    {"ExchangeSegment": segment, "SecurityId": key} for key in chunk
                 ],
             }
         )
@@ -96,11 +101,23 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
         settings.live if engine.normal_native and settings.live else settings.shadow
     )
     expiry = policy.expiry
-    warm = {
-        contract.security_id
+    dynamic = settings.native_unattended and expiry is not None
+    contracts = [
+        contract
         for contract in engine.instruments.by_id.values()
-        if contract.expiry == expiry and contract.strike in settings.warm_strikes
-    }
+        if expiry is not None and contract.expiry == expiry
+    ]
+    warm = (
+        set()
+        if dynamic
+        else {
+            contract.security_id
+            for contract in contracts
+            if contract.strike in settings.warm_strikes
+        }
+    )
+    if dynamic:
+        await subscription(socket, 15, {str(NIFTY_INDEX)}, segment="IDX_I")
 
     async def update_subscriptions() -> None:
         while True:
@@ -130,9 +147,35 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
             )
 
     async def read_quotes() -> None:
+        nonlocal warm
         while True:
             packet = await socket.recv()
             if isinstance(packet, bytes):
+                if dynamic and len(packet) == TICKER.size and packet[0] == 2:
+                    _, _, segment, security_id, ltp, stamp = TICKER.unpack(packet)
+                    age = datetime.now(UTC).timestamp() - stamp
+                    spot = Decimal(str(ltp))
+                    if (
+                        segment == 0
+                        and security_id == NIFTY_INDEX
+                        and -1 <= age <= settings.market_trade_age
+                        and spot.is_finite()
+                        and spot > 0
+                    ):
+                        nearby = sorted(
+                            contracts,
+                            key=lambda c: (abs(c.strike - spot), c.strike, c.option),
+                        )
+                        wanted = {
+                            c.security_id
+                            for c in nearby[
+                                : min(settings.quote_batch, WARM_BOOK_LIMIT)
+                            ]
+                        }
+                        if wanted != warm:
+                            warm = wanted
+                            engine.subscriptions_changed.set()
+                    continue
                 decoded = full_book(
                     packet, engine.settings.market_trade_age, datetime.now(UTC)
                 )

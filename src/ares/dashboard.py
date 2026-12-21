@@ -541,7 +541,7 @@ def config_rows(
     timing = "—"
     if policy and policy.independent_exit and policy.entry_cutoff and policy.square_off:
         exit_policy = (
-            "T1 booking · breakeven · T2 promotes T1 floor · option ATR"
+            "T1 booking · 50% runner profit lock · T2 promotes T1 floor · option ATR"
             if mode == "LIVE"
             else "Full exit at option T1 or SL"
         )
@@ -1248,9 +1248,9 @@ def live_readiness(
 ) -> str:
     if settings is None or settings.live is None:
         return "MOM LIVE configuration unavailable."
-    if (
-        not settings.normal_live_authorized
-        or settings.live.session_day != now.astimezone(IST).date()
+    if not settings.normal_live_authorized or (
+        not settings.native_unattended
+        and settings.live.session_day != now.astimezone(IST).date()
     ):
         return "No authorization for today's session."
     if not online or status.get("native_live_enabled") != "yes":

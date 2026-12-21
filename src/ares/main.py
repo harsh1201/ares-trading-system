@@ -5,11 +5,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
+import sqlite3
 import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from decimal import InvalidOperation
 from pathlib import Path
 from time import perf_counter_ns
@@ -23,9 +25,14 @@ from ares.ledger import ACTIVE, Ledger, connect_db, utc
 from ares.market_data import Quotes
 from ares.market_stream import market_stream
 from ares.models import IST, Mode, elapsed_ms
+from ares.native_preflight import preflight
 from ares.replay import benchmark, demo_engine, replay_demo, seed_quote
 from ares.runtime_log import configure, lifecycle, runtime_identity
+from ares.session import ledger_state
 from ares.super_orders import SuperOrderAdapter
+from ares.trading_calendar import resolve_session
+
+WINDOWS_EPOCH_TICKS = 621355968000000000
 
 
 @contextmanager
@@ -118,6 +125,65 @@ async def native_order_access(engine: Engine, broker: Dhan) -> None:
                 "native_order_access", "Dhan confirmed order access and source IP"
             )
         await asyncio.sleep(60 if engine.native_order_access else 10)
+
+
+def scheduled_master_ready(day: date, loaded_stamp: tuple[int, int] | None) -> bool:
+    if os.environ.get("ARES_SESSION_MANAGED") != "1":
+        return True
+    try:
+        proof = json.loads((ROOT / "data/connected-master.json").read_text("utf-8"))
+        stat = (ROOT / "data/instruments.csv").stat()
+        stamp = f"{stat.st_size}/{stat.st_mtime_ns // 100 + WINDOWS_EPOCH_TICKS}"
+        return (
+            loaded_stamp == (stat.st_size, stat.st_mtime_ns)
+            and proof["Date"] == day.isoformat()
+            and proof["Stamp"] == stamp
+        )
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+async def verify_new_live_session(
+    engine: Engine, master_stamp: tuple[int, int] | None = None
+) -> None:
+    """Authorize new entries only after the flat-session preflight."""
+    policy = engine.settings.live
+    assert policy is not None
+    day = policy.session_day
+    end = policy.session_end
+    if day is None or end is None:
+        return
+    now = datetime.now(IST)
+    while day == now.date() and now.time() < end:
+        if not scheduled_master_ready(day, master_stamp):
+            engine.ledger.status("session_preflight", "awaiting verified daily master")
+        elif engine.native_order_access and engine.account_fresh():
+            try:
+                if not ledger_state(
+                    ROOT / "data/ares-native.sqlite3", live_only=True
+                ).flat:
+                    engine.ledger.status(
+                        "session_preflight", "awaiting flat owned scope"
+                    )
+                else:
+                    blockers = await preflight(engine.settings, engine.instruments)
+                    engine.ledger.status(
+                        "session_preflight",
+                        " / ".join(blockers) if blockers else "verified",
+                    )
+                    if not blockers:
+                        engine.session_preflight_ready = True
+                        return
+            except (
+                OSError,
+                ValueError,
+                BrokerError,
+                InvalidOperation,
+                sqlite3.Error,
+            ) as exc:
+                engine.ledger.status("session_preflight", type(exc).__name__)
+        await asyncio.sleep(10)
+        now = datetime.now(IST)
 
 
 async def controls(engine: Engine, demo: bool, connected: bool = False) -> None:
@@ -315,6 +381,7 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
     native: SuperOrderAdapter | None = None
     capture_reason = ""
     master_status = ""
+    master_stamp = None
     if demo:
         engine = demo_engine(path)
         engine.secret = secrets.control
@@ -350,6 +417,8 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
         if not master.is_file() and not connected:
             raise ValueError("data/instruments.csv is missing; see the README")
         try:
+            stat = master.stat()
+            master_stamp = (stat.st_size, stat.st_mtime_ns)
             instruments = Instruments.load(
                 master,
                 default_nifty_lot_size=settings.default_nifty_lot_size
@@ -362,6 +431,8 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                 raise
             instruments = Instruments([])
             master_status = f"unavailable ({type(exc).__name__})"
+        if native_live:
+            settings = resolve_session(settings, instruments, datetime.now(IST).date())
         if native_live:
             broker = Dhan(
                 secrets.dhan_id,
@@ -448,6 +519,8 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                 db.status(f"runtime_{label}", str(value))
             day = datetime.now(IST).date().isoformat()
             db.status("runtime_session", day)
+            if engine.settings.native_unattended:
+                db.status("session_preflight", "pending")
             lifecycle(
                 "runtime_started",
                 session=day,
@@ -512,6 +585,8 @@ async def run(demo: bool, connected: bool = False, native_live: bool = False) ->
                 group.create_task(reconcile(engine))
                 if native:
                     group.create_task(native_order_access(engine, broker))
+                    if engine.settings.native_unattended:
+                        group.create_task(verify_new_live_session(engine, master_stamp))
                 group.create_task(
                     broker.order_updates(
                         engine.observe_order_alert,
@@ -545,10 +620,15 @@ async def connected_runtime(native_live: bool = False) -> None:
     if native_live:
         paths += (PRIVATE / ".env.native", PRIVATE / "native.toml")
 
-    def fingerprint() -> tuple[int | None, ...]:
-        return tuple(
-            path.stat().st_mtime_ns if path.is_file() else None for path in paths
-        )
+    def fingerprint() -> tuple[tuple[int, int] | None, ...]:
+        stamps: list[tuple[int, int] | None] = []
+        for path in paths:
+            try:
+                stat = path.stat()
+                stamps.append((stat.st_size, stat.st_mtime_ns))
+            except FileNotFoundError:
+                stamps.append(None)
+        return tuple(stamps)
 
     while True:
         initial = fingerprint()

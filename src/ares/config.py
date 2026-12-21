@@ -84,8 +84,7 @@ class Policy:
         ):
             raise ValueError("invalid execution policy")
         if self.confirmed and (
-            self.session_day is None
-            or self.session_start is None
+            self.session_start is None
             or self.session_end is None
             or self.session_start.tzinfo is not None
             or self.session_end.tzinfo is not None
@@ -93,7 +92,7 @@ class Policy:
             or not (self.dedicated_account or self.exclusive_intraday)
         ):
             raise ValueError(
-                "confirmed LIVE needs a dated IST session and an exclusive account or INTRADAY scope"
+                "confirmed LIVE needs IST session hours and an exclusive account or INTRADAY scope"
             )
 
     def in_session(self, now: datetime) -> bool:
@@ -131,6 +130,7 @@ class Settings:
     normal_live_validation_day: date | None = None
     native_startup_live: bool = False
     native_auto_resume_day: date | None = None
+    native_unattended: bool = False
     native_provider_max_age: int | None = None
     sl_limit_gap_pts: Decimal = Decimal("2.00")
     one_lot_hold_t1: bool = False
@@ -159,6 +159,7 @@ class Settings:
                     self.one_lot_hold_t1,
                     self.dynamic_sizing_enabled,
                     self.talos_broker_verified,
+                    self.native_unattended,
                 )
             )
             or any(
@@ -225,13 +226,30 @@ class Settings:
                 and self.shadow.independent_exit
                 and self.live.confirmed
                 and (self.live.dedicated_account or self.live.exclusive_intraday)
-                and self.live.expiry is not None
+                and (self.live.expiry is not None or self.native_unattended)
                 and self.shadow.entry_buffer_inr is not None
             )
         ):
             raise ValueError(
                 "managed LIVE requires a scoped native Dhan account and a dated policy"
             )
+        if self.native_unattended:
+            if not (
+                self.normal_live_verified
+                and self.native_startup_live
+                and self.live
+                and self.live.exclusive_intraday
+                and self.live.lots == self.fixed_lots
+                and not self.dynamic_sizing_enabled
+                and not self.one_lot_hold_t1
+                and self.normal_live_validation_day is None
+                and self.native_auto_resume_day is None
+            ):
+                raise ValueError(
+                    "unattended LIVE requires persistent approval and exclusive fixed-lot INTRADAY"
+                )
+        elif self.live and self.live.confirmed and self.live.session_day is None:
+            raise ValueError("confirmed LIVE requires a dated policy unless unattended")
         if (
             self.native_live_verified
             or self.normal_live_verified
@@ -371,6 +389,13 @@ def load_settings(*, native: bool = False) -> Settings:
             sources[chat] = source["parser"]
             trusted_senders[chat] = frozenset(source.get("trusted_senders", []))
         runtime = dict(raw.get("runtime", {}))
+        if runtime.get("native_unattended") is True and (
+            not native
+            or any(key in raw.get("live", {}) for key in ("session_day", "expiry"))
+        ):
+            raise ValueError(
+                "unattended native expiry and session date are resolved at startup"
+            )
         for key in (
             "sl_limit_gap_pts",
             "risk_per_trade_pct",

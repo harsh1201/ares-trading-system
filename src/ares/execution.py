@@ -98,6 +98,7 @@ class Engine:
         self.native_cycle = asyncio.Lock()
         self.native_order_access = False
         self.startup_live_pending = False
+        self.session_preflight_ready = not settings.native_unattended
         self.native_expiry_available = bool(
             native
             and settings.live
@@ -921,16 +922,19 @@ class Engine:
                 return "existing LIVE order or protection must be reconciled"
             if not self.market_connected:
                 return "market stream unavailable"
-            if (
-                self.startup_live_pending
-                and self.settings.native_auto_resume_day == now.astimezone(IST).date()
+            if not self.session_preflight_ready:
+                return "waiting for verified new-session preflight"
+            if self.startup_live_pending and (
+                self.settings.native_unattended
+                or self.settings.native_auto_resume_day == now.astimezone(IST).date()
             ):
                 authorized_lots = policy.lots
+                effective_lots = lot_override(
+                    self.ledger.setting("lots_override_LIVE"), authorized_lots
+                )
                 if (
-                    lot_override(
-                        self.ledger.setting("lots_override_LIVE"), authorized_lots
-                    )
-                    != authorized_lots
+                    not self.settings.native_unattended
+                    and effective_lots != authorized_lots
                 ):
                     return "automatic LIVE startup lot override differs from authorized fixed lots"
                 if not any(
@@ -938,7 +942,7 @@ class Engine:
                     and contract.expiry == policy.expiry
                     and (quote := self.quotes.get(key)) is not None
                     and quote.ltp is not None
-                    and authorized_lots * contract.lot
+                    and effective_lots * contract.lot
                     <= min(quote.bid_qty, quote.ask_qty, MAX_ORDER_UNITS)
                     for key in self.quotes.values
                 ):
@@ -982,7 +986,15 @@ class Engine:
         today = self.current_time().astimezone(IST).date()
         scheduled_day = (
             today.isoformat()
-            if self.normal_native and self.settings.native_auto_resume_day == today
+            if self.normal_native
+            and (
+                self.settings.native_auto_resume_day == today
+                or (
+                    self.settings.native_unattended
+                    and self.settings.live
+                    and self.settings.live.session_day == today
+                )
+            )
             else ""
         )
         for row in db.all(
@@ -1068,7 +1080,10 @@ class Engine:
         )
         if (
             self.startup_live_pending
-            and (not self.paused or scheduled_resume)
+            and (
+                not self.paused
+                or (scheduled_resume and not self.settings.native_unattended)
+            )
             and self.live_ready()
         ):
             with db.db:

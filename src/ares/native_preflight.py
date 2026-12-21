@@ -3,16 +3,27 @@
 import asyncio
 import hashlib
 import sqlite3
+from datetime import datetime
 
 from ares.broker import BrokerError, Dhan
-from ares.config import ROOT, load_secrets, load_settings
+from ares.config import ROOT, Settings, load_secrets, load_settings
 from ares.instruments import Instruments
+from ares.models import IST
 from ares.session import ledger_state
 from ares.super_orders import SuperOrderAdapter
+from ares.trading_calendar import resolve_session
 
 
-async def preflight() -> list[str]:
-    settings = load_settings(native=True)
+async def preflight(
+    settings: Settings | None = None, instruments: Instruments | None = None
+) -> list[str]:
+    settings = settings or load_settings(native=True)
+    instruments = instruments or Instruments.load(
+        ROOT / "data/instruments.csv",
+        default_nifty_lot_size=settings.default_nifty_lot_size,
+    )
+    today = datetime.now(IST).date()
+    settings = resolve_session(settings, instruments, today)
     secrets = load_secrets(native=True)
     policy = settings.live
     blockers: list[str] = []
@@ -37,21 +48,22 @@ async def preflight() -> list[str]:
     if (
         not policy
         or not policy.expiry
-        or not any(
-            row.expiry == policy.expiry
-            for row in Instruments.load(
-                ROOT / "data/instruments.csv",
-                default_nifty_lot_size=settings.default_nifty_lot_size,
-            ).by_id.values()
-        )
+        or policy.expiry < today
+        or not any(row.expiry == policy.expiry for row in instruments.by_id.values())
     ):
         blockers.append(
             "The configured LIVE expiry is unavailable in the instrument master."
         )
-    native = ledger_state(ROOT / "data/ares-native.sqlite3")
+    native = ledger_state(
+        ROOT / "data/ares-native.sqlite3", live_only=settings.native_unattended
+    )
     shadow = ledger_state(ROOT / "data/ares.sqlite3")
     expected = hashlib.sha256(settings.native_live_account.encode()).hexdigest()
-    if not native.flat or not shadow.flat or shadow.has_live_orders:
+    if (
+        not native.flat
+        or shadow.has_live_orders
+        or (not shadow.flat and not settings.native_unattended)
+    ):
         blockers.append("ARES has outstanding exposure, orders or ownership evidence.")
     if native.binding != expected or shadow.binding == expected:
         blockers.append("The native ledger is not isolated to its configured account.")
