@@ -43,6 +43,11 @@ from ares.talos import (
 )
 
 D = Decimal
+RUNNER_LOCK_CASES = {
+    "runner-lock-restart",
+    "runner-lock-crossed",
+    "runner-lock-crossed-before-send",
+}
 
 
 class DhanBook:
@@ -53,7 +58,7 @@ class DhanBook:
         self.scenario = scenario
         self.external_reduction = 0
         self.reject_read = False
-        self.reject_breakeven = True
+        self.reject_profit_lock = True
 
     @property
     def net(self) -> int:
@@ -141,6 +146,9 @@ class DhanBook:
                 if body["transactionType"] == "BUY":
                     if self.scenario in {"partial-entry", "partial-entry-working"}:
                         self.fill(oid, 65, body["price"])
+                    elif self.scenario in RUNNER_LOCK_CASES:
+                        self.fill(oid, 65, 95.25)
+                        self.fill(oid, 130, 95.40)
                     elif self.scenario not in {"entry-chase", "uncertain-entry"}:
                         self.fill(oid, body["quantity"], body["price"])
                 else:
@@ -187,9 +195,12 @@ class DhanBook:
                     400, json={"errorCode": "DH-FIXTURE", "errorMessage": "stop filled"}
                 )
             if (
-                self.scenario in {"be-retry", "be-to-floor", "be-to-atr"}
-                and self.reject_breakeven
-                and body["triggerPrice"] == self.orders["1"]["price"]
+                self.scenario in {"lock-retry", "lock-to-floor", "lock-to-atr"}
+                and self.reject_profit_lock
+                and D(str(body["triggerPrice"]))
+                == round_tick(
+                    (D(str(self.orders["1"]["price"])) + D("119.60")) / 2, D(".05")
+                )
                 and body["quantity"] == row["quantity"]
             ):
                 return httpx.Response(
@@ -426,9 +437,9 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "reject-preshrink",
         "after-close",
         "open-stop",
-        "be-retry",
-        "be-to-floor",
-        "be-to-atr",
+        "lock-retry",
+        "lock-to-floor",
+        "lock-to-atr",
         "closed-retry",
         "telegram-time-only",
         "flat-reconciliation",
@@ -440,6 +451,7 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "phase2-adaptive-stop",
         "phase2-stop-fill-during-verification",
         "scheduled-three-lots",
+        *sorted(RUNNER_LOCK_CASES),
     ],
 )
 def test_native_talos_lifecycle(
@@ -695,9 +707,12 @@ def test_native_talos_lifecycle(
 
             quote()
             await engine.reconcile_once()
-            assert (
-                engine.ingest(replay_message(FIXTURES[0], 1, now)) == "entry prepared"
-            )
+            entry_text = FIXTURES[0]
+            if broker_case in RUNNER_LOCK_CASES:
+                entry_text = entry_text.replace("119.60", "111.90")
+            if broker_case == "filled-stop-reported-as-limit":
+                entry_text = entry_text.replace("LAB-472", "3315")
+            assert engine.ingest(replay_message(entry_text, 1, now)) == "entry prepared"
             await pump(1)
             assert remote.orders["1"]["transactionType"] == "BUY"
             if broker_case == "uncertain-entry":
@@ -1173,6 +1188,20 @@ def test_native_talos_lifecycle(
                 assert owned["exit_trigger"] == "option SL"
                 assert ledger.setting("reconciliation") == "verified"
                 assert [m[0] for m in remote.mutations] == ["POST", "POST"]
+                before = remote.mutations.copy()
+                closed = replay_message(
+                    FIXTURES[-1].replace("LAB-472", "3315"),
+                    2,
+                    now + timedelta(milliseconds=1525),
+                    observed=now,
+                )
+                assert engine.ingest(closed) == "update has no unique active trade"
+                assert engine.ingest(closed) == "duplicate revision"
+                await pump(2)
+                assert remote.mutations == before
+                assert not ledger.one(
+                    "SELECT 1 FROM orders WHERE side='SELL' AND trigger_price IS NULL"
+                )
                 return
             if broker_case == "external-stop":
                 remote.orders["2"]["orderStatus"] = "CANCELLED"
@@ -1188,26 +1217,82 @@ def test_native_talos_lifecycle(
             t1 = "#LAB-472 TRADE UPDATE\nAction: Target 1 Reached!\nTrigger Source: Spot Index Touch\nStatus: T1_HIT"
             message = replace(replay_message(t1, 2, sent), observed_at=now)
             assert engine.ingest(message) == "provider update recorded"
-            await pump(4, bid="100.00")
-            if broker_case in {"be-retry", "be-to-floor", "be-to-atr"}:
+            if broker_case in RUNNER_LOCK_CASES:
+                assert ledger.trade(row["id"])["avg_buy"] == pytest.approx(95.35)
+                before = D(str(remote.orders["2"]["triggerPrice"]))
+                if broker_case == "runner-lock-crossed-before-send":
+                    modify = adapter.modify_stop_loss
+
+                    async def cross_before_send(
+                        order_id, quantity, price, trigger, fence
+                    ):
+                        if trigger == D("103.65"):
+                            quote("103.65")
+                        return await modify(order_id, quantity, price, trigger, fence)
+
+                    monkeypatch.setattr(adapter, "modify_stop_loss", cross_before_send)
+                bid = "103.65" if broker_case == "runner-lock-crossed" else "110.00"
+                await pump(2, bid=bid)
+                assert remote.orders["3"]["filledQty"] == 130
+                assert remote.orders["2"]["quantity"] == 65
+                assert D(str(remote.orders["2"]["triggerPrice"])) == before
+                if broker_case == "runner-lock-restart":
+                    ledger.db.close()
+                    ledger = Ledger(tmp_path / "talos.sqlite3")
+                    engine = Engine(
+                        settings,
+                        ledger,
+                        base.instruments,
+                        Quotes(3, 8),
+                        adapter,
+                        "secret",
+                        native=SuperOrderAdapter(
+                            adapter, approved_account="9901", intraday_only=True
+                        ),
+                        normal_native=True,
+                    )
+                    engine.recover()
+                    engine.native_order_access = engine.telegram_ready = True
+                    engine.market_state(True)
+                    await pump(5, bid=bid)
+                    assert remote.net == 65 and len(remote.orders) == 3
+                    assert remote.orders["2"]["triggerPrice"] == 103.65
+                    assert remote.orders["2"]["price"] == 101.65
+                    assert engine.ingest(message) == "duplicate revision"
+                else:
+                    await pump(6, bid=bid)
+                    assert remote.net == 0
+                    assert (
+                        ledger.trade(row["id"])["exit_trigger"] == "runner profit lock"
+                    )
+                    assert [
+                        (method, path) for method, path, _ in remote.mutations[4:]
+                    ] == [
+                        ("DELETE", "orders/2"),
+                        ("POST", "orders"),
+                    ]
+                    assert remote.orders["4"]["filledQty"] == 65
+                return
+            await pump(4, bid="115.00")
+            if broker_case in {"lock-retry", "lock-to-floor", "lock-to-atr"}:
                 state = ledger.trade(row["id"])
                 assert state["t1_handled"] and state["note"] == "SL_RATCHET_REJECTED"
                 assert remote.orders["2"]["triggerPrice"] < remote.orders["1"]["price"]
-                if broker_case == "be-retry":
-                    remote.reject_breakeven = False
-                    await pump(3, bid="105.00")
+                if broker_case == "lock-retry":
+                    remote.reject_profit_lock = False
+                    await pump(3, bid="115.00")
                     assert (
                         remote.orders["2"]["triggerPrice"] < remote.orders["1"]["price"]
                     )
-                    await pump(1, 5, bid="105.00")
-                    assert (
-                        remote.orders["2"]["triggerPrice"]
-                        == remote.orders["1"]["price"]
+                    await pump(1, 5, bid="115.00")
+                    assert D(str(remote.orders["2"]["triggerPrice"])) == round_tick(
+                        (D(str(remote.orders["1"]["price"])) + D(row["option_t1"])) / 2,
+                        D(".05"),
                     )
                     return
                 now += timedelta(seconds=1)
                 t2_text = "#LAB-472 TRADE UPDATE\nAction: Target 2 Reached!\nStatus: T2_REACHED"
-                if broker_case == "be-to-atr":
+                if broker_case == "lock-to-atr":
                     t2_text += "\nOption SL: ₹ 130.00 (ATR Trailing retained)"
                 assert (
                     engine.ingest(replay_message(t2_text, 3, now))
@@ -1215,7 +1300,7 @@ def test_native_talos_lifecycle(
                 )
                 await pump(3, bid="140.00")
                 expected = (
-                    130 if broker_case == "be-to-atr" else float(row["option_t1"])
+                    130 if broker_case == "lock-to-atr" else float(row["option_t1"])
                 )
                 assert remote.orders["2"]["triggerPrice"] == expected
                 assert remote.net == 65
@@ -1287,7 +1372,10 @@ def test_native_talos_lifecycle(
                 ]
             if scheduled:
                 assert remote.orders["1"]["quantity"] == 195
-                assert remote.orders["2"]["triggerPrice"] == remote.orders["1"]["price"]
+                assert D(str(remote.orders["2"]["triggerPrice"])) == round_tick(
+                    (D(str(remote.orders["1"]["price"])) + D(row["option_t1"])) / 2,
+                    D(".05"),
+                )
             now += timedelta(seconds=1)
             t2 = "#LAB-472 TRADE UPDATE\nAction: Target 2 Reached!\nStatus: T2_REACHED"
             if broker_case == "atr-rejected":

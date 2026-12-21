@@ -77,8 +77,9 @@ def test_history_gap_accounts_for_fresh_and_stale_entries(
         engine.ledger.db.close()
 
 
+@pytest.mark.parametrize("within_future_tolerance", [False, True])
 def test_recovered_authenticated_close_survives_prior_audit_and_pause(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, within_future_tolerance: bool
 ) -> None:
     monkeypatch.setattr("ares.execution.datetime", Clock)
     engine = make_engine(tmp_path / "closure.sqlite3")
@@ -111,7 +112,7 @@ def test_recovered_authenticated_close_survives_prior_audit_and_pause(
         future = replay_message(
             FIXTURES[-1],
             8,
-            observed + timedelta(seconds=2),
+            observed + timedelta(seconds=5, milliseconds=1),
             observed=observed,
             historical=True,
         )
@@ -120,7 +121,11 @@ def test_recovered_authenticated_close_survives_prior_audit_and_pause(
             == "stale mutation update; operator review"
         )
         close = replay_message(
-            FIXTURES[-1], 10, sent, observed=observed, historical=True
+            FIXTURES[-1],
+            10,
+            observed + timedelta(seconds=5) if within_future_tolerance else sent,
+            observed=observed,
+            historical=True,
         )
         assert engine.ingest(
             replace(close, message_id=9, recovered=True, sender=97)
@@ -131,6 +136,55 @@ def test_recovered_authenticated_close_survives_prior_audit_and_pause(
         assert engine.ingest(recovered) == "duplicate revision"
         await engine.dispatch_once()
         assert engine.ledger.trade(TRADE)["remaining"] == 0
+
+    try:
+        asyncio.run(run())
+    finally:
+        engine.ledger.db.close()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        FIXTURES[1],
+        FIXTURES[2],
+        "#LAB-472 TRADE UPDATE\nAction: Target 2 Reached!\nStatus: T2_REACHED",
+        "#LAB-472 TRADE UPDATE\nAction: Stop Loss Updated.\n"
+        "New SL: 25050\nStatus: SL_UPDATED",
+        FIXTURES[-1],
+    ],
+    ids=["t1", "atr", "t2", "spot-sl", "closed"],
+)
+def test_mutations_obey_shared_future_tolerance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    monkeypatch.setattr("ares.execution.datetime", Clock)
+    engine = make_engine(tmp_path / "update.sqlite3")
+    engine.market_state(True)
+    book(engine, "95.95", "96.10")
+
+    async def run() -> None:
+        assert engine.ingest(replay_message(FIXTURES[0], 1, NOW)) == "entry prepared"
+        await engine.dispatch_once()
+        assert engine.ledger.trade(TRADE)["remaining"] > 0
+        observed = NOW + timedelta(seconds=1)
+        invalid = replay_message(
+            text, 2, observed + timedelta(seconds=5, milliseconds=1), observed=observed
+        )
+        assert engine.ingest(invalid) == "stale mutation update; operator review"
+        assert not engine.ledger.trade(TRADE)["close_all"]
+        valid = replay_message(
+            text, 3, observed + timedelta(seconds=5), observed=observed
+        )
+        if text == FIXTURES[-1]:
+            assert engine.ingest(valid) == "full exit requested"
+            assert (
+                engine.ingest(replace(valid, revision="edited"))
+                == "mutation already applied for message"
+            )
+        else:
+            assert engine.ingest(valid) == "provider update recorded"
+        assert engine.ingest(valid) == "duplicate revision"
 
     try:
         asyncio.run(run())

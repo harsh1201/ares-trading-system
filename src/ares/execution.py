@@ -549,7 +549,7 @@ class Engine:
         age = (msg.observed_at - msg.sent_at).total_seconds()
         if (
             event.kind in MUTATIONS or event.status in {"T1_HIT", "T2_HIT"}
-        ) and age < -1:
+        ) and age < -TELEGRAM_FUTURE_SKEW_SECONDS:
             return "stale mutation update; operator review", rows[0]["id"] if len(
                 rows
             ) == 1 else None

@@ -576,6 +576,7 @@ class TalosExecution:
         *,
         tranche: bool = False,
         pricing_quote: Quote | None = None,
+        profit_lock: Decimal | None = None,
     ) -> None:
         def before() -> bool:
             current = self.db.trade(row["id"])
@@ -595,6 +596,10 @@ class TalosExecution:
                     trigger is None
                     and (quote is None or (tranche and current["close_all"]))
                 )
+            ):
+                return False
+            if profit_lock is not None and not self.profit_lock_ready(
+                current, profit_lock
             ):
                 return False
             with self.db.db:
@@ -783,7 +788,13 @@ class TalosExecution:
                 )
 
     async def amend(
-        self, row: sqlite3.Row, stop: sqlite3.Row, desired: int, trigger: Decimal
+        self,
+        row: sqlite3.Row,
+        stop: sqlite3.Row,
+        desired: int,
+        trigger: Decimal,
+        *,
+        profit_lock: Decimal | None = None,
     ) -> None:
         key = row["id"]
         tick = Decimal(row["tick"])
@@ -821,6 +832,10 @@ class TalosExecution:
                 self.engine.reconcile_wakeup.set()
                 return False
             if not self.allowed(current):
+                return False
+            if profit_lock is not None and not self.profit_lock_ready(
+                current, profit_lock
+            ):
                 return False
             with self.db.db:
                 self.db.write(
@@ -987,7 +1002,8 @@ class TalosExecution:
         self.engine.wakeup.set()
         return "manual SL queued"
 
-    def breakeven(self, key: str, tick: Decimal) -> Decimal:
+    def runner_floor(self, row: sqlite3.Row, tick: Decimal) -> tuple[Decimal, bool]:
+        key = row["id"]
         fills = self.db.all(
             "SELECT f.quantity,f.price FROM fills f JOIN orders o ON o.id=f.order_id WHERE o.trade=? AND o.side='BUY'",
             (key,),
@@ -995,7 +1011,34 @@ class TalosExecution:
         cost = sum(
             (Decimal(fill["price"]) * fill["quantity"] for fill in fills), Decimal(0)
         )
-        return round_tick(cost / sum(fill["quantity"] for fill in fills), tick)
+        entry = cost / sum(fill["quantity"] for fill in fills)
+        # The first dispatch reserves the full tranche. Retries only sell its remainder.
+        tranche = self.db.one(
+            """SELECT coalesce(sum(f.quantity),0) >= (
+                   SELECT quantity FROM orders
+                   WHERE trade=? AND t1_tranche=1 AND sent_at IS NOT NULL
+                   ORDER BY rowid LIMIT 1
+               ) AS complete
+               FROM fills f JOIN orders o ON o.id=f.order_id
+               WHERE o.trade=? AND o.t1_tranche=1""",
+            (key, key),
+        )
+        if tranche and tranche["complete"]:
+            return round_tick((entry + Decimal(row["option_t1"])) / 2, tick), True
+        return round_tick(entry, tick), False
+
+    def profit_lock_ready(self, row: sqlite3.Row, floor: Decimal) -> bool:
+        if row["close_all"]:
+            return False
+        quote = self.engine.quotes.get(row["security"])
+        if quote is None or quote.ltp is None:
+            return False
+        if min(quote.bid, quote.ltp) > floor:
+            return True
+        with self.db.db:
+            self.engine.request_close(row["id"], "runner profit lock")
+        self.engine.reconcile_wakeup.set()
+        return False
 
     async def position_matches(
         self, row: sqlite3.Row, scope: ExitScope | None = None
@@ -1110,10 +1153,19 @@ class TalosExecution:
                 self.note(key, "EXIT_CHASE_EXHAUSTED")
 
         desired = current
+        profit_lock = None
         hold = bool(row["hold_t1"] and lots == 1)
         runner = not buy_open and (row["t1_handled"] or hold)
         if milestone and runner:
-            desired = max(desired, self.breakeven(key, tick))
+            floor, locked = self.runner_floor(row, tick)
+            if locked and (floor > current or (stop is None and floor == current)):
+                if quote is None or quote.ltp is None:
+                    floor = current
+                elif not self.profit_lock_ready(row, floor):
+                    return
+                else:
+                    profit_lock = floor
+            desired = max(desired, floor)
         if milestone >= 2 and runner:
             desired = max(desired, round_tick(Decimal(row["option_t1"]), tick))
         atr = round_tick(Decimal(row["locked_option_sl"] or 0), tick)
@@ -1132,7 +1184,7 @@ class TalosExecution:
                 return
             if buy_open:
                 desired = current
-            await self.arm(row, remaining, desired, tick)
+            await self.arm(row, remaining, desired, tick, profit_lock=profit_lock)
         elif covered != remaining or desired > current:
             if (
                 row["note"] == "SL_QUANTITY_SYNC_REJECTED"
@@ -1141,14 +1193,20 @@ class TalosExecution:
             ):
                 await self.cancel(row, stop, "SL_CANCEL_FAILED_EXIT_ABORTED")
             else:
-                await self.amend(row, stop, remaining, desired)
+                await self.amend(row, stop, remaining, desired, profit_lock=profit_lock)
         elif hold and milestone and not row["t1_handled"] and not buy_open:
             with self.db.db:
                 self.db.write("UPDATE trades SET t1_handled=1 WHERE id=?", (key,))
             self.engine.reconcile_wakeup.set()
 
     async def arm(
-        self, row: sqlite3.Row, units: int, trigger: Decimal, tick: Decimal
+        self,
+        row: sqlite3.Row,
+        units: int,
+        trigger: Decimal,
+        tick: Decimal,
+        *,
+        profit_lock: Decimal | None = None,
     ) -> None:
         price = stop_limit(trigger, tick, self.cfg.sl_limit_gap_pts)
         if not 0 < price < trigger or units <= 0:
@@ -1156,7 +1214,9 @@ class TalosExecution:
             return
         with self.db.db:
             order = self.db.intent(row["id"], Side.SELL, units, str(trigger))
-        await self.submit(row, order, Side.SELL, units, price, trigger)
+        await self.submit(
+            row, order, Side.SELL, units, price, trigger, profit_lock=profit_lock
+        )
 
     async def sell(
         self,
