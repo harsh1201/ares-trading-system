@@ -344,6 +344,19 @@ def test_dhan_full_book() -> None:
     assert full_book(bytes(packet[:-1]), 30, NOW) is None
 
 
+@pytest.mark.parametrize(
+    ("age", "accepted"),
+    [(-5.001, False), (-5, True), (-3.822, True), (30, True), (30.001, False)],
+)
+def test_dhan_full_book_bounded_clock_skew(age: float, accepted: bool) -> None:
+    packet = bytearray(FULL_SIZE)
+    HEADER.pack_into(packet, 0, 8, FULL_SIZE, 2, int(CONTRACT.security_id))
+    TRADE_TIME.pack_into(packet, 14, int(NOW.timestamp()))
+    DEPTH.pack_into(packet, FULL_DEPTH_OFFSET, 195, 195, 1, 2, 119.60, 119.80)
+    received = NOW + timedelta(seconds=age)
+    assert (full_book(bytes(packet), 30, received) is not None) is accepted
+
+
 def test_reconnect_subscribes_to_recovered_contract(engine: Engine) -> None:
     entry(engine)
     engine.market_state(False)

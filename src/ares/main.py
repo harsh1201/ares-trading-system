@@ -169,6 +169,15 @@ async def controls(engine: Engine, demo: bool, connected: bool = False) -> None:
         db = engine.ledger
         engine.control()
         blocker = engine.live_entry_block()
+        if (
+            not blocker
+            and engine.settings.native_unattended
+            and not any(
+                (quote := engine.quotes.get(key)) is not None and quote.ltp is not None
+                for key in engine.quotes.values
+            )
+        ):
+            blocker = "awaiting a fresh executable LIVE option book"
         if engine.native and blocker != last_blocker:
             observed_ns = perf_counter_ns()
             lifecycle(

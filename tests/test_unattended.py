@@ -599,7 +599,11 @@ def test_flat_native_shutdown_ignores_only_simulated_exposure(
         native.db.close()
 
 
-def test_index_ticker_selects_bounded_atm_full_books(tmp_path: Path) -> None:
+def test_index_ticker_selects_bounded_atm_full_books(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ares.market_stream.datetime", Clock)
+
     async def run() -> None:
         broker = Dhan("9901", "mock", 1000, httpx.MockTransport(DhanBook()))
         engine = start(tmp_path / "warm.sqlite3", broker, EXPIRY)
@@ -630,7 +634,12 @@ def test_index_ticker_selects_bounded_atm_full_books(tmp_path: Path) -> None:
                 if not self.received:
                     self.received = True
                     return TICKER.pack(
-                        2, TICKER.size, 0, 13, 25100, int(datetime.now(UTC).timestamp())
+                        2,
+                        TICKER.size,
+                        0,
+                        13,
+                        25100,
+                        int(Clock.now(UTC).timestamp()) + 4,
                     )
                 await subscribed.wait()
                 raise ConnectionError("fixture complete")
@@ -647,6 +656,51 @@ def test_index_ticker_selects_bounded_atm_full_books(tmp_path: Path) -> None:
                 abs(engine.instruments.by_id[book["SecurityId"]].strike - 25100) <= 75
                 for book in books
             )
+        finally:
+            engine.ledger.db.close()
+            await broker.http.aclose()
+
+    asyncio.run(run())
+
+
+def test_running_live_reports_when_executable_books_expire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ares.execution.datetime", Clock)
+
+    async def run() -> None:
+        remote = DhanBook()
+        broker = Dhan("9901", "mock", 1000, httpx.MockTransport(remote))
+        engine = start(tmp_path / "native.sqlite3", broker, EXPIRY)
+        try:
+            engine.control()
+            assert engine.mode == Mode.LIVE
+            recorded: list[str] = []
+
+            def record(event: str, **fields: Any) -> None:
+                if event == "live_readiness_transition":
+                    recorded.append(fields["blocker"])
+                    if len(recorded) == 3:
+                        raise asyncio.CancelledError
+
+            async def next_cycle(_: float) -> None:
+                if len(recorded) == 1:
+                    assert engine.ledger.setting("live_ready") == "yes"
+                    engine.quotes.clear()
+                else:
+                    assert engine.market_connected and engine.mode == Mode.LIVE
+                    assert engine.ledger.setting("live_ready") == "blocked"
+                    engine.observe_market_quote(
+                        "990472",
+                        Quote(D(96), D("96.10"), 195, 195, perf_counter_ns(), D(96)),
+                    )
+
+            monkeypatch.setattr(main, "lifecycle", record)
+            monkeypatch.setattr(main.asyncio, "sleep", next_cycle)
+            with pytest.raises(asyncio.CancelledError):
+                await main.controls(engine, demo=False)
+            assert recorded == ["", "awaiting a fresh executable LIVE option book", ""]
+            assert not remote.mutations
         finally:
             engine.ledger.db.close()
             await broker.http.aclose()

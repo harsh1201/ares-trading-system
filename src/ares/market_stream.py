@@ -29,6 +29,7 @@ BATCH = 100
 NIFTY_INDEX = 13
 TICKER = Struct("<BHBIfI")
 WARM_BOOK_LIMIT = 12
+DHAN_FUTURE_SKEW_SECONDS = 5
 
 
 class MarketSocket(Protocol):
@@ -48,7 +49,7 @@ def full_book(
     if code != 8 or segment != 2 or len(packet) != FULL_SIZE:
         return None
     traded_at = TRADE_TIME.unpack_from(packet, 14)[0]
-    if not -1 <= now.timestamp() - traded_at <= market_trade_age:
+    if not -DHAN_FUTURE_SKEW_SECONDS <= now.timestamp() - traded_at <= market_trade_age:
         return None
     bid_qty, ask_qty, _, _, bid, ask = DEPTH.unpack_from(packet, FULL_DEPTH_OFFSET)
     # Use the Dhan SDK's two-decimal NIFTY bid/ask decoding convention.
@@ -165,7 +166,9 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                     if (
                         segment == 0
                         and security_id == NIFTY_INDEX
-                        and -1 <= age <= settings.market_trade_age
+                        and -DHAN_FUTURE_SKEW_SECONDS
+                        <= age
+                        <= settings.market_trade_age
                         and spot.is_finite()
                         and spot > 0
                     ):
