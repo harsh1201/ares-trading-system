@@ -16,6 +16,7 @@ from ares.config import PRIVATE, ROOT, Secrets
 from ares.execution import Engine
 from ares.ledger import utc
 from ares.models import Message
+from ares.providers import JITU
 from ares.runtime_log import lifecycle
 
 CAPTURE_RETENTION = 86_400
@@ -99,6 +100,7 @@ def envelope(
         erase_at,
         protected,
         recovered and not omitted and raw.fwd_from is None,
+        getattr(raw, "reply_to_msg_id", None),
     )
 
 
@@ -152,6 +154,8 @@ async def recover_messages(
     client: HistoryReader,
     source: int,
     policy: tuple[int, bool],
+    *,
+    peer: Any = None,
 ) -> None:
     """Advance only over messages enumerated from Telegram and handled by the ledger."""
     db = engine.ledger
@@ -160,15 +164,20 @@ async def recover_messages(
     examined = recovered = 0
     async with asyncio.timeout(REQUEST_TIMEOUT):
         async for raw in client.iter_messages(
-            source, min_id=cursor, reverse=True, limit=HISTORY_BATCH
+            peer if peer is not None else source,
+            min_id=cursor,
+            reverse=True,
+            limit=HISTORY_BATCH,
         ):
             outcome = engine.ingest(envelope(raw, False, *policy, recovered=True))
+            if outcome == "research ingestion failed":
+                raise RuntimeError("research ledger unavailable")
             if outcome != "duplicate revision":
                 recovered += 1
             cursor = raw.id
             db.status(key, str(cursor))
             examined += 1
-    if recovered:
+    if recovered and source != JITU:
         count = int(db.setting("telegram_recovered_count", "0")) + recovered
         db.status("telegram_recovered_count", str(count))
         lifecycle(
@@ -191,27 +200,28 @@ async def run_telegram(
     if not secrets.telegram_id or not secrets.telegram_hash:
         db.status("telegram", "Telegram API credentials missing")
         return
-    if connected and len(engine.settings.sources) != 1:
-        db.status(
-            "telegram", "connected SHADOW requires exactly one verified ARES source"
-        )
-        return
     retry_delay = 3
     while True:
         client = client_for(secrets, private=connected)
         if connected:
             client.session.save_entities = False
+        research_task: asyncio.Task[None] | None = None
         live_since: datetime | None = None
         policies: dict[int, tuple[int, bool]] = {}
 
         async def incoming(event: Any) -> None:
-            if event.chat_id not in engine.settings.sources:
+            if event.chat_id not in sources:
                 return
             if connected and event.chat_id not in policies:
                 return
             stamp = event.message.edit_date or event.message.date
             historical = live_since is None or stamp < live_since
-            db.status("telegram_last_delivery", utc())
+            db.status(
+                "jitu_last_delivery"
+                if event.chat_id == JITU
+                else "telegram_last_delivery",
+                utc(),
+            )
             engine.ingest(
                 envelope(
                     event.message,
@@ -224,10 +234,7 @@ async def run_telegram(
         async def deleted(event: Any) -> None:
             if connected and event.chat_id not in policies:
                 return
-            if (
-                event.chat_id is not None
-                and event.chat_id not in engine.settings.sources
-            ):
+            if event.chat_id is not None and event.chat_id not in sources:
                 return
             for message_id in event.deleted_ids:
                 if connected:
@@ -246,7 +253,8 @@ async def run_telegram(
                     )
                 )
 
-        chats = tuple(engine.settings.sources) if connected else None
+        sources = engine.providers if connected else engine.settings.sources
+        chats = tuple(sources) if connected else None
         client.add_event_handler(incoming, events.NewMessage(chats=chats))
         client.add_event_handler(incoming, events.MessageEdited(chats=chats))
         client.add_event_handler(deleted, events.MessageDeleted(chats=chats))
@@ -256,28 +264,28 @@ async def run_telegram(
                 db.status("telegram", "session unauthorized; run Telegram login")
                 return
             if connected:
-                source = next(iter(engine.settings.sources))
-                ttl, protected, descriptor = await asyncio.wait_for(
-                    connected_policy(client, source), REQUEST_TIMEOUT
-                )
-                policies[source] = ttl, protected
-                db.status("channel", descriptor)
-                db.status(
-                    "capture_permissions",
-                    "metadata only"
-                    if protected
-                    else (
-                        "native revision history"
-                        if db.retain_revisions
-                        else f"text for up to {ttl} seconds"
-                    ),
-                )
-                if protected:
-                    with db.db:
-                        db.write(
-                            "UPDATE messages SET raw='',event='{}',erase_at=NULL WHERE source=?",
-                            (source,),
-                        )
+                for source in engine.settings.sources:
+                    ttl, protected, descriptor = await asyncio.wait_for(
+                        connected_policy(client, source), REQUEST_TIMEOUT
+                    )
+                    policies[source] = ttl, protected
+                    db.status("channel", descriptor)
+                    db.status(
+                        "capture_permissions",
+                        "metadata only"
+                        if protected
+                        else (
+                            "native revision history"
+                            if db.retain_revisions
+                            else f"text for up to {ttl} seconds"
+                        ),
+                    )
+                    if protected:
+                        with db.db:
+                            db.write(
+                                "UPDATE messages SET raw='',event='{}',erase_at=NULL WHERE source=?",
+                                (source,),
+                            )
             else:
                 # Populate peer access hashes in this isolated session.
                 peers = set(engine.settings.sources)
@@ -322,6 +330,79 @@ async def run_telegram(
             if not connected:
                 await client.disconnected
             else:
+
+                async def secondary() -> None:
+                    if JITU not in engine.providers:
+                        return
+                    while True:
+                        try:
+                            if JITU not in policies:
+                                try:
+                                    peer = await client.get_input_entity(JITU)
+                                except ValueError:
+                                    async for dialog in client.iter_dialogs():
+                                        if dialog.id == JITU:
+                                            peer = dialog.input_entity
+                                            break
+                                    else:
+                                        raise ValueError(
+                                            "Jitu subscription unavailable"
+                                        )
+                                info = await asyncio.wait_for(
+                                    client(
+                                        functions.channels.GetFullChannelRequest(peer)
+                                    ),
+                                    REQUEST_TIMEOUT,
+                                )
+                                channel = next(
+                                    x
+                                    for x in info.chats
+                                    if isinstance(x, types.Channel)
+                                    and utils.get_peer_id(x) == JITU
+                                )
+                                if (
+                                    not channel.broadcast
+                                    or channel.left
+                                    or channel.title != engine.providers[JITU].name
+                                ):
+                                    raise ValueError("secondary identity mismatch")
+                                policies[JITU] = (
+                                    info.full_chat.ttl_period or CAPTURE_RETENTION,
+                                    bool(channel.noforwards),
+                                )
+                                if channel.noforwards:
+                                    with db.db:
+                                        db.write(
+                                            "UPDATE messages SET raw='',event='{}',erase_at=NULL WHERE source=?",
+                                            (JITU,),
+                                        )
+                                last = 0
+                                if not db.setting(f"telegram_cursor_{JITU}"):
+                                    async for item in client.iter_messages(
+                                        peer, limit=engine.settings.startup_history
+                                    ):
+                                        if (
+                                            engine.ingest(
+                                                envelope(item, True, *policies[JITU])
+                                            )
+                                            == "research ingestion failed"
+                                        ):
+                                            raise RuntimeError(
+                                                "research ledger unavailable"
+                                            )
+                                        await asyncio.sleep(0)
+                                        last = max(last, item.id)
+                                    db.status(f"telegram_cursor_{JITU}", str(last))
+                                db.status("jitu_health", "connected")
+                            await recover_messages(
+                                engine, client, JITU, policies[JITU], peer=peer
+                            )
+                        except Exception as exc:
+                            policies.pop(JITU, None)
+                            db.status("jitu_health", type(exc).__name__)
+                        await asyncio.sleep(HISTORY_INTERVAL)
+
+                research_task = asyncio.create_task(secondary())
                 disconnected = client.disconnected
                 while True:
                     done, _ = await asyncio.wait(
@@ -330,8 +411,10 @@ async def run_telegram(
                     if done:
                         await disconnected
                         break
-                    for source, capture_policy in policies.items():
-                        await recover_messages(engine, client, source, capture_policy)
+                    for primary in engine.settings.sources:
+                        await recover_messages(
+                            engine, client, primary, policies[primary]
+                        )
                     retry_delay = 3
         except errors.FloodWaitError as exc:
             retry_delay = max(retry_delay, int(exc.seconds))
@@ -344,6 +427,9 @@ async def run_telegram(
             db.status("telegram", f"connection interrupted ({type(exc).__name__})")
             lifecycle("telegram_interrupted", logging.WARNING, error=type(exc).__name__)
         finally:
+            if research_task:
+                research_task.cancel()
+                await asyncio.gather(research_task, return_exceptions=True)
             engine.telegram_ready = False
             try:
                 await asyncio.wait_for(client.disconnect(), REQUEST_TIMEOUT)

@@ -317,7 +317,10 @@ def test_connected_realtime_delivers_only_target_metadata(
             await asyncio.wait_for(client.delivered.wait(), timeout=2)
             assert engine.telegram_ready
             assert len(client.handlers) == 3
-            assert all(builder.chats == (SOURCE,) for _, builder in client.handlers)
+            assert all(
+                builder.chats == (SOURCE, -1003833055686)
+                for _, builder in client.handlers
+            )
             rows = engine.ledger.all("SELECT source,message,raw,outcome FROM messages")
             assert [tuple(row) for row in rows] == [
                 (SOURCE, 10, "", "Telegram content protection; metadata only")

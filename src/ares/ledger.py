@@ -13,6 +13,16 @@ from uuid import uuid4
 from ares.models import Event, Message, Quote, Side, elapsed_ms
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS provider_threads(
+ source INTEGER, message INTEGER, parent INTEGER, root INTEGER, category TEXT NOT NULL,
+ PRIMARY KEY(source,message)
+);
+CREATE TABLE IF NOT EXISTS simulations(
+ source INTEGER, root INTEGER, account TEXT NOT NULL, label TEXT, segment TEXT, security TEXT,
+ lot INTEGER, entry TEXT, stop TEXT, target TEXT, state TEXT, reason TEXT,
+ stamp TEXT, units INTEGER, tick TEXT, buy TEXT, sell TEXT, opened TEXT, closed TEXT, expiry TEXT,
+ PRIMARY KEY(source,root)
+);
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY, source INTEGER NOT NULL, message INTEGER NOT NULL,
     revision TEXT NOT NULL, operation TEXT NOT NULL, sender INTEGER, raw TEXT NOT NULL,
@@ -141,6 +151,20 @@ class Ledger:
         }:
             self.write("ALTER TABLE latency ADD COLUMN observed_at TEXT")
         trade_columns = {row["name"] for row in self.all("PRAGMA table_info(trades)")}
+        for column in ("account_scope", "sizing"):
+            if column not in trade_columns:
+                self.write(
+                    f"ALTER TABLE trades ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+                )
+        self.write("""
+          CREATE TRIGGER IF NOT EXISTS cross_provider BEFORE INSERT ON trades
+          WHEN NEW.mode='LIVE' AND (NEW.source=-1003833055686 OR EXISTS(
+            SELECT 1 FROM trades t WHERE t.mode='LIVE' AND t.security=NEW.security
+            AND t.product=NEW.product AND t.source<>NEW.source
+            AND (t.account_scope=NEW.account_scope OR t.account_scope='' OR NEW.account_scope='')
+            AND (t.state IN ('ENTRY','OPEN','EXIT') OR EXISTS(
+             SELECT 1 FROM orders o WHERE o.trade=t.id AND o.status IN ('PREPARED','SENDING','OPEN','UNCERTAIN')
+            )))) BEGIN SELECT RAISE(ABORT,'provider ownership conflict'); END""")
         for column in (
             "option_sl",
             "option_t1",

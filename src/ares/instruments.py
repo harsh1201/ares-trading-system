@@ -33,7 +33,11 @@ class Instruments:
 
     @classmethod
     def load(
-        cls, path: Path, *, default_nifty_lot_size: int | None = None
+        cls,
+        path: Path,
+        *,
+        default_nifty_lot_size: int | None = None,
+        sensex: bool = False,
     ) -> "Instruments":
         contracts = []
         with path.open(encoding="utf-8-sig", newline="") as stream:
@@ -58,7 +62,11 @@ class Instruments:
                     row["SEGMENT"],
                     row["INSTRUMENT"],
                     row["UNDERLYING_SYMBOL"],
-                ) != ("NSE", "D", "OPTIDX", "NIFTY"):
+                ) != (
+                    ("BSE", "D", "OPTIDX", "SENSEX")
+                    if sensex
+                    else ("NSE", "D", "OPTIDX", "NIFTY")
+                ):
                     continue
                 if any(row[key] is None for key in required):
                     raise ValueError("incomplete NIFTY contract metadata")

@@ -48,6 +48,7 @@ class Message:
     erase_at: datetime | None = None
     content_protected: bool = False
     recovered: bool = False
+    reply_to: int | None = None
 
 
 @dataclass(frozen=True)

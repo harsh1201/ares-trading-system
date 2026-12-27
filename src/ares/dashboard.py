@@ -22,6 +22,7 @@ from ares.ledger import (
     lot_override,
 )
 from ares.models import IST
+from ares.providers import JITU
 from ares.statistics import distribution
 from ares.talos import round_tick
 
@@ -457,6 +458,8 @@ def load_index() -> Instruments | None:
 
 
 def source_name(source: int, status: dict[str, str]) -> str:
+    if source == JITU:
+        return "Trade With Jitu"
     channel = status.get("channel", "")
     return channel.split(" (", 1)[0] if f"({source})" in channel else str(source)
 
@@ -680,6 +683,12 @@ def overview(
     closed_trades: list[list[tuple[str, str]]],
 ) -> None:
     session = session_metrics(db, mode, window)
+    if mode == "SHADOW":
+        paper = simulation_rows(db, window)
+        session["closed"] += len(paper)
+        session["wins"] += sum(r["gross"] > 0 for r in paper)
+        session["gross"] = (session["gross"] or 0) + sum(r["gross"] for r in paper)
+        closed_trades += paper_table(paper)
     pnl = session["gross"] or 0
     closed = session["closed"]
     open_count = sum(row[16][0] == mode for row in positions)
@@ -700,6 +709,7 @@ def overview(
             st.error("Full stop-loss coverage unconfirmed.")
         table(
             (
+                "Provider",
                 "Contract",
                 "Units",
                 "Entry",
@@ -709,7 +719,7 @@ def overview(
                 "Unrealized P&L",
                 "Mode",
             ),
-            [[row[i] for i in (2, 5, 6, 7, 8, 9, 11, 16)] for row in positions],
+            [[row[i] for i in (1, 2, 5, 6, 7, 8, 9, 11, 16)] for row in positions],
             "No open positions",
             show_headers=True,
         )
@@ -717,6 +727,7 @@ def overview(
         st.subheader("Today's trades")
         table(
             (
+                "Provider",
                 "Contract",
                 "Units",
                 "Entry",
@@ -726,7 +737,10 @@ def overview(
                 "Exit reason",
                 "Gross P&L",
             ),
-            [[row[i] for i in (2, 4, 6, 14, 10, 15, 13, 11)] for row in closed_trades],
+            [
+                [row[i] for i in (1, 2, 4, 6, 14, 10, 15, 13, 11)]
+                for row in closed_trades
+            ],
             "No completed trades",
             show_headers=True,
         )
@@ -927,7 +941,7 @@ def trade_rows(
         result.append(
             [
                 (f"#{row['signal']}" if row["signal"] else str(row["message"]), "num"),
-                (source_name(row["source"], status), ""),
+                ("Spanquant", ""),
                 (instrument, ""),
                 (expiry, ""),
                 (quantity, "num"),
@@ -1500,6 +1514,115 @@ def realized_equity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return series
 
 
+def simulation_rows(
+    db: sqlite3.Connection, window: tuple[str, str], *, active: bool = False
+) -> list[dict[str, Any]]:
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='simulations'"
+    ).fetchone():
+        return []
+    where = (
+        "state IN ('OPEN','EXIT')"
+        if active
+        else "state='CLOSED' AND closed>=? AND closed<?"
+    )
+    return read(
+        db,
+        f"""SELECT *,closed AS observed_at,round((CAST(sell AS REAL)-CAST(buy AS REAL))*units,2) AS gross
+      FROM simulations WHERE {where} ORDER BY closed,root""",
+        () if active else window,
+    )
+
+
+def paper_table(rows: list[dict[str, Any]]) -> list[list[tuple[str, str]]]:
+    output = []
+    for r in rows:
+        pnl = r["gross"]
+        values = [
+            str(r["root"]),
+            "Trade With Jitu",
+            r["label"],
+            r["expiry"],
+            str(r["units"]),
+            str(r["units"]),
+            money(float(r["buy"])),
+            "—",
+            money(float(r["stop"])),
+            money(float(r["target"])),
+            money(float(r["sell"])) if r["sell"] else "—",
+            money(pnl, signed=True),
+            r["state"],
+            r["reason"],
+            clock(r["opened"]),
+            clock(r["closed"]),
+            "SHADOW",
+        ]
+        output.append(
+            [(s, pnl_class(pnl) if i == 11 else "") for i, s in enumerate(values)]
+        )
+    return output
+
+
+def provider_controls(
+    path: Path, status: dict[str, str], online: bool, secret: str
+) -> None:
+    with st.expander("Providers · entry permissions and sizing"):
+        disabled = not (online and secret and routine_controls_local())
+        for provider, label in (("span", "Spanquant"), ("jitu", "Trade With Jitu")):
+            style = status.get(provider + "_style", "fixed")
+            state = status.get(provider + "_enabled", "on")
+            current = status.get(provider + "_" + style, "1")
+            prefix = f"{path.stem}_{provider}_{style}_{state}_{current}"
+            left, middle, right, end = st.columns(
+                [1.5, 1, 1, 0.7], vertical_alignment="bottom"
+            )
+            with left:
+                mode = status.get("mode", "—") if provider == "span" else "SHADOW only"
+                enabled = st.checkbox(
+                    f"{label} · {mode}",
+                    value=state == "on",
+                    key=prefix + "enabled",
+                    disabled=disabled,
+                )
+            with middle:
+                selection = st.selectbox(
+                    "Sizing",
+                    ["Fixed lots", "Dynamic capital"],
+                    index=int(style == "capital"),
+                    key=prefix + "s",
+                    disabled=disabled,
+                )
+            dynamic = selection == "Dynamic capital"
+            new_style = "capital" if dynamic else "fixed"
+            with right:
+                if not dynamic and provider == "span":
+                    st.caption("Use terminal lot selector")
+                    amount = 1
+                else:
+                    amount = st.number_input(
+                        "Capital (₹)" if dynamic else "Lots",
+                        1,
+                        999999999 if dynamic else 100,
+                        int(status.get(provider + "_" + new_style, "1")),
+                        key=prefix + new_style,
+                        disabled=disabled,
+                    )
+            with end:
+                if st.button("Apply", key=prefix + "apply", disabled=disabled):
+                    queue_control(
+                        path,
+                        f"provider:{provider}:{'on' if enabled else 'off'}:{new_style}:{amount}",
+                        secret,
+                    )
+        st.caption(
+            "New entries only · Spanquant LIVE dynamic sizing is capped by available funds and selected lots. Jitu uses simulated capital. Global pause overrides both."
+        )
+        st.caption(
+            "Jitu feed · "
+            + (status.get("jitu_health", "unverified") if online else "offline")
+        )
+
+
 def analytics(
     db: sqlite3.Connection,
     now: datetime,
@@ -1511,7 +1634,13 @@ def analytics(
 ) -> None:
     today = now.astimezone(IST).date()
     start = today - timedelta(days=29)
-    date_col, mode_col = st.columns([1.5, 1])
+    date_col, mode_col, provider_col = st.columns([1.5, 1, 1])
+    with provider_col:
+        selected_provider = st.selectbox(
+            "Provider",
+            ["All Providers", "Spanquant", "Trade With Jitu"],
+            key=f"provider_{account_key}",
+        )
     with date_col:
         selected = st.date_input(
             "Trading dates",
@@ -1531,15 +1660,20 @@ def analytics(
         st.caption("Select a start and end date.")
         return
     window = date_window(*selected)
-    daily = read(
-        db,
-        """SELECT date(f.observed_at,'+05:30') AS day,
-                  sum(f.quantity*(CAST(f.price AS REAL)-t.avg_buy)) AS gross
-           FROM fills f JOIN orders o ON o.id=f.order_id JOIN ownership t ON t.id=o.trade
-           WHERE t.mode=? AND o.side='SELL' AND f.observed_at>=? AND f.observed_at<?
-           GROUP BY day ORDER BY day""",
-        (selected_mode, *window),
+    paper = (
+        simulation_rows(db, window)
+        if selected_mode == "SHADOW" and selected_provider != "Spanquant"
+        else []
     )
+    span = selected_provider != "Trade With Jitu"
+    fills = realized_fills(db, selected_mode, window) if span else []
+    fills.extend(paper)
+    fills.sort(key=lambda row: row["observed_at"])
+    totals: dict[str, float] = {}
+    for fill in fills:
+        day = clock(fill["observed_at"], "%Y-%m-%d")
+        totals[day] = totals.get(day, 0) + fill["gross"]
+    daily = [{"day": day, "gross": value} for day, value in totals.items()]
     closed = read(
         db,
         """WITH last_exits AS (
@@ -1551,9 +1685,10 @@ def analytics(
            WHERE t.mode=? AND t.state='CLOSED' AND x.at>=? AND x.at<?""",
         (selected_mode, *window),
     )
+    closed = (closed if span else []) + paper
     wins = [r["gross"] for r in closed if r["gross"] > 0]
     losses = [r["gross"] for r in closed if r["gross"] < 0]
-    series = realized_equity(realized_fills(db, selected_mode, window))
+    series = realized_equity(fills)
     total = series[-1]["Cumulative"] if series else 0.0
     summary = (
         ("Gross P&L", money(total, signed=True)),
@@ -1603,8 +1738,10 @@ def analytics(
     trades = trade_rows(
         db, status, marks, index, closed_window=window, mode=selected_mode
     )
+    trades = (trades if span else []) + paper_table(paper)
     table(
         (
+            "Provider",
             "Instrument",
             "Units",
             "Entry",
@@ -1613,11 +1750,12 @@ def analytics(
             "Gross P&L",
             "Exit (IST)",
         ),
-        [[row[i] for i in (2, 4, 6, 10, 13, 11, 15)] for row in trades],
+        [[row[i] for i in (1, 2, 4, 6, 10, 13, 11, 15)] for row in trades],
         "No completed trades in this range.",
     )
-    with st.expander("Execution latency"):
-        display_latency(session_latency(db, selected_mode, window), selected_mode)
+    if span:
+        with st.expander("Spanquant execution latency"):
+            display_latency(session_latency(db, selected_mode, window), selected_mode)
 
 
 @st.fragment(run_every=timedelta(seconds=2))
@@ -2067,11 +2205,19 @@ def monitor() -> None:
                     "Native exit requested"
                 ):
                     st.warning(status["native_protection"])
+            if status.get("span_enabled") == "off":
+                st.warning("Spanquant entries paused by provider control.")
+            if status.get("span_style") == "capital":
+                st.caption(
+                    f"Spanquant capital limit · ₹{int(status['span_capital']):,} per entry · LIVE lots are a ceiling"
+                )
+            provider_controls(path, status, online, secret)
             overview(
                 db,
                 performance_mode,
                 window,
-                trade_rows(db, status, marks, index, open_only=True),
+                trade_rows(db, status, marks, index, open_only=True)
+                + paper_table(simulation_rows(db, window, active=True)),
                 trade_rows(
                     db,
                     status,

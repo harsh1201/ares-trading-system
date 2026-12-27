@@ -38,7 +38,7 @@ class MarketSocket(Protocol):
 
 
 def full_book(
-    packet: bytes, market_trade_age: float, now: datetime
+    packet: bytes, market_trade_age: float, now: datetime, *, expected_segment: int = 2
 ) -> tuple[str, Quote] | None:
     """Accept only a fresh NSE F&O Full packet with observable bid and ask."""
     if len(packet) < HEADER.size:
@@ -46,7 +46,7 @@ def full_book(
     code, _, segment, security = HEADER.unpack_from(packet)
     if code == 50:
         raise ConnectionError("Dhan closed the market feed")
-    if code != 8 or segment != 2 or len(packet) != FULL_SIZE:
+    if code != 8 or segment != expected_segment or len(packet) != FULL_SIZE:
         return None
     traded_at = TRADE_TIME.unpack_from(packet, 14)[0]
     if not -DHAN_FUTURE_SKEW_SECONDS <= now.timestamp() - traded_at <= market_trade_age:
@@ -91,6 +91,7 @@ async def subscription(
 
 async def stream_session(socket: MarketSocket, engine: Engine) -> None:
     subscribed: set[str] = set()
+    research_books: set[tuple[str, str]] = set()
     quote_pending: dict[str, int] = {}
     recorder = engine.market_recorder
 
@@ -138,6 +139,14 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                 capture(lambda: recorder.sync(rows), recorder)
             room = max(0, engine.settings.quote_batch - len(active))
             wanted = active | set(sorted(warm - active)[:room])
+            previous = research_books.copy()
+            research_books.clear()
+            available = max(0, engine.settings.quote_batch - len(wanted))
+            extra = sorted(engine.research.wanted - {("NSE_FNO", x) for x in wanted})
+            research_books.update(extra[:available])
+            bse = {s for seg, s in research_books if seg == "BSE_FNO"}
+            old = {s for seg, s in previous if seg == "BSE_FNO"}
+            wanted.update(s for seg, s in research_books if seg == "NSE_FNO")
             removed = subscribed - wanted
             subscribed.difference_update(removed)
             for key in removed:
@@ -151,6 +160,9 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
             await subscription(
                 socket, 21, added, observe_subscription if engine.native else None
             )
+
+            await subscription(socket, 22, old - bse, segment="BSE_FNO")
+            await subscription(socket, 21, bse - old, segment="BSE_FNO")
 
     async def read_quotes() -> None:
         nonlocal warm
@@ -195,7 +207,11 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                     continue
                 received = datetime.now(UTC)
                 decoded = full_book(packet, engine.settings.market_trade_age, received)
-                if decoded and decoded[0] in subscribed:
+                if (
+                    decoded
+                    and decoded[0] in subscribed
+                    and ("NSE_FNO", decoded[0]) not in research_books
+                ):
                     security, quote = decoded
                     engine.observe_market_quote(security, quote)
                     if (
@@ -217,6 +233,26 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                             lambda: recorder.quote(security, received, quote, usable),
                             recorder,
                         )
+                if engine.research.wanted:
+                    research = decoded or full_book(
+                        packet,
+                        engine.settings.market_trade_age,
+                        received,
+                        expected_segment=8,
+                    )
+                    seg = "NSE_FNO" if decoded else "BSE_FNO"
+                    if research and (seg, research[0]) in engine.research.wanted:
+                        try:
+                            engine.research.tick(
+                                seg,
+                                *research,
+                                received,
+                                engine.paused or engine.capture_only,
+                            )
+                            if (seg, research[0]) not in engine.research.wanted:
+                                engine.subscriptions_changed.set()
+                        except Exception as exc:
+                            lifecycle("research_quote_error", error=type(exc).__name__)
 
     engine.market_state(True)
     engine.subscriptions_changed.set()

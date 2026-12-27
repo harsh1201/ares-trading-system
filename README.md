@@ -112,3 +112,33 @@ The benchmark uses a temporary SQLite WAL ledger and fixture depth. It includes 
 The native scoped account reads have their own four-request-per-second pacing lane. Order mutations and order-specific reconciliation keep their configured lane. Account ownership, order ID tracking and the entry freshness window remain in force. Broker or exchange compatibility beyond observed evidence must be verified before releasing the candidate. [Dhan API rate limits](https://dhan.co/support/platforms/dhanhq-api/what-are-the-api-rate-limits-for-dhan/)
 
 ARES continues checking each signal's executable book, account scope and fresh capital before dispatch. Signed manual LIVE controls remain available.
+
+## Provider development branch
+
+The private settings and verified private-channel record continue to identify Spanquant.
+The optional public source in `providers.toml` is pinned to Trade With Jitu. It uses the
+same authenticated Telegram client and has a separate history cursor. The provider
+checkbox pauses entries while capture and open-position management continue. The
+terminal mode and lot selector belong to Spanquant. An explicitly selected SHADOW
+mode persists until a signed LIVE request passes the existing gates. Global pause and
+emergency controls cover both sources.
+
+Jitu is SHADOW only. It records messages and parent links in the same SQLite ledger.
+The simulations table holds paper entries and exits outside the broker order queue.
+The supported explicit plan grammar is illustrated by this synthetic example.
+
+    BUY NIFTY PE 25550 EXPIRY 2026-12-29 ENTRY 120 TARGET 135 SL 112
+
+SENSEX uses its own BSE F&O master index and packet segment. An exact expiry is
+required. WAIT or REJECTION requires explicit activation in the same thread.
+Incomplete plans, discretionary candle rules, ambiguous updates and retrospective
+price claims stay in the audit trail. Simulations require fresh, sufficiently deep
+books. A buy uses the ask up to the stated limit. A full simulated sale uses the bid
+at a stop, single target, explicit full close or emergency. Unspecified partial
+bookings do not imply a fraction. Research never infers a closing price.
+
+Dynamic sizing uses a per-entry capital ceiling and the configured TALOS risk and lot
+limits. Spanquant LIVE is also bounded by available funds and the selected lot count.
+Settings changes are signed through the existing local command queue. Sizing is
+captured at admission and cannot resize an existing position. Analytics can combine
+providers within a mode. LIVE totals never include simulations.

@@ -61,13 +61,15 @@ def order_lots(
     fixed: int,
     cfg: Settings,
     risk_loss_pts: Decimal = Decimal(0),
+    *,
+    dynamic: bool = False,
 ) -> tuple[int, str]:
     if balance is None or not balance.is_finite() or balance <= 0:
         return 0, "NO_AVAILABLE_CAPITAL"
     if not ceiling.is_finite() or ceiling <= 0 or lot <= 0:
         return 0, "INVALID_CONTRACT_PRICING"
     affordable = int(balance // (ceiling * lot))
-    if not cfg.dynamic_sizing_enabled:
+    if not (cfg.dynamic_sizing_enabled or dynamic):
         return (fixed, "") if affordable >= fixed > 0 else (0, "INSUFFICIENT_CAPITAL")
     risk = max(risk_loss_pts, ceiling - stop, Decimal(0))
     suggested = (
@@ -902,6 +904,8 @@ class TalosExecution:
                 Decimal(row["entry_anchor"]), stop, t1, tick, self.cfg
             )
             balance = await self.dhan.available_balance()
+            if row["sizing"] and balance is not None and balance.is_finite():
+                balance = min(balance, Decimal(row["sizing"]))
             lots, reason = order_lots(
                 balance,
                 ceiling,
@@ -909,7 +913,10 @@ class TalosExecution:
                 row["lot"],
                 row["requested"] // row["lot"],
                 self.cfg,
+                dynamic=bool(row["sizing"]),
             )
+            if row["sizing"]:
+                lots = min(lots, row["requested"] // row["lot"])
             quote = self.engine.quotes.get(row["security"])
             if (
                 quote is None

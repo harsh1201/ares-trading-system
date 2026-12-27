@@ -42,6 +42,7 @@ from ares.models import (
     elapsed_ms,
 )
 from ares.parsers import PARSERS
+from ares.providers import JITU, Research, configure, registry, size
 from ares.runtime_log import lifecycle
 from ares.super_orders import (
     LegName,
@@ -92,6 +93,8 @@ class Engine:
         master_stamp: tuple[int, int, int] | None = None,
         market_recorder: MarketRecorder | None = None,
     ):
+        self.providers = registry(settings)
+        self.research = Research(ledger, settings, instruments, master_path)
         self.settings = settings
         self.ledger = ledger
         self.instruments = instruments
@@ -184,6 +187,7 @@ class Engine:
             self.startup_live_pending = bool(
                 policy
                 and policy.session_day
+                and db.setting("span_mode") != "SHADOW"
                 and db.setting("native_startup_shadow_day")
                 != policy.session_day.isoformat()
             )
@@ -207,6 +211,20 @@ class Engine:
         self.wakeup.set()
 
     def ingest(self, msg: Message) -> str:
+        if msg.source == JITU:
+            if JITU not in self.providers:
+                return "source not configured"
+            try:
+                result = self.research.ingest(
+                    msg, self.paused or self.capture_only, self.current_time()
+                )
+                self.subscriptions_changed.set()
+                return result
+            except Exception as exc:
+                lifecycle(
+                    "research_ingress_error", logging.WARNING, error=type(exc).__name__
+                )
+                return "research ingestion failed"
         parser = PARSERS.get(self.settings.sources.get(msg.source, ""))
         if msg.content_protected:
             event = Event(Kind.IGNORED, "Telegram content protection; metadata only")
@@ -380,7 +398,7 @@ class Engine:
             or day != now.astimezone(IST).date()
         ):
             reason = "edited or stale entry"
-        elif self.paused:
+        elif self.paused or db.setting("span_enabled", "on") != "on":
             reason = "new entries paused"
         elif self.mode == Mode.LIVE and (
             blocked := self.native_session_input_block(now)
@@ -512,7 +530,35 @@ class Engine:
         if normal_live and self.talos and self.settings.fixed_lots != 1:
             fixed = self.settings.fixed_lots
         lots = lot_override(db.setting(f"lots_override_{self.mode}"), fixed)
+        if self.mode == Mode.LIVE and db.one(
+            f"""SELECT 1 FROM trades t WHERE t.mode='LIVE' AND t.source<>?
+                AND t.security=? AND t.product=? AND (t.account_scope=? OR t.account_scope='' OR ?='')
+                AND (t.state IN {ACTIVE} OR EXISTS(SELECT 1 FROM orders o WHERE o.trade=t.id AND o.status IN {PENDING}))""",
+            (
+                msg.source,
+                contract.security_id,
+                policy.product,
+                self.settings.native_live_account,
+                self.settings.native_live_account,
+            ),
+        ):
+            return "provider ownership conflict", None, None, validated
+        style = db.setting("span_style", "fixed")
         quantity = lots * contract.lot
+        if style == "capital" and self.mode == Mode.SHADOW:
+            if not event.option_entry or not event.option_stop:
+                return "capital sizing requires premium levels", None, None, validated
+            quantity = size(
+                db,
+                "span",
+                self.settings,
+                event.option_entry,
+                event.option_stop,
+                contract.lot,
+                lots,
+            )
+            if quantity <= 0:
+                return "insufficient simulated capital", None, None, validated
         if quantity > MAX_ORDER_UNITS:
             return (
                 "requested lot count exceeds the supported order quantity",
@@ -523,8 +569,8 @@ class Engine:
         db.write(
             """INSERT INTO trades(
                    id,source,message,signal,strategy,bias,day,security,expiry,lot,tick,mode,
-                   product,requested,buffer_ticks,fee,opened_at,last_stop,normal_order
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   product,requested,buffer_ticks,fee,opened_at,last_stop,normal_order,account_scope,sizing
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 key,
                 msg.source,
@@ -545,6 +591,8 @@ class Engine:
                 msg.sent_at.isoformat(),
                 str(event.stop),
                 int(normal_live),
+                self.settings.native_live_account,
+                db.setting("span_capital", "0") if style == "capital" else "",
             ),
         )
         if policy.independent_exit:
@@ -879,6 +927,18 @@ class Engine:
         self.wakeup.set()
         self.reconcile_wakeup.set()
 
+        try:
+            with db.db:
+                db.write(
+                    "UPDATE simulations SET state='EXIT',reason='emergency' WHERE state='OPEN'"
+                )
+                db.write(
+                    "UPDATE simulations SET state='BLOCKED',reason='emergency' WHERE state IN ('WAIT','ARMED')"
+                )
+            self.research.refresh()
+        except Exception as exc:
+            lifecycle("research_emergency_error", error=type(exc).__name__)
+
     def live_configured(self, now: datetime | None = None) -> bool:
         policy = self.settings.live
         return bool(
@@ -1080,6 +1140,12 @@ class Engine:
                 action in {"live", "shadow", "emergency"} or activates_live
             ):
                 result = "invalid control authorization"
+            elif action.startswith("provider:"):
+                result = (
+                    configure(db, action)
+                    if verified
+                    else "invalid control authorization"
+                )
             elif action.startswith("sl:"):
                 if verified and self.talos:
                     trade_key, _, value = action[3:].rpartition(":")
@@ -1101,6 +1167,7 @@ class Engine:
                 result = "LIVE readiness blocked"
             elif action in {"shadow", "live"}:
                 self.mode = Mode(action.upper())
+                db.status("span_mode", self.mode)
                 db.status("mode", self.mode)
                 self.startup_live_pending = False
                 if (
@@ -1138,6 +1205,16 @@ class Engine:
                 result = "unknown command"
             with db.db:
                 db.write("UPDATE commands SET result=? WHERE id=?", (result, key))
+        if self.research.pending:
+            before = self.research.wanted
+            try:
+                self.research.expire(self.current_time(), self.paused)
+                if before != self.research.wanted:
+                    self.subscriptions_changed.set()
+            except Exception as exc:
+                lifecycle(
+                    "research_expiry_error", logging.WARNING, error=type(exc).__name__
+                )
         scheduled_resume = bool(
             scheduled_day
             and db.setting("native_auto_resume_handled_day") != scheduled_day
