@@ -144,6 +144,9 @@
 .ares-table td.mode { color: var(--ares-muted); }
 .ares-pnl .gain,.ares-table td.gain { color: var(--ares-profit); }
 .ares-pnl .loss,.ares-table td.loss { color: var(--ares-loss); }
+@media(min-width: 900px) {
+  .ares-summary[aria-label="Jitu capture and simulation"] { grid-template-columns: repeat(5,minmax(0,1fr)); }
+}
 @media(max-width: 1040px) {
   .ares-analytics-summary { grid-template-columns: repeat(4,1fr); }
   .ares-runtime,.ares-connections { gap: .6rem; }

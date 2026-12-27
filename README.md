@@ -142,3 +142,21 @@ limits. Spanquant LIVE is also bounded by available funds and the selected lot c
 Settings changes are signed through the existing local command queue. Sizing is
 captured at admission and cannot resize an existing position. Analytics can combine
 providers within a mode. LIVE totals never include simulations.
+
+### Research transport priority
+
+The shared feed reserves active and warm Spanquant contracts before adding any
+research subscriptions. Under pressure, Jitu coverage can be lost. Released slots
+are unsubscribed across both exchanges before new primary subscriptions are sent.
+Shared NSE books are subscribed once.
+
+Jitu receives pushes through a bounded 256-item inbox. Research yields for 100 ms
+after primary messages. Overflow is logged and missed revisions may be unavailable.
+Jitu history scans run outside 09:00–15:35 IST at minute intervals with separate
+backoff. Identity verification still runs on connection. Spanquant retains its
+existing recovery interval. Shared transport outages can still affect both sources.
+
+Analytics counts distinct posts by publication date, excluding deletion events and
+repeat revisions. Only root instructions count as candidates. Ambiguous or blocked
+candidates do not create fills. SHADOW entries and realized gross P&L use their own
+entry and exit dates.

@@ -22,7 +22,7 @@ from ares.ledger import (
     lot_override,
 )
 from ares.models import IST
-from ares.providers import JITU
+from ares.providers import JITU, PLAN, normalize
 from ares.statistics import distribution
 from ares.talos import round_tick
 
@@ -1514,6 +1514,56 @@ def realized_equity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return series
 
 
+def research_metrics(
+    db: sqlite3.Connection, window: tuple[str, str]
+) -> dict[str, int | float]:
+    """Count unique Telegram posts by publication, entries by open and P&L by close."""
+    result: dict[str, int | float] = {
+        "Signals captured": 0,
+        "Entry candidates": 0,
+        "Rejected / ambiguous": 0,
+        "SHADOW trades": 0,
+        "SHADOW P&L": 0.0,
+    }
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='provider_threads'"
+    ).fetchone():
+        return result
+    rows = read(
+        db,
+        """SELECT t.category,t.parent,m.raw,m.outcome,s.state
+        FROM provider_threads t JOIN messages m ON m.id=(
+          SELECT min(id) FROM messages WHERE source=t.source AND message=t.message AND operation<>'delete')
+        LEFT JOIN simulations s ON s.source=t.source AND s.root=t.message
+        WHERE t.source=? AND julianday(m.sent_at)>=julianday(?) AND julianday(m.sent_at)<julianday(?)""",
+        (JITU, *window),
+    )
+    candidates = [
+        r
+        for r in rows
+        if r["parent"] is None and r["category"] in ("entry", "conditional")
+    ]
+    result["Signals captured"] = len(rows)
+    result["Entry candidates"] = len(candidates)
+    result["Rejected / ambiguous"] = sum(
+        r["state"] == "BLOCKED"
+        or (
+            r["state"] is None
+            and (
+                not PLAN.fullmatch(normalize(r["raw"]))
+                or "audit only" not in r["outcome"]
+            )
+        )
+        for r in candidates
+    )
+    result["SHADOW trades"] = db.execute(
+        "SELECT count(*) FROM simulations WHERE source=? AND opened>=? AND opened<?",
+        (JITU, *window),
+    ).fetchone()[0]
+    result["SHADOW P&L"] = sum(r["gross"] for r in simulation_rows(db, window))
+    return result
+
+
 def simulation_rows(
     db: sqlite3.Connection, window: tuple[str, str], *, active: bool = False
 ) -> list[dict[str, Any]]:
@@ -1665,6 +1715,27 @@ def analytics(
         if selected_mode == "SHADOW" and selected_provider != "Spanquant"
         else []
     )
+    if selected_provider == "Trade With Jitu" or (
+        selected_provider == "All Providers" and selected_mode == "SHADOW"
+    ):
+        metrics = research_metrics(db, window)
+        st.subheader("Trade With Jitu · research")
+        st.html(
+            '<section class="ares-summary" aria-label="Jitu capture and simulation">'
+            + "".join(
+                f"<div><span>{escape(label)}</span><strong>{money(value, signed=True) if label.endswith('P&L') else value}</strong></div>"
+                for label, value in metrics.items()
+            )
+            + "</section>"
+        )
+        st.caption(
+            "Unique posts by publication date, including commentary. Candidates exclude replies. SHADOW trades count entries and gross P&L counts exits in this range."
+        )
+        if selected_mode == "LIVE":
+            st.info(
+                "Trade With Jitu is SHADOW only. Select SHADOW for simulated trade history."
+            )
+            return
     span = selected_provider != "Trade With Jitu"
     fills = realized_fills(db, selected_mode, window) if span else []
     fills.extend(paper)

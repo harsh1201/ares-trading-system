@@ -139,30 +139,47 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                 capture(lambda: recorder.sync(rows), recorder)
             room = max(0, engine.settings.quote_batch - len(active))
             wanted = active | set(sorted(warm - active)[:room])
-            previous = research_books.copy()
-            research_books.clear()
-            available = max(0, engine.settings.quote_batch - len(wanted))
-            extra = sorted(engine.research.wanted - {("NSE_FNO", x) for x in wanted})
-            research_books.update(extra[:available])
-            bse = {s for seg, s in research_books if seg == "BSE_FNO"}
-            old = {s for seg, s in previous if seg == "BSE_FNO"}
-            wanted.update(s for seg, s in research_books if seg == "NSE_FNO")
-            removed = subscribed - wanted
-            subscribed.difference_update(removed)
-            for key in removed:
+            # Reserve active and warm production coverage first. Count contracts
+            # by exchange, including when NSE and BSE use the same numeric ID.
+            primary = {("NSE_FNO", key) for key in wanted}
+            spare = max(0, settings.quote_batch - len(primary))
+            extras = set(sorted(engine.research.wanted - primary)[:spare])
+            existing = research_books | {("NSE_FNO", key) for key in subscribed}
+            removed = existing - primary - extras
+            stale = subscribed - wanted
+            for key in stale:
                 engine.quotes.discard(key)
                 quote_pending.pop(key, None)
-            if removed:
+            if stale:
                 engine.market_version += 1
-            await subscription(socket, 22, removed)
-            added = wanted - subscribed
-            subscribed.update(added)
+            # Release across BOTH segments before any add. A failed unsubscribe
+            # leaves capacity uncertain and must follow normal socket recovery.
+            for segment in ("BSE_FNO", "NSE_FNO"):
+                await subscription(
+                    socket,
+                    22,
+                    {sid for seg, sid in removed if seg == segment},
+                    segment=segment,
+                )
+            subscribed.clear()
+            subscribed.update(wanted)
+            research_books.clear()
+            research_books.update(extras & existing)
             await subscription(
-                socket, 21, added, observe_subscription if engine.native else None
+                socket,
+                21,
+                {sid for _, sid in primary - existing},
+                observe_subscription if engine.native else None,
             )
-
-            await subscription(socket, 22, old - bse, segment="BSE_FNO")
-            await subscription(socket, 21, bse - old, segment="BSE_FNO")
+            for segment in ("NSE_FNO", "BSE_FNO"):
+                if engine.subscriptions_changed.is_set():
+                    break
+                additions = {key for key in extras - existing if key[0] == segment}
+                if additions:
+                    await subscription(
+                        socket, 21, {sid for _, sid in additions}, segment=segment
+                    )
+                    research_books.update(additions)
 
     async def read_quotes() -> None:
         nonlocal warm
@@ -207,11 +224,7 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                     continue
                 received = datetime.now(UTC)
                 decoded = full_book(packet, engine.settings.market_trade_age, received)
-                if (
-                    decoded
-                    and decoded[0] in subscribed
-                    and ("NSE_FNO", decoded[0]) not in research_books
-                ):
+                if decoded and decoded[0] in subscribed:
                     security, quote = decoded
                     engine.observe_market_quote(security, quote)
                     if (
@@ -241,7 +254,14 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                         expected_segment=8,
                     )
                     seg = "NSE_FNO" if decoded else "BSE_FNO"
-                    if research and (seg, research[0]) in engine.research.wanted:
+                    if (
+                        research
+                        and (seg, research[0]) in engine.research.wanted
+                        and (
+                            (seg, research[0]) in research_books
+                            or (decoded and decoded[0] in subscribed)
+                        )
+                    ):
                         try:
                             engine.research.tick(
                                 seg,

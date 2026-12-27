@@ -131,6 +131,7 @@ class Engine:
         self.mode = Mode.SHADOW
         self.paused = ledger.setting("paused") == "true"
         self.ready_ns = 0
+        self.last_primary_ns = 0
         self.telegram_ready = False
         self.market_connected = False
         self.market_version = 0
@@ -215,16 +216,19 @@ class Engine:
             if JITU not in self.providers:
                 return "source not configured"
             try:
+                previous = self.research.wanted
                 result = self.research.ingest(
                     msg, self.paused or self.capture_only, self.current_time()
                 )
-                self.subscriptions_changed.set()
+                if previous != self.research.wanted:
+                    self.subscriptions_changed.set()
                 return result
             except Exception as exc:
                 lifecycle(
                     "research_ingress_error", logging.WARNING, error=type(exc).__name__
                 )
                 return "research ingestion failed"
+        self.last_primary_ns = perf_counter_ns()
         parser = PARSERS.get(self.settings.sources.get(msg.source, ""))
         if msg.content_protected:
             event = Event(Kind.IGNORED, "Telegram content protection; metadata only")
