@@ -13,7 +13,7 @@ from ares.ledger import MAX_ORDER_UNITS, Ledger
 from ares.market_data import Quotes
 from ares.models import IST, TELEGRAM_FUTURE_SKEW_SECONDS, Event, Kind, Message, Quote
 from ares.talos import order_lots
-from ares.trading_calendar import trading_open
+from ares.trading_calendar import eligible_expiry, trading_open
 
 JITU = -1003833055686
 
@@ -73,12 +73,12 @@ def classify(text: str) -> str:
 
 PRICE = r"(\d{1,6}(?:\.\d{1,2})?)"
 PLAN = re.compile(
-    rf"(?:F&O INTRADAY )?BUY (NIFTY|SENSEX) (CE|PE) (\d{{4,6}}) EXPIRY:? (\d{{4}}-\d{{2}}-\d{{2}}) ENTRY:? {PRICE} TARGET:? {PRICE} (?:STOP LOSS|SL):? {PRICE}( REJECTION| WAIT)?"
+    rf"(?:F&O INTRADAY )?BUY (NIFTY|SENSEX) (CE|PE) (\d{{4,6}})(?: EXPIRY:? (\d{{4}}-\d{{2}}-\d{{2}}))? ENTRY:? {PRICE} TARGET:? {PRICE} (?:STOP LOSS|SL):? {PRICE}( (?:RATIONALE: )?REJECTION| WAIT)?"
 )
 
 
 def normalize(text: str) -> str:
-    return " ".join(re.sub(r"[📊⚡🟢💰🎯🛑₹️|]", " ", text).upper().split())
+    return " ".join(re.sub(r"[📊⚡🟢💰🎯🛑📝₹️|]", " ", text).upper().split())
 
 
 def configure(db: Ledger, action: str) -> str:
@@ -339,10 +339,17 @@ class Research:
             )
         symbol, side, strike, expiry, entry, target, stop, conditional = plan.groups()
         index = self.nifty if symbol == "NIFTY" else self.sensex
-        try:
-            day = date.fromisoformat(expiry)
-        except ValueError:
-            return "invalid expiry"
+        assumed = expiry is None
+        if assumed:
+            nearest = eligible_expiry(index, now.date(), now=now) if index else None
+            if nearest is None:
+                return "no eligible expiry in verified master"
+            day = nearest
+        else:
+            try:
+                day = date.fromisoformat(expiry)
+            except ValueError:
+                return "invalid expiry"
         contract = (
             index.resolve(day, Decimal(strike), side, now.date()) if index else None
         )
@@ -370,11 +377,14 @@ class Research:
                 state,
                 reason,
                 now.isoformat(),
-                expiry,
+                day.isoformat(),
                 str(contract.tick),
                 self.allocation(entry, stop, contract.lot) if not conditional else None,
             ),
         )
+        # Keep provenance on the original message after the simulation changes state.
+        if assumed:
+            return f"{reason} (assumed nearest {symbol} expiry {day.isoformat()})"
         return reason
 
     def tick(

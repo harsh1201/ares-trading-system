@@ -74,7 +74,7 @@ def test_historical(text, kind):
     assert classify(normalize(text)) == kind
 
 
-def test_no_invented_expiry(engine):
+def test_missing_expiry_needs_eligible_chain(engine):
     assert (
         engine.ingest(
             msg(
@@ -82,7 +82,7 @@ def test_no_invented_expiry(engine):
                 "📊 F&O | ⚡ INTRADAY 🟢 BUY NIFTY PE 25550 💰 Entry: ₹120 🎯 Target: 135 🛑 Stop Loss: 112 Rejection",
             )
         )
-        == "missing expiry"
+        == "no eligible expiry in verified master"
     )
     assert "candle timeframe" in engine.ingest(
         msg(3342, "25500 call me candle close with 8 points sl")
@@ -337,3 +337,127 @@ def test_revised_price_and_snapshot(engine):
     configure(engine.ledger, "provider:jitu:on:fixed:2")
     engine.research.tick("NSE_FNO", "777", book(), NOW, False)
     assert simulation_rows(engine.ledger.db, WINDOW, active=True)[0]["units"] == 65
+
+
+@pytest.mark.parametrize(
+    "mid,symbol,side,strike,entry,target,stop,expiry,lot,security,final",
+    [
+        (3369, "NIFTY", "PE", 25550, 120, 135, 112, "2026-12-22", 65, "58601", "WAIT"),
+        (
+            3375,
+            "NIFTY",
+            "PE",
+            25400,
+            140,
+            155,
+            132,
+            "2026-12-22",
+            65,
+            "58563",
+            "BLOCKED",
+        ),
+        (
+            3379,
+            "NIFTY",
+            "PE",
+            25500,
+            130,
+            145,
+            122,
+            "2026-12-22",
+            65,
+            "58589",
+            "CANCELLED",
+        ),
+        (
+            3386,
+            "SENSEX",
+            "CE",
+            82600,
+            408,
+            450,
+            390,
+            "2026-12-24",
+            20,
+            "824991",
+            "CANCELLED",
+        ),
+    ],
+)
+def test_structured_jitu_thread(
+    engine, mid, symbol, side, strike, entry, target, stop, expiry, lot, security, final
+):
+    contract = Contract(
+        security, date.fromisoformat(expiry), D(strike), side, lot, D(".05")
+    )
+    chain = Instruments(
+        [
+            contract,
+            replace(contract, security_id="999", option="PE" if side == "CE" else "CE"),
+        ]
+    )
+    if symbol == "NIFTY":
+        engine.research.nifty = chain
+    else:
+        engine.research.sensex = chain
+    suffix = "Rejection" if symbol == "NIFTY" else "📝 Rationale: rejection"
+    text = f"📊 F&O | ⚡ INTRADAY\n🟢 BUY {symbol} {side} {strike}\n💰 Entry: ₹{entry}\n🎯 Target: ₹{target}\n🛑 Stop Loss: ₹{stop}\n{suffix}"
+    assert engine.ingest(msg(mid, text)).startswith("awaiting confirmation")
+    if mid == 3369:
+        for i, price in enumerate(("122", "125", "130", "135"), 1):
+            engine.ingest(msg(mid + i, price, mid))
+    elif mid == 3375:
+        engine.ingest(msg(3377, "Active it 130", mid))
+        engine.ingest(msg(3378, "Trade ❌", 3377))
+    else:
+        engine.ingest(msg(mid + 1, "Wait for Rejection green candle close", mid))
+        engine.ingest(msg(mid + 2, "Inactive this", mid))
+    row = engine.ledger.one("SELECT * FROM simulations")
+    assert row is not None
+    assert (row["state"], row["security"], row["expiry"], row["lot"]) == (
+        final,
+        security,
+        expiry,
+        lot,
+    )
+    original = engine.ledger.one("SELECT outcome FROM messages WHERE message=?", (mid,))
+    assert (
+        original and f"assumed nearest {symbol} expiry {expiry}" in original["outcome"]
+    )
+    assert not engine.research.wanted and not engine.ledger.all("SELECT * FROM orders")
+
+
+def test_inferred_activation_and_explicit_precedence(engine):
+    front = Contract("1", NOW.date(), D(25550), "PE", 65, D(".05"))
+    engine.research.nifty = Instruments(
+        [
+            front,
+            replace(front, security_id="2", option="CE"),
+            *engine.research.nifty.by_id.values(),
+        ]
+    )
+    text = PLAN.replace(" EXPIRY 2026-12-29", "")
+    assert "assumed nearest" in engine.ingest(msg(1, text + " REJECTION"))
+    assert engine.ingest(msg(2, "Activate", 1)) == "awaiting book"
+    engine.research.tick("NSE_FNO", "1", book(), NOW, False)
+    assert simulation_rows(engine.ledger.db, WINDOW, active=True)[0]["units"] == 65
+    assert engine.ingest(msg(3, PLAN)) == "awaiting book"
+    assert ("NSE_FNO", "777") in engine.research.wanted
+    assert engine.ingest(msg(4, PLAN.replace("12-29", "12-99"))) == "invalid expiry"
+    assert not engine.ledger.all("SELECT * FROM orders")
+
+
+def test_missing_front_strike_does_not_select_later_contract(engine):
+    front = Contract("1", NOW.date(), D(25500), "PE", 65, D(".05"))
+    engine.research.nifty = Instruments(
+        [
+            front,
+            replace(front, security_id="2", option="CE"),
+            *engine.research.nifty.by_id.values(),
+        ]
+    )
+    assert (
+        engine.ingest(msg(1, PLAN.replace(" EXPIRY 2026-12-29", "")))
+        == "contract absent from verified master"
+    )
+    assert not engine.research.wanted

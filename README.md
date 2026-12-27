@@ -129,8 +129,12 @@ The supported explicit plan grammar is illustrated by this synthetic example.
 
     BUY NIFTY PE 25550 EXPIRY 2026-12-29 ENTRY 120 TARGET 135 SL 112
 
-SENSEX uses its own BSE F&O master index and packet segment. An exact expiry is
-required. WAIT or REJECTION requires explicit activation in the same thread.
+SENSEX uses its own BSE F&O master index and packet segment. For a complete
+structured Jitu plan with no expiry, SHADOW uses the nearest eligible expiry from
+that index and records the assumption in the entry message outcome. An explicit
+expiry always takes precedence. Missing strikes never roll to a later expiry.
+WAIT and REJECTION (including Rationale: rejection) require explicit activation
+in the same thread. Price updates do not confirm an entry.
 Incomplete plans, discretionary candle rules, ambiguous updates and retrospective
 price claims stay in the audit trail. Simulations require fresh, sufficiently deep
 books. A buy uses the ask up to the stated limit. A full simulated sale uses the bid
