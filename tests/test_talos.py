@@ -149,7 +149,13 @@ class DhanBook:
                     elif self.scenario in RUNNER_LOCK_CASES:
                         self.fill(oid, 65, 95.25)
                         self.fill(oid, 130, 95.40)
-                    elif self.scenario not in {"entry-chase", "uncertain-entry"}:
+                    elif self.scenario not in {
+                        "entry-chase",
+                        "uncertain-entry",
+                        "retry503-buy",
+                        "retry503-limit",
+                        "retry503-fill",
+                    }:
                         self.fill(oid, body["quantity"], body["price"])
                 else:
                     working = sum(
@@ -224,6 +230,11 @@ class DhanBook:
             if self.scenario == "lost-put":
                 raise httpx.ReadTimeout("fixture lost acknowledgement", request=request)
         elif method == "DELETE":
+            if self.scenario.startswith("retry503") and (
+                self.scenario == "retry503-limit"
+                or sum(m == "DELETE" for m, _, _ in self.transcript) == 1
+            ):
+                return httpx.Response(503, json={"errorMessage": "fixture unavailable"})
             if (
                 self.scenario == "phase1-late-stop-fill"
                 and row["orderType"] == "STOP_LOSS"
@@ -450,6 +461,14 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "phase1-late-stop-fill",
         "phase2-adaptive-stop",
         "phase2-stop-fill-during-verification",
+        "retry503-buy",
+        "retry503-limit",
+        "retry503-fill",
+        "retry503-stop",
+        "retry503-late-stop",
+        "retry503-unreadable",
+        "providerpause-prepared",
+        "providerpause-send",
         "scheduled-three-lots",
         *sorted(RUNNER_LOCK_CASES),
     ],
@@ -459,10 +478,14 @@ def test_native_talos_lifecycle(
 ) -> None:
     async def run() -> None:
         lot_count = (
-            1
-            if broker_case
-            in {"hold-one", "telegram-time-only", "filled-stop-reported-as-limit"}
-            else 3
+            2
+            if broker_case.startswith(("retry503", "providerpause"))
+            else (
+                1
+                if broker_case
+                in {"hold-one", "telegram-time-only", "filled-stop-reported-as-limit"}
+                else 3
+            )
         )
         scheduled = broker_case == "scheduled-three-lots"
         base = make_engine(tmp_path / "shadow.sqlite3", lots=lot_count)
@@ -713,8 +736,107 @@ def test_native_talos_lifecycle(
             if broker_case == "filled-stop-reported-as-limit":
                 entry_text = entry_text.replace("LAB-472", "3315")
             assert engine.ingest(replay_message(entry_text, 1, now)) == "entry prepared"
+            if broker_case.startswith("providerpause"):
+                if broker_case == "providerpause-prepared":
+                    ledger.status("span_enabled", "off")
+                else:
+                    original_submit = adapter.submit
+
+                    async def pause_before_send(ticket, before):
+                        ledger.status("span_enabled", "off")
+                        return await original_submit(ticket, before)
+
+                    monkeypatch.setattr(adapter, "submit", pause_before_send)
+                await pump(2)
+                assert not remote.mutations
+                ledger.status("span_enabled", "on")
+                await pump(2)
+                assert not remote.mutations
+                return
             await pump(1)
             assert remote.orders["1"]["transactionType"] == "BUY"
+            if broker_case.startswith("retry503"):
+                stop_case = broker_case in {
+                    "retry503-stop",
+                    "retry503-late-stop",
+                    "retry503-unreadable",
+                }
+                oid = "2" if stop_case else "1"
+
+                def deletes():
+                    return [p for m, p, _ in remote.mutations if m == "DELETE"]
+
+                if stop_case:
+                    await pump(5)
+                    assert remote.net == remote.orders["2"]["quantity"] == 130
+                    owned = ledger.one("SELECT id FROM trades")
+                    assert owned is not None
+                    key = owned["id"]
+                    ledger.status("span_enabled", "off")
+                    with ledger.db:
+                        engine.request_close(key)
+                await pump(1, 2)
+                assert deletes() == ["orders/" + oid]
+                if broker_case == "retry503-stop":
+                    engine.recover()
+                    engine.startup_live_pending = False
+                    engine.telegram_ready = engine.native_order_access = True
+                    engine.market_state(True)
+                await pump(3, 3)
+                assert len(deletes()) == 1 and len(remote.orders) == int(oid)
+                if broker_case in {"retry503-fill", "retry503-late-stop"}:
+                    assert engine.talos
+                    original_detail = engine.talos.snapshot
+                    reads = 0
+
+                    async def fill_during_retry(order):
+                        nonlocal reads
+                        reads += 1
+                        if reads == 2:
+                            remote.fill(oid, 130, remote.orders[oid]["price"])
+                        return await original_detail(order)
+
+                    monkeypatch.setattr(engine.talos, "snapshot", fill_during_retry)
+                    await pump(1, 1)
+                    assert reads == 2
+                    monkeypatch.setattr(engine.talos, "snapshot", original_detail)
+                    await pump(5, 1)
+                    assert len(deletes()) == 1
+                    assert remote.net == (0 if stop_case else 130)
+                    assert len(remote.orders) == 2
+                    return
+                if broker_case == "retry503-unreadable":
+                    assert engine.talos
+                    original_snapshot = engine.talos.snapshot
+
+                    attempts = 0
+
+                    async def unavailable(order):
+                        from ares.broker import BrokerError
+
+                        nonlocal attempts
+                        attempts += 1
+                        if attempts == 1:
+                            return await original_snapshot(order)
+                        raise BrokerError("fixture detail unavailable")
+
+                    monkeypatch.setattr(engine.talos, "snapshot", unavailable)
+                    await pump(2, 1)
+                    assert attempts >= 2
+                    assert len(deletes()) == 1 and len(remote.orders) == 2
+                    monkeypatch.setattr(engine.talos, "snapshot", original_snapshot)
+                await pump(1, 1)
+                assert deletes() == ["orders/" + oid] * 2
+                if broker_case == "retry503-limit":
+                    await pump(5, 11)
+                    assert len(deletes()) == 3 and len(remote.orders) == 1
+                    return
+                await pump(6)
+                assert remote.orders[oid]["orderStatus"] == "CANCELLED"
+                assert remote.net == 0 and len(remote.orders) == (3 if stop_case else 1)
+                if stop_case:
+                    assert remote.orders["3"]["quantity"] == 130
+                return
             if broker_case == "uncertain-entry":
                 await pump(5, 1.0)
                 assert len(remote.orders) == 1

@@ -51,14 +51,17 @@ from ares.super_orders import (
     SuperOrderJournal,
     payload,
 )
-from ares.talos import ExitScope, TalosExecution
+from ares.talos import (
+    CANCEL_RETRY_SECONDS,
+    MAX_CANCEL_ATTEMPTS,
+    ExitScope,
+    TalosExecution,
+)
 from ares.trading_calendar import expiry_eligible, trading_open
 
 MUTATIONS = frozenset({Kind.ENTRY, Kind.EXIT, Kind.PARTIAL, Kind.STOP})
 OUTSIDE_ENTRY_BRACKET = "executable quote outside option SL/T1 bracket"
 ENTRY_LIMIT_AT_TARGET = "entry limit reaches or exceeds option T1"
-CANCEL_RETRY_SECONDS = 10
-MAX_CANCEL_ATTEMPTS = 3
 MAX_EXIT_RETRIES = 2
 URGENT_EXIT_WORKING_SECONDS = 3
 URGENT_EXIT_MAX_SLIPPAGE_TICKS = 4
@@ -1326,7 +1329,7 @@ class Engine:
             age = (now - datetime.fromisoformat(trade["opened_at"])).total_seconds()
             if trade["close_all"]:
                 return None, "entry retired: closure already requested"
-            if self.paused:
+            if self.paused or self.ledger.setting("span_enabled", "on") != "on":
                 return None, "entry retired: new entries paused"
             if trade["mode"] != self.mode:
                 return None, "entry retired: execution mode changed"

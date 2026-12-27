@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 UNFILLED = {"CANCELLED", "EXPIRED"}
 WORKING_STOP = {"PENDING", "PART_TRADED", "OPEN"}
 STABLE_STOP_DETAIL_MS = 6500
+CANCEL_RETRY_SECONDS = 10
+MAX_CANCEL_ATTEMPTS = 3
 STOP_AMEND_RETRY_DELAY = timedelta(seconds=5)
 
 
@@ -559,6 +561,7 @@ class TalosExecution:
             and policy.entry_cutoff is not None
             and local.time() < policy.entry_cutoff
             and not self.engine.paused
+            and self.db.setting("span_enabled", "on") == "on"
             and self.engine.mode == Mode.LIVE
             and not row["close_all"]
             and -TELEGRAM_FUTURE_SKEW_SECONDS
@@ -688,10 +691,34 @@ class TalosExecution:
                 self.finish_if_flat(row["id"])
         self.engine.reconcile_wakeup.set()
 
+    def cancel_due(self, order: sqlite3.Row) -> bool:
+        if not order["cancel_sent"]:
+            return True
+        if (
+            order["cancel_sent"] >= MAX_CANCEL_ATTEMPTS
+            or not order["cancel_requested_at"]
+        ):
+            return False
+        return (
+            self.now() - datetime.fromisoformat(order["cancel_requested_at"])
+        ).total_seconds() >= CANCEL_RETRY_SECONDS
+
     async def cancel(self, row: sqlite3.Row, order: sqlite3.Row, reason: str) -> None:
         remote = order["broker_id"]
-        if not remote or order["cancel_sent"]:
+        if not remote or not self.cancel_due(order):
             return
+        if order["cancel_sent"]:
+            # A failed DELETE may have succeeded remotely. Confirm this exact
+            # order, accounting for any late fills before another attempt.
+            try:
+                result = await self.snapshot(order)
+            except (BrokerError, sqlite3.IntegrityError):
+                self.engine.ready_ns = 0
+                self.engine.reconcile_wakeup.set()
+                return
+            if result.order_id != remote or result.status not in WORKING_STOP:
+                self.engine.reconcile_wakeup.set()
+                return
         generation = self.stop_mutation_generation(order)
         if not await self.verify_stop_for_mutation(order, generation):
             return
@@ -702,10 +729,20 @@ class TalosExecution:
             if not self.allowed(self.db.trade(row["id"])):
                 return False
             with self.db.db:
-                self.db.write(
-                    "UPDATE orders SET cancel_sent=1,cancel_requested_at=? WHERE id=?",
-                    (self.now().isoformat(), order["id"]),
+                changed = self.db.write(
+                    """UPDATE orders SET cancel_sent=cancel_sent+1,cancel_requested_at=?
+                    WHERE id=? AND trade=? AND broker_id=? AND cancel_sent=?
+                    AND status='OPEN' AND pending_quantity IS NULL""",
+                    (
+                        self.now().isoformat(),
+                        order["id"],
+                        row["id"],
+                        remote,
+                        order["cancel_sent"],
+                    ),
                 )
+                if changed.rowcount != 1:
+                    return False
             self.engine.ready_ns = 0
             return True
 
@@ -881,6 +918,7 @@ class TalosExecution:
         if not self.entry_allowed(row):
             if (
                 self.engine.paused
+                or self.db.setting("span_enabled", "on") != "on"
                 or self.engine.mode != Mode.LIVE
                 or row["close_all"]
                 or (
@@ -1097,6 +1135,7 @@ class TalosExecution:
         ):
             return
         if stop and stop["cancel_sent"]:
+            await self.cancel(row, stop, "SL_CANCEL_FAILED_EXIT_ABORTED")
             return
         current = Decimal(
             stop["trigger_price"] if stop else row["stop_target"] or row["option_sl"]
@@ -1306,11 +1345,13 @@ class TalosExecution:
             return
         self.note(row["id"], "EXTERNAL_REDUCTION_REQUIRES_FILL_ATTRIBUTION")
         stop = orders[0] if orders else None
-        if stop and (stop["pending_quantity"] is not None or stop["cancel_sent"]):
+        if stop and stop["pending_quantity"] is not None:
             return
         if quantity == 0:
             if stop:
                 await self.cancel(row, stop, "ORPHAN_SL_CANCEL_FAILED")
+            return
+        if stop and stop["cancel_sent"]:
             return
         tick = Decimal(row["tick"])
         if stop is None:
@@ -1360,10 +1401,11 @@ class TalosExecution:
                             self.filled(regular)
                             or row["close_all"]
                             or self.engine.paused
+                            or self.db.setting("span_enabled", "on") != "on"
                         )
                     )
                 )
-                and not regular["cancel_sent"]
+                and self.cancel_due(regular)
             ):
                 await self.cancel(
                     row,
