@@ -125,7 +125,8 @@ def connect_db(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
 
 
 class Ledger:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, retain_revisions: bool = False):
+        self.retain_revisions = retain_revisions
         self.db = connect_db(path)
         self.db.executescript(SCHEMA)
         if "erase_at" not in {
@@ -275,12 +276,16 @@ class Ledger:
                 msg.observed_at.isoformat(),
                 json.dumps(asdict(parsed), default=str, ensure_ascii=False),
                 parsed.kind,
-                msg.erase_at.isoformat() if msg.erase_at else None,
+                msg.erase_at.isoformat()
+                if msg.erase_at and not self.retain_revisions
+                else None,
             ),
         )
         return cursor.lastrowid if cursor.rowcount else None
 
     def redact_message(self, source: int, message: int) -> None:
+        if self.retain_revisions:
+            return
         with self.db:
             self.write(
                 "UPDATE messages SET raw='',event='{}',erase_at=NULL WHERE source=? AND message=?",
@@ -288,6 +293,8 @@ class Ledger:
             )
 
     def redact_expired(self) -> None:
+        if self.retain_revisions:
+            return
         with self.db:
             self.write(
                 "UPDATE messages SET raw='',event='{}',erase_at=NULL WHERE erase_at<=?",

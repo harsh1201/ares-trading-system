@@ -11,7 +11,8 @@ import pytest
 from test_independent_shadow import NOW, TRADE, Clock, book, make_engine
 from test_representative_replay import FIXTURES, replay_message
 
-from ares.ingestion import recover_messages
+from ares.ingestion import envelope, recover_messages
+from ares.ledger import Ledger
 from ares.replay import SOURCE
 
 
@@ -190,3 +191,49 @@ def test_mutations_obey_shared_future_tolerance(
         asyncio.run(run())
     finally:
         engine.ledger.db.close()
+
+
+def test_native_archive_survives_edit_deletion_and_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr("ares.ingestion.datetime", Clock)
+    monkeypatch.setattr("ares.execution.datetime", Clock)
+    path = tmp_path / "native.sqlite3"
+    engine = make_engine(path)
+    engine.ledger.db.close()
+    engine.ledger = Ledger(path, retain_revisions=True)
+    engine.market_state(True)
+    book(engine, "95.95", "96.10")
+    raw = raw_signal(FIXTURES[0], 1)
+    original = envelope(raw, False, 86400)
+    try:
+        assert engine.ingest(original) == "entry prepared"
+        asyncio.run(engine.dispatch_once())
+        owned = engine.ledger.trade(TRADE)["remaining"]
+        assert owned > 0
+        raw.edit_date = NOW
+        raw.raw_text += " "
+        engine.ingest(envelope(raw, False, 86400))
+        engine.ledger.redact_message(SOURCE, 1)
+        deletion = replace(original, operation="delete", revision="delete", text="")
+        assert engine.ingest(deletion) == "deletion recorded"
+        expired = raw_signal(FIXTURES[-1], 9, age=86401)
+        msg = envelope(expired, False, 86400, recovered=True)
+        assert not msg.text and not msg.recovered
+        engine.ingest(msg)
+        assert engine.ledger.trade(TRADE)["remaining"] == owned
+        assert not engine.ledger.trade(TRADE)["close_all"]
+        assert not engine.ledger.one("SELECT 1 FROM orders WHERE side='SELL'")
+    finally:
+        engine.ledger.db.close()
+    ledger = Ledger(path, retain_revisions=True)
+    try:
+        ledger.redact_expired()
+        rows = ledger.all(
+            "SELECT operation,raw,erase_at FROM messages WHERE message=1 ORDER BY id"
+        )
+        assert [tuple(row) for row in rows] == [
+            ("new", original.text, None),
+            ("edit", raw.raw_text, None),
+            ("delete", "", None),
+        ]
+    finally:
+        ledger.db.close()

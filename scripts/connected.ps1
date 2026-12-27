@@ -103,10 +103,68 @@ function Start-AresDashboard($State) {
     Save-AresRuntime $State
 }
 
+function Write-AresJson($Path, $Record) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Record | ConvertTo-Json -Depth 3))
+    $pending = "$Path.$([guid]::NewGuid()).tmp"
+    try {
+        $stream = [IO.File]::Open($pending, 'CreateNew', 'Write', 'None')
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        [IO.File]::Move($pending, $Path, $true)
+    } finally { [IO.File]::Delete($pending) }
+}
+
+function Test-AresRuntime($Record) {
+    if ($Record -isnot [System.Collections.IDictionary] -or
+        $Record.Profile -isnot [string] -or $Record.Profile -cnotin 'native','shadow' -or
+        ($null -ne $Record.Port -and ($Record.Port -isnot [long] -and $Record.Port -isnot [int] -or $Record.Port -ne $aresDashboardPort)) -or
+        ($Record.Dashboard -and $Record.Port -ne $aresDashboardPort)) { return $false }
+    foreach ($role in 'Collector','Dashboard') {
+        $item = $Record[$role]
+        if ($null -eq $item) { continue }
+        if ($item -isnot [System.Collections.IDictionary] -or
+            $item.Id -isnot [long] -and $item.Id -isnot [int] -or
+            $item.Id -le 0 -or $item.Id -gt [int]::MaxValue -or
+            $item.StartTicks -isnot [long] -or $item.StartTicks -le 0) { return $false }
+    }
+    return $true
+}
+
 function Save-AresRuntime($State) {
-    $pending = "$aresManifest.new"
-    $State | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $pending -Encoding utf8
-    Move-Item -LiteralPath $pending -Destination $aresManifest -Force
+    if (-not (Test-AresRuntime $State)) { throw 'Invalid ARES launcher state.' }
+    Write-AresJson $aresManifest $State
+}
+
+function Read-AresRuntime([string]$Profile) {
+    if (Test-Path -LiteralPath $aresManifest) {
+        try {
+            $record = Get-Content -LiteralPath $aresManifest -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
+            if (Test-AresRuntime $record) { return $record }
+        } catch [System.ArgumentException] { }
+    }
+    # The launcher lock covers discovery and publication. Never adopt a PID by name alone.
+    $record = @{ Profile=$Profile; Port=$aresDashboardPort }
+    $python = Get-AresGuiPython
+    foreach ($candidate in Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" -ErrorAction Stop) {
+        if ($candidate.ExecutablePath -ne $python) { continue }
+        if ($candidate.CommandLine -match '\s-m ares\.main connected-(native|shadow)\s*$') {
+            $role = 'Collector'
+            $record.Profile = $Matches[1]
+        } elseif ($candidate.CommandLine -match "\s-m streamlit run src/ares/dashboard\.py --server\.address 127\.0\.0\.1 --server\.port $aresDashboardPort --server\.headless true\s*$") {
+            $role = 'Dashboard'
+        } else { continue }
+        if ($record.ContainsKey($role)) { throw "Ambiguous ARES $role processes." }
+        $process = Get-Process -Id $candidate.ProcessId -ErrorAction Stop
+        if ($process.Path -ne $python -or
+            [Math]::Abs(($process.StartTime - $candidate.CreationDate).TotalMilliseconds) -gt 1) {
+            throw 'ARES process identity changed during recovery.'
+        }
+        $record[$role] = @{ Id=$process.Id; StartTicks=$process.StartTime.ToUniversalTime().Ticks }
+    }
+    if ($Action -ne 'status') { Save-AresRuntime $record }
+    return $record
 }
 
 function Invoke-AresTool([string]$Executable, [string[]]$Arguments) {
@@ -190,10 +248,16 @@ function Get-AresFlatStamp {
 function Test-AresClosedSessionFlat([string]$Profile, [DateTimeOffset]$Now) {
     if (-not (Test-Path -LiteralPath $aresSessionState)) { return $false }
     try {
-        $record = Get-Content -LiteralPath $aresSessionState -Raw | ConvertFrom-Json -DateKind String
-        if ($record.Profile -ne $Profile -or $record.ShadowFlat -ne $true -or $record.NativeFlat -ne $true -or
-            -not $record.FlatStamp -or $record.Phase -notin 'shutdown','recovery') { return $false }
-        $checkedAt = [DateTimeOffset]::Parse($record.CheckedAt)
+        $record = Get-Content -LiteralPath $aresSessionState -Raw | ConvertFrom-Json -DateKind String -NoEnumerate
+        if ($record -isnot [pscustomobject] -or $record.Profile -cne $Profile -or
+            $record.ShadowFlat -isnot [bool] -or -not $record.ShadowFlat -or
+            $record.NativeFlat -isnot [bool] -or -not $record.NativeFlat -or
+            $record.Profile -isnot [string] -or $record.Date -isnot [string] -or
+            $record.CheckedAt -isnot [string] -or $record.Phase -isnot [string] -or
+            $record.FlatStamp -isnot [string] -or -not $record.FlatStamp -or
+            $record.Phase -cnotin 'shutdown','recovery') { return $false }
+        $checkedAt = [DateTimeOffset]::ParseExact($record.CheckedAt, 'o', [CultureInfo]::InvariantCulture)
+        if ($record.Date -cne $checkedAt.ToString('yyyy-MM-dd')) { return $false }
         $age = $Now - $checkedAt
         $todayClose = [DateTimeOffset]::new($Now.Date.Add($aresShutdownTime), $Now.Offset)
         if ($Now.DayOfWeek -notin 'Saturday','Sunday' -and $Now -ge $todayClose -and $checkedAt -lt $todayClose) {
@@ -224,9 +288,7 @@ function Get-AresSessionState([string]$Profile, [string]$Phase, [DateTimeOffset]
         NativeFlat = $snapshot.native_flat
     }
     $report = if ($Phase -eq 'reconciliation') { $aresReconciliation } else { $aresSessionState }
-    $pending = "$report.new"
-    $record | ConvertTo-Json | Set-Content -LiteralPath $pending -Encoding utf8
-    Move-Item -LiteralPath $pending -Destination $report -Force
+    Write-AresJson $report $record
     return [bool]($snapshot.shadow_flat -and $snapshot.native_flat)
 }
 
@@ -313,10 +375,8 @@ while ($true) {
     }
 }
 try {
-    $state = if (Test-Path -LiteralPath $aresManifest) {
-        Get-Content -LiteralPath $aresManifest -Raw | ConvertFrom-Json -AsHashtable
-    } else { @{} }
     $profile = if ($Native) { 'native' } else { 'shadow' }
+    $state = Read-AresRuntime $profile
     $now = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromMinutes(330))
     $today = $now.ToString('yyyy-MM-dd')
     $inWindow = $false

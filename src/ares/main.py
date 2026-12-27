@@ -444,7 +444,7 @@ async def run(
             except BrokerError:
                 await broker.http.aclose()
                 raise ValueError("native Dhan profile could not be verified") from None
-        ledger = Ledger(path)
+        ledger = Ledger(path, retain_revisions=native_live)
         changed_shadow_account = False
         if secrets.dhan_id and secrets.dhan_token:
             account = hashlib.sha256(secrets.dhan_id.encode()).hexdigest()

@@ -22,7 +22,7 @@ For the connected ARES deployment, the operator setup window collects Telegram a
 
 The connected SHADOW collector uses a read-only broker and runs independently of the loopback dashboard. Connected SHADOW stays in capture-only until the exact expiry is configured, genuine provider-authorized messages have been validated and marked with `runtime.provider_format_confirmed`, and Dhan credentials are present. The Dhan transport allows the read-only profile and quote endpoints. The probe contract checks access and never supplies an expiry for execution.
 
-The connected dashboard shows available Telegram text within the channel retention window. Content-protected posts are represented by metadata. Telegram deletion events and the retention cleanup redact local content.
+The native ledger keeps permitted Telegram revisions received within the retention window, including edits. Deletion creates an audit event without closing a trade. SHADOW redacts deleted and expired content. Protected posts and already expired history are metadata only.
 
 Independent SHADOW management requires `product = "INTRADAY"`, `independent_exit = true`, and explicit IST entry and square-off times. A fresh Dhan Full WebSocket book triggers a full simulated exit when the best bid reaches option T1 or falls to the active option SL. Executable bid and available depth determine the simulated fill. Explicit option-premium stops only tighten. T2, ATR calculations, and model bookings do not place orders. The configured 15:00 IST entry cutoff and 15:10 IST square-off precede Dhan's published derivatives intraday times. An unavailable book can leave an exit pending. The ledger blocks new entries on later days until older managed exposure is resolved.
 

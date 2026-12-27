@@ -264,7 +264,13 @@ async def run_telegram(
                 db.status("channel", descriptor)
                 db.status(
                     "capture_permissions",
-                    "metadata only" if protected else f"text for up to {ttl} seconds",
+                    "metadata only"
+                    if protected
+                    else (
+                        "native revision history"
+                        if db.retain_revisions
+                        else f"text for up to {ttl} seconds"
+                    ),
                 )
                 if protected:
                     with db.db:
