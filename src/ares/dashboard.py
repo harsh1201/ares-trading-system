@@ -627,7 +627,12 @@ def market_is_open(now: datetime) -> bool:
     return local.weekday() < 5 and time(9, 15) <= local.time() < time(15, 30)
 
 
-def header(mode: str, online: bool) -> None:
+def header(
+    mode: str,
+    online: bool,
+    health: list[tuple[str, str, str]] | None = None,
+    market_open: bool = False,
+) -> None:
     status = pill(
         "Online" if online else "Offline", "connected" if online else "offline"
     )
@@ -638,6 +643,19 @@ def header(mode: str, online: bool) -> None:
     )
     st.html(
         f'<section class="ares-runtime" aria-label="Runtime status">{status}{mode_badge}</section>'
+    )
+
+    connections = "".join(
+        f'<span title="{escape(state)}">{pill(label, state.lower())}</span>'
+        for label, state, _ in health or []
+        if label in {"Telegram", "Dhan"}
+    )
+    market = pill(
+        "Market open" if market_open else "Market closed",
+        "connected" if market_open else "offline",
+    )
+    st.html(
+        f'<section class="ares-connections" aria-label="System health">{connections}{market}</section>'
     )
 
 
@@ -658,8 +676,6 @@ def overview(
     db: sqlite3.Connection,
     mode: str,
     window: tuple[str, str],
-    health: list[tuple[str, str, str]],
-    market_open: bool,
     positions: list[list[tuple[str, str]]],
     closed_trades: list[list[tuple[str, str]]],
 ) -> None:
@@ -670,13 +686,13 @@ def overview(
     win_rate = f"{session['wins'] / closed:.1%}" if closed else "—"
     with st.container(key="pnl_surface"):
         st.html(
-            f"""<div class="ares-pnl" title="Realized gross profit and loss"><span>Daily P&amp;L</span>
-            <strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong></div>
+            f"""<section class="ares-session"><div class="ares-pnl" title="Realized gross profit and loss"><span>Daily P&amp;L</span>
+            <strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong><small>{mode} &middot; Realized gross &middot; {datetime.now(IST):%d %b %Y}</small></div>
             <section class="ares-summary" aria-label="Session overview">
             <div><span>Open trades</span><strong>{open_count}</strong></div>
             <div><span>Closed trades</span><strong>{closed}</strong></div>
             <div><span>Win rate</span><strong>{win_rate}</strong></div>
-            </section>"""
+            </section></section>"""
         )
     with st.container(key="positions_surface"):
         st.subheader("Open positions")
@@ -695,6 +711,7 @@ def overview(
             ),
             [[row[i] for i in (2, 5, 6, 7, 8, 9, 11, 16)] for row in positions],
             "No open positions",
+            show_headers=True,
         )
     with st.container(key="closed_surface"):
         st.subheader("Today's trades")
@@ -711,19 +728,8 @@ def overview(
             ),
             [[row[i] for i in (2, 4, 6, 14, 10, 15, 13, 11)] for row in closed_trades],
             "No completed trades",
+            show_headers=True,
         )
-    connections = "".join(
-        f'<span title="{escape(state)}">{pill(label, state.lower())}</span>'
-        for label, state, _ in health
-        if label in {"Telegram", "Dhan"}
-    )
-    market = pill(
-        "Market open" if market_open else "Market closed",
-        "connected" if market_open else "offline",
-    )
-    st.html(
-        f'<section class="ares-connections" aria-label="System health">{connections}{market}</section>'
-    )
 
 
 def health_panel(title: str, rows: list[tuple[str, str, str]]) -> None:
@@ -750,8 +756,18 @@ def display_exposure(exposure: Exposure) -> None:
 
 
 def table(
-    headers: tuple[str, ...], rows: list[list[tuple[str, str]]], empty: str
+    headers: tuple[str, ...],
+    rows: list[list[tuple[str, str]]],
+    empty: str,
+    *,
+    show_headers: bool = False,
 ) -> None:
+    if not rows and show_headers:
+        headings = "".join(f'<th scope="col">{escape(label)}</th>' for label in headers)
+        st.html(
+            f'<div class="ares-table"><table><thead><tr>{headings}</tr></thead></table><div class="ares-empty">{escape(empty)}</div></div>'
+        )
+        return
     if not rows:
         if empty:
             st.html(f'<div class="ares-empty">{escape(empty)}</div>')
@@ -1171,7 +1187,7 @@ def trade_actions(
             name, reason = entry_state
             st.html(
                 f'<div class="ares-admission"><span>{escape(size)}</span>'
-                f'<b title="{escape(reason)}">{escape(name)}</b></div>'
+                f'<b title="{escape(reason)}">Entries {escape(name.lower())}</b></div>'
             )
         with st.container(width="content"):
             if paused and activates_live:
@@ -1399,16 +1415,29 @@ def history_chart(
     rows: list[dict[str, Any]], key: str, mark: str, *, by_fill: bool = False
 ) -> None:
     x_field = "at" if by_fill else "day"
-    mark_style: dict[str, Any] = {"type": mark, "color": "#7ac7b0"}
+    mark_style: dict[str, Any] = {"type": mark, "color": "#92acf0"}
     if by_fill:
         mark_style["interpolate"] = "step-after"
     st.vega_lite_chart(
         spec={
             "data": {"values": rows},
-            "height": 136,
+            "height": 180,
             "background": "transparent",
             "mark": mark_style,
             "encoding": {
+                **(
+                    {
+                        "color": {
+                            "condition": {
+                                "test": "datum.Daily < 0",
+                                "value": "#e98b91",
+                            },
+                            "value": "#58c59b",
+                        }
+                    }
+                    if key == "Daily"
+                    else {}
+                ),
                 "x": {
                     "field": x_field,
                     "type": "temporal",
@@ -1438,7 +1467,7 @@ def history_chart(
             "config": {
                 "axis": {
                     "labelColor": "#a1a8b1",
-                    "gridColor": "#252c32",
+                    "gridColor": "#22252b",
                     "tickColor": "transparent",
                     "domain": False,
                 },
@@ -1740,8 +1769,8 @@ def native_execution_details(path: Path, quote_age: float) -> None:
 
 def monitor() -> None:
     with st.container(key="masthead"):
-        brand_col, runtime_col, account_col, settings_col = st.columns(
-            [1.15, 3.75, 1.45, 0.7], gap="small", vertical_alignment="center"
+        brand_col, account_col, runtime_col, settings_col = st.columns(
+            [0.8, 1.65, 4.5, 0.95], gap="small", vertical_alignment="center"
         )
         with brand_col:
             st.html(
@@ -1847,7 +1876,7 @@ def monitor() -> None:
         )
         secret = load_secrets().control
         with runtime_col:
-            header(mode, online)
+            header(mode, online, health, market_open)
         with settings_col:
             with st.popover("Settings"):
                 st.subheader(
@@ -2014,7 +2043,7 @@ def monitor() -> None:
                     activates_live=live_pending and mode != "LIVE",
                     paused=status.get("paused") == "true",
                     entry_state=entry_state,
-                    size=next_quantity.partition(" · ")[0],
+                    size=next_quantity.removesuffix(" · units unverified"),
                     secret=secret,
                 )
             if config_error:
@@ -2042,8 +2071,6 @@ def monitor() -> None:
                 db,
                 performance_mode,
                 window,
-                health,
-                market_open,
                 trade_rows(db, status, marks, index, open_only=True),
                 trade_rows(
                     db,
