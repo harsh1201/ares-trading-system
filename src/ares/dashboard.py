@@ -1598,7 +1598,7 @@ def paper_table(rows: list[dict[str, Any]]) -> list[list[tuple[str, str]]]:
             money(float(r["buy"])),
             "—",
             money(float(r["stop"])),
-            money(float(r["target"])),
+            money(float(r["target"])) if r["target"] else "Trailing",
             money(float(r["sell"])) if r["sell"] else "—",
             money(pnl, signed=True),
             r["state"],

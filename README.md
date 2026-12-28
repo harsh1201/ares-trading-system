@@ -134,14 +134,18 @@ structured Jitu plan with no expiry, SHADOW uses the nearest eligible expiry fro
 that index and records the assumption in the entry message outcome. An explicit
 expiry always takes precedence. Missing strikes never roll to a later expiry.
 Jitu SHADOW uses research assumptions recorded with the message. A missing
-index requires unambiguous same-session context within 90 minutes. WAIT alone
-requires thread activation. REJECTION requires a completed green one-minute
-option LTP candle with low <= entry < close. For timed green instructions,
-10:04 denotes the candle ending at 10:05 IST. The first eligible full minute
-starts at 10:05. Only observed feed samples contribute. Gaps can prevent entry.
-Confirmed candles use a fresh ask with sufficient depth. Ordinary limit plans
-retain their price cap. Relative stops use the simulated fill and an omitted
-target defaults to 2R. Cancellation voids a pending entry. Price reports and
+index uses the strike and side in the eligible master, with recent unambiguous
+same-session context (90 minutes) to resolve ties. An explicit strike direction
+wins over conflicting side commentary. Identical edits are archived without
+changing the plan. For rejection, require a completed green one-minute option
+LTP candle closing above the entry. For timed calls, 10:04 denotes the candle
+ending at 10:05 IST. The first eligible full minute starts at 10:05. Only
+observed samples contribute. Gaps can prevent confirmation. The close is the
+reference and a fresh ask with sufficient depth is the simulated fill. Complete
+ordinary limit plans retain their price cap. Missing stops use the candle low.
+Relative stops use the simulated fill. When both are offered, take the tighter
+valid stop. Without a target, trail the highest executable bid by the initial
+risk distance, never lowering the stop. Cancellation voids a pending entry. Price reports and
 one-lot partial instructions do not close trades. Full exits use available
 bids at stop, target, explicit close, emergency or session square-off.
 Ambiguous instructions stay in the audit trail.

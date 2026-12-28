@@ -84,7 +84,7 @@ def test_missing_expiry_needs_eligible_chain(engine):
         )
         == "no eligible expiry in verified master"
     )
-    assert "candle timeframe" in engine.ingest(
+    assert "unsupported" in engine.ingest(
         msg(3342, "25500 call me candle close with 8 points sl")
     )
     assert not engine.research.wanted
@@ -484,12 +484,12 @@ def bar(engine, minute, opening, low, close, *, sensex=False):
         premium(engine, minute, sec, price, price + 1, sensex=sensex)
 
 
-def test_candle_reclaim_and_fresh_ask(engine):
-    assert "reclaim" in engine.ingest(msg(1, PLAN + " REJECTION"))
-    assert "reclaim" in engine.ingest(msg(2, "ACTIVATE", 1))
-    bar(engine, 0, 121, 121, 124)
+def test_candle_above_and_fresh_ask(engine):
+    assert "green" in engine.ingest(msg(1, PLAN + " REJECTION"))
+    assert "green" in engine.ingest(msg(2, "ACTIVATE", 1))
+    bar(engine, 0, 118, 118, 120)
     bar(engine, 1, 122, 119, 118)
-    bar(engine, 2, 119, 118, 121)
+    bar(engine, 2, 121, 121, 122)
     assert not simulation_rows(engine.ledger.db, WINDOW, active=True)
     premium(engine, 3, 0, 122, 123)
     row = simulation_rows(engine.ledger.db, WINDOW, active=True)[0]
@@ -511,33 +511,35 @@ def sensex_chain(engine):
     )
 
 
-def test_timed_premium_context_relative_stop_and_two_r(engine):
+def test_timed_premium_context_relative_stop_and_trail(engine):
     sensex_chain(engine)
-    assert "ambiguous" in engine.ingest(msg(10, TIMED_PUT))
+
     engine.ingest(msg(11, "Aaj Sensex ki Expiry h Hero Zero ke liye Ready ho?"))
     outcome = engine.ingest(msg(12, TIMED_PUT))
-    assert "assumed SENSEX from #11" in outcome and "2R" in outcome
+    assert "assumed SENSEX from #11" in outcome and "trail" in outcome
     assert "2026-12-24" in outcome
     bar(engine, 4, 400, 399, 404, sensex=True)
     bar(engine, 5, 406, 405, 411, sensex=True)
     assert not simulation_rows(engine.ledger.db, WINDOW, active=True)
     premium(engine, 6, 0, 411, 412, sensex=True)
     r = simulation_rows(engine.ledger.db, WINDOW, active=True)[0]
-    assert (r["buy"], r["stop"], r["target"], r["units"]) == ("412", "397", "442", 20)
+    assert (r["buy"], r["stop"], r["target"], r["units"]) == ("412", "397", None, 20)
     for i in range(3):
         engine.ingest(msg(13 + i, str(430 + 20 * i), 12))
     assert not simulation_rows(engine.ledger.db, WINDOW)
     premium(engine, 7, 0, 444, 444, sensex=True)
-    assert simulation_rows(engine.ledger.db, WINDOW)[0]["sell"] == "443"
+    assert simulation_rows(engine.ledger.db, WINDOW, active=True)[0]["stop"] == "428"
+    premium(engine, 8, 0, 428, 429, sensex=True)
+    assert simulation_rows(engine.ledger.db, WINDOW)[0]["sell"] == "428"
 
 
 def test_context_conflict_and_age(engine):
     sensex_chain(engine)
     engine.ingest(msg(1, "Aaj Sensex ki Expiry h"))
     engine.ingest(msg(2, PLAN + " REJECTION"))
-    assert "ambiguous" in engine.ingest(msg(3, TIMED_PUT))
+    assert "strike and master" in engine.ingest(msg(3, TIMED_PUT))
     later = NOW + timedelta(minutes=91)
-    assert "ambiguous" in engine.research.ingest(
+    assert "strike and master" in engine.research.ingest(
         msg(4, TIMED_PUT, sent_at=later), False, later
     )
 
@@ -565,3 +567,125 @@ def test_no_confirmation_from_incomplete_evidence(engine, case):
     )
     assert not simulation_rows(engine.ledger.db, WINDOW, active=True)
     assert not engine.ledger.all("SELECT * FROM orders")
+
+
+def december_chain(engine):
+    front = Contract("777", date(2026, 12, 29), D(25450), "PE", 65, D(".05"))
+    engine.research.nifty = Instruments(
+        [front, replace(front, option="CE", security_id="778")]
+    )
+
+
+def test_dec28_first(engine):
+    december_chain(engine)
+    text = "F&O | INTRADAY BUY Nifty PE 25450 Entry: 110 Target: 125 Stop Loss: 102 Rationale: rejection"
+    assert "above 110" in engine.ingest(msg(3422, text))
+    assert "identical" in engine.ingest(
+        msg(3422, text, operation="edit", revision="edit")
+    )
+    engine.ingest(msg(3423, "Wait for green candle close above 110", 3422))
+    bar(engine, 0, 111, 111, 113)
+    premium(engine, 1, 0, 113, 114)
+    engine.ingest(msg(3426, "116, book partial quantity", 3423))
+    r = engine.ledger.one("select * from simulations")
+    assert (r["entry"], r["buy"], r["stop"], r["target"], r["units"]) == (
+        "113",
+        "114",
+        "102",
+        "125",
+        65,
+    )
+    premium(engine, 2, 0, 125, 126)
+    assert simulation_rows(engine.ledger.db, WINDOW)[0]["gross"] == 715
+    assert not engine.ledger.all("select * from orders")
+
+
+@pytest.mark.parametrize("low,expected", [(116, 116), (108, 112), (119, 112)])
+def test_dec28_second(engine, low, expected):
+    december_chain(engine)
+    text = "25450 PUT me 11:44 ki candle close ke baad green candle banne par call side entry with 8 points sl or same green candle low"
+    now = NOW.replace(hour=11, minute=44, second=4)
+    outcome = engine.research.ingest(msg(3427, text, sent_at=now), False, now)
+    assert "PUT overrides CALL" in outcome and "trail" in outcome
+
+    def tick(minute, sec, price, ask):
+        stamp = now.replace(minute=minute, second=sec)
+        engine.research.tick(
+            "NSE_FNO",
+            "777",
+            replace(book(ask - 1, ask), ltp=D(price)),
+            stamp,
+            False,
+            int(stamp.timestamp()),
+        )
+
+    for sec, price in [(0, 119), (20, low), (40, 121), (59, 121)]:
+        tick(45, sec, price, price + 1)
+    tick(46, 0, 120, 120)
+    row = simulation_rows(engine.ledger.db, WINDOW, active=True)[0]
+    assert (row["label"], row["buy"], row["stop"], row["target"]) == (
+        "NIFTY 25450 PE",
+        "120",
+        str(expected),
+        None,
+    )
+    assert paper_table([row])
+    tick(46, 1, 130, 131)
+    tick(46, 2, 129, 130)
+    assert engine.ledger.one("select stop from simulations")["stop"] == str(
+        expected + 10
+    )
+    tick(46, 3, expected + 10, expected + 11)
+    assert simulation_rows(engine.ledger.db, WINDOW)[0]["sell"] == str(expected + 10)
+    assert not engine.ledger.all("select * from orders")
+
+
+def test_missing_levels_and_changed_edit(engine):
+    december_chain(engine)
+    text = "BUY PE 25450"
+    assert "confirmation low" in engine.ingest(msg(1, text))
+    engine.ingest(msg(2, text))
+    engine.ingest(msg(2, text + " SL 100", revision="edit", operation="edit"))
+    bar(engine, 0, 110, 109, 114)
+    premium(engine, 1, 0, 114, 115)
+    assert (
+        engine.ledger.one("select stop from simulations where root=1")["stop"] == "109"
+    )
+    assert (
+        engine.ledger.one("select state from simulations where root=2")["state"]
+        == "BLOCKED"
+    )
+
+
+@pytest.mark.parametrize(
+    "strike,side,text",
+    [
+        (
+            25500,
+            "CE",
+            "25500 call me 9:54 ki candle close hone ke baad green candle banne par call side entry with 8 points sl",
+        ),
+        (
+            25700,
+            "PE",
+            "25700 put me 11:24 ki candle close ke baad green candle banne par PUT side entry with 8 points sl Thodi risky hai entry",
+        ),
+        (
+            82800,
+            "PE",
+            "82800 put me 10:04 ki candle close ke baad green candle banne par PUT side entry with 15 points sl",
+        ),
+    ],
+)
+def test_historical_timed_strikes(engine, strike, side, text):
+    front = Contract("777", date(2026, 12, 29), D(strike), "PE", 65, D(".05"))
+    chain = Instruments([front, replace(front, option="CE", security_id="778")])
+    if strike == 82800:
+        engine.research.sensex = chain
+    else:
+        engine.research.nifty = chain
+    assert "first full green" in engine.ingest(msg(1, text))
+    assert engine.ledger.one("select label from simulations")["label"].endswith(
+        f"{strike} {side}"
+    )
+    assert engine.ingest(msg(2, "Inactive this", 1)) == "cancelled"
