@@ -268,12 +268,14 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                                 *research,
                                 received,
                                 engine.paused or engine.capture_only,
+                                TRADE_TIME.unpack_from(packet, 14)[0],
                             )
                             if (seg, research[0]) not in engine.research.wanted:
                                 engine.subscriptions_changed.set()
                         except Exception as exc:
                             lifecycle("research_quote_error", error=type(exc).__name__)
 
+    engine.research.minutes.clear()
     engine.market_state(True)
     engine.subscriptions_changed.set()
     if recorder is not None:

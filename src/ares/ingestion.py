@@ -244,6 +244,7 @@ async def research_delivery(engine: Engine, inbox: ResearchInbox) -> None:
             lifecycle("jitu_delivery_error", logging.WARNING, error=type(exc).__name__)
         finally:
             inbox.task_done()
+            engine.research.delivery_pending = not inbox.empty()
 
 
 def research_window(now: datetime) -> bool:
@@ -376,6 +377,7 @@ async def run_telegram(
             stamp = event.message.edit_date or event.message.date
             historical = live_since is None or stamp < live_since
             if event.chat_id == JITU:
+                engine.research.delivery_pending = True
                 offer_research(inbox, event.message, historical, policies[JITU])
                 return
             db.status("telegram_last_delivery", utc())

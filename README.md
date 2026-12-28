@@ -133,13 +133,18 @@ SENSEX uses its own BSE F&O master index and packet segment. For a complete
 structured Jitu plan with no expiry, SHADOW uses the nearest eligible expiry from
 that index and records the assumption in the entry message outcome. An explicit
 expiry always takes precedence. Missing strikes never roll to a later expiry.
-WAIT and REJECTION (including Rationale: rejection) require explicit activation
-in the same thread. Price updates do not confirm an entry.
-Incomplete plans, discretionary candle rules, ambiguous updates and retrospective
-price claims stay in the audit trail. Simulations require fresh, sufficiently deep
-books. A buy uses the ask up to the stated limit. A full simulated sale uses the bid
-at a stop, single target, explicit full close or emergency. Unspecified partial
-bookings do not imply a fraction. Research never infers a closing price.
+Jitu SHADOW uses research assumptions recorded with the message. A missing
+index requires unambiguous same-session context within 90 minutes. WAIT alone
+requires thread activation. REJECTION requires a completed green one-minute
+option LTP candle with low <= entry < close. For timed green instructions,
+10:04 denotes the candle ending at 10:05 IST. The first eligible full minute
+starts at 10:05. Only observed feed samples contribute. Gaps can prevent entry.
+Confirmed candles use a fresh ask with sufficient depth. Ordinary limit plans
+retain their price cap. Relative stops use the simulated fill and an omitted
+target defaults to 2R. Cancellation voids a pending entry. Price reports and
+one-lot partial instructions do not close trades. Full exits use available
+bids at stop, target, explicit close, emergency or session square-off.
+Ambiguous instructions stay in the audit trail.
 
 Dynamic sizing uses a per-entry capital ceiling and the configured TALOS risk and lot
 limits. Spanquant LIVE is also bounded by available funds and the selected lot count.

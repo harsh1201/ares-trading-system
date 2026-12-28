@@ -3,7 +3,7 @@
 import re
 import tomllib
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -50,9 +50,13 @@ def registry(cfg: Settings) -> dict[int, Provider]:
 
 
 def classify(text: str) -> str:
+    if re.match(r"AAJ (?:NIFTY|SENSEX) KI EXPIRY\b", text) and not re.search(
+        r"\b(VIP|JOIN|ACCOUNT OPEN|HTTPS?)\b", text
+    ):
+        return "context"
     if re.search(r"\b(VIP|JOIN|ACCOUNT OPEN|HTTPS?)\b", text):
         return "information"
-    if re.search(r"\bINACTIVE\b|\bCANCEL\b", text):
+    if re.search(r"\bINACTIVE\b|\bCANCEL(?:LED|ED)?\b", text):
         return "cancel"
     if re.search(r"\bBUY\b.*\b(CE|PE|CALL|PUT)\b", text):
         return (
@@ -73,8 +77,35 @@ def classify(text: str) -> str:
 
 PRICE = r"(\d{1,6}(?:\.\d{1,2})?)"
 PLAN = re.compile(
-    rf"(?:F&O INTRADAY )?BUY (NIFTY|SENSEX) (CE|PE) (\d{{4,6}})(?: EXPIRY:? (\d{{4}}-\d{{2}}-\d{{2}}))? ENTRY:? {PRICE} TARGET:? {PRICE} (?:STOP LOSS|SL):? {PRICE}( (?:RATIONALE: )?REJECTION| WAIT)?"
+    rf"(?:F&O INTRADAY )?BUY (NIFTY|SENSEX) (CE|PE) (\d{{4,6}})(?: EXPIRY:? (\d{{4}}-\d{{2}}-\d{{2}}))? ENTRY:? {PRICE}(?: TARGET:? {PRICE})? (?:STOP LOSS|SL):? {PRICE}( (?:RATIONALE: )?REJECTION| WAIT)?"
 )
+
+
+TIMED = re.compile(
+    rf"(?:(NIFTY|SENSEX) )?(\d{{4,6}}) (CALL|PUT) ME (?:READY RAHNA )?"
+    rf"(\d{{1,2}}):([0-5]\d) KI CANDLE CLOSE (?:HONE )?KE BAAD GREEN CANDLE BANNE PAR "
+    rf"(?:(CALL|PUT) SIDE ENTRY )?WITH {PRICE} POINTS? SL(?: THODI RISKY HAI ENTRY)?"
+)
+
+
+@dataclass
+class Minute:
+    start: int
+    first: int
+    last: int
+    opening: Decimal
+    low: Decimal
+    close: Decimal
+    continuous: bool = True
+
+    def confirmed(self, level: Decimal | None) -> bool:
+        return (
+            self.continuous
+            and self.first - self.start <= 5
+            and self.last - self.start >= 55
+            and self.close > self.opening
+            and (level is None or self.low <= level < self.close)
+        )
 
 
 def normalize(text: str) -> str:
@@ -115,6 +146,9 @@ class Research:
     ):
         self.db, self.cfg, self.nifty = db, cfg, nifty
         self.sensex: Instruments | None = None
+        self.minutes: dict[int, Minute] = {}
+        self.delivery_pending = False
+        self.cutoff = (cfg.live or cfg.shadow).square_off or time(15, 10)
         self.books = Quotes(cfg.quote_age, 128)
         self.wanted: set[tuple[str, str]] = set()
         self.default = registry(cfg).get(JITU, Provider("", "", True, 1)).lots
@@ -125,7 +159,7 @@ class Research:
                 pass
         with db.db:
             db.write(
-                "UPDATE simulations SET state='BLOCKED',reason='restart before fill' WHERE state='ARMED'"
+                "UPDATE simulations SET state='BLOCKED',reason='restart before fill' WHERE state='ARMED' OR (state='WAIT' AND reason IN ('green','reclaim'))"
             )
         self.refresh()
 
@@ -143,7 +177,7 @@ class Research:
                     paused,
                     paused,
                     local.date().isoformat(),
-                    local.time() >= time(15, 10),
+                    local.time() >= self.cutoff,
                     now.isoformat(),
                     self.cfg.max_age,
                 ),
@@ -151,6 +185,13 @@ class Research:
         self.refresh()
 
     def refresh(self) -> None:
+        if self.minutes:
+            waiting = {
+                r["root"]
+                for r in self.db.all("SELECT root FROM simulations WHERE state='WAIT'")
+            }
+            for root in self.minutes.keys() - waiting:
+                self.minutes.pop(root)
         self.pending = bool(
             self.db.one(
                 "SELECT 1 FROM simulations WHERE state IN ('WAIT','ARMED') LIMIT 1"
@@ -159,7 +200,8 @@ class Research:
         self.wanted = {
             (r["segment"], r["security"])
             for r in self.db.all(
-                "SELECT segment,security FROM simulations WHERE state IN ('ARMED','OPEN','EXIT')"
+                """SELECT segment,security FROM simulations WHERE state IN ('ARMED','OPEN','EXIT')
+                OR (state='WAIT' AND reason IN ('green','reclaim'))"""
             )
         }
 
@@ -225,6 +267,65 @@ class Research:
         self.refresh()
         return reason
 
+    def context(self, now: datetime, mid: int) -> tuple[str, str] | None:
+        """Use only prior same-day, authenticated Jitu index calls or expiry notices."""
+        evidence: dict[str, str] = {}
+        since = max(
+            now - timedelta(minutes=90),
+            now.replace(hour=0, minute=0, second=0, microsecond=0),
+        )
+        for r in self.db.all(
+            """SELECT message,raw FROM messages WHERE source=? AND sender=? AND message<?
+          AND operation='new' AND julianday(sent_at) BETWEEN julianday(?) AND julianday(?)
+          AND outcome NOT LIKE '%audit only%' AND outcome NOT LIKE '%untrusted%' ORDER BY message""",
+            (JITU, JITU, mid, since.isoformat(), now.isoformat()),
+        ):
+            text = normalize(r["raw"])
+            if not (
+                PLAN.fullmatch(text)
+                or TIMED.fullmatch(text)
+                or re.match(r"AAJ (?:NIFTY|SENSEX) KI EXPIRY\b", text)
+            ):
+                continue
+            for symbol in re.findall(r"\b(?:NIFTY|SENSEX)\b", text):
+                evidence[symbol] = str(r["message"])
+        return next(iter(evidence.items())) if len(evidence) == 1 else None
+
+    def completed(
+        self,
+        root: int,
+        earliest: datetime,
+        now: datetime,
+        stamp: int,
+        ltp: Decimal,
+        level: Decimal | None,
+    ) -> Minute | None:
+        start = stamp - stamp % 60
+        if (
+            start < earliest.timestamp()
+            or stamp > now.timestamp()
+            or now.timestamp() - stamp > self.cfg.market_trade_age
+        ):
+            return None
+        bar = self.minutes.get(root)
+        if bar and stamp < bar.last:
+            return None
+        if bar and start == bar.start:
+            bar.continuous &= stamp - bar.last <= self.cfg.market_trade_age
+            bar.last = stamp
+            bar.close = ltp
+            bar.low = min(bar.low, ltp)
+            return None
+        self.minutes[root] = Minute(start, stamp, stamp, ltp, ltp, ltp)
+        if (
+            bar
+            and bar.start + 60 == start
+            and now.timestamp() - start <= self.cfg.max_age
+            and bar.confirmed(level)
+        ):
+            return bar
+        return None
+
     def allocation(self, entry: str, stop: str, lot: int) -> int:
         return size(
             self.db,
@@ -241,11 +342,22 @@ class Research:
     ) -> str:
         db = self.db
         key = (JITU, root)
+        if kind == "context":
+            return "index context only"
         row = db.one("SELECT * FROM simulations WHERE source=? AND root=?", key)
         if (
             row
             and kind == "cancel"
-            and text in {"INACTIVE THIS", "CANCEL", "CANCEL ENTRY"}
+            and text
+            in {
+                "INACTIVE THIS",
+                "INACTIVE",
+                "CANCEL",
+                "CANCEL THIS",
+                "CANCEL ENTRY",
+                "CANCELLED",
+                "CANCELED",
+            }
         ):
             if row["state"] in {"WAIT", "ARMED"}:
                 db.write(
@@ -268,6 +380,8 @@ class Research:
             )
             return "pending instructions changed"
         if row and row["state"] == "OPEN":
+            if kind == "partial" and row["units"] == row["lot"]:
+                return "one lot; no partial booking"
             if kind == "exit":
                 db.write(
                     "UPDATE simulations SET state='EXIT',reason='explicit exit' WHERE source=? AND root=?",
@@ -300,12 +414,16 @@ class Research:
                 return "no pending confirmation"
             if not row["stamp"].startswith(now.date().isoformat()):
                 return "expired plan"
+            if row["reason"] == "green":
+                return "waiting for timed green candle"
             if text not in {"ACTIVATE", "ACTIVE", f"ACTIVE IT {row['entry']}"}:
                 db.write(
                     "UPDATE simulations SET state='BLOCKED',reason='ambiguous or revised entry' WHERE source=? AND root=?",
                     key,
                 )
                 return "ambiguous or revised entry"
+            if row["reason"] == "reclaim":
+                return "waiting for green reclaim"
             db.write(
                 "UPDATE simulations SET state='ARMED',units=?,stamp=?,reason='awaiting book' WHERE source=? AND root=?",
                 (
@@ -318,7 +436,40 @@ class Research:
         if root != mid:
             return "no eligible root plan"
         plan = PLAN.fullmatch(text)
-        if not plan:
+        timed = TIMED.fullmatch(text)
+        assumptions = []
+        earliest = now
+        if timed:
+            symbol, strike, direction, hour, minute, repeat, stop = timed.groups()
+            if repeat and direction != repeat:
+                return "conflicting option directions"
+            if not 9 <= int(hour) <= 15:
+                return "invalid candle time"
+            after = now.replace(
+                hour=int(hour), minute=int(minute), second=0, microsecond=0
+            ) + timedelta(minutes=1)
+            earliest = max(now, after)
+            if earliest.time() >= self.cutoff:
+                return "outside confirmation window"
+            if not symbol:
+                context = self.context(now, mid)
+                if not context:
+                    return "missing or ambiguous recent underlying"
+                symbol, source = context
+                assumptions.append(f"assumed {symbol} from #{source}")
+            side = "CE" if direction == "CALL" else "PE"
+            expiry = entry = target = None
+            conditional = "GREEN"
+            assumptions.append(
+                f"first full green 1m option LTP from {earliest:%H:%M:%S} IST; SL fill minus {stop}"
+            )
+        elif plan:
+            symbol, side, strike, expiry, entry, target, stop, conditional = (
+                plan.groups()
+            )
+            if conditional and "REJECTION" in conditional:
+                assumptions.append("1m option LTP green reclaim")
+        else:
             missing = [
                 label
                 for label, pattern in (
@@ -337,10 +488,11 @@ class Research:
                 if missing
                 else "unsupported or ambiguous plan"
             )
-        symbol, side, strike, expiry, entry, target, stop, conditional = plan.groups()
+        if not target:
+            assumptions.append("assumed 2R from ask fill")
         index = self.nifty if symbol == "NIFTY" else self.sensex
         assumed = expiry is None
-        if assumed:
+        if expiry is None:
             nearest = eligible_expiry(index, now.date(), now=now) if index else None
             if nearest is None:
                 return "no eligible expiry in verified master"
@@ -355,12 +507,22 @@ class Research:
         )
         if not contract:
             return "contract absent from verified master"
-        if not Decimal(0) < Decimal(stop) < Decimal(entry) < Decimal(target) or any(
-            Decimal(v) % contract.tick for v in (stop, entry, target)
+        if (
+            Decimal(stop) <= 0
+            or (entry and Decimal(stop) >= Decimal(entry))
+            or (entry and target and Decimal(entry) >= Decimal(target))
+            or any(Decimal(v) % contract.tick for v in (stop, entry, target) if v)
         ):
             return "invalid stop, entry or target"
         state = "WAIT" if conditional else "ARMED"
         reason = "awaiting confirmation" if conditional else "awaiting book"
+        rule = (
+            "green"
+            if timed
+            else "reclaim"
+            if conditional and "REJECTION" in conditional
+            else reason
+        )
         db.write(
             """INSERT INTO simulations(source,root,account,label,segment,security,lot,entry,stop,target,state,reason,stamp,expiry,tick,units)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -375,20 +537,28 @@ class Research:
                 stop,
                 target,
                 state,
-                reason,
-                now.isoformat(),
+                rule,
+                earliest.isoformat(),
                 day.isoformat(),
                 str(contract.tick),
-                self.allocation(entry, stop, contract.lot) if not conditional else None,
+                self.allocation(entry, stop, contract.lot)
+                if entry and not conditional
+                else None,
             ),
         )
         # Keep provenance on the original message after the simulation changes state.
         if assumed:
-            return f"{reason} (assumed nearest {symbol} expiry {day.isoformat()})"
-        return reason
+            assumptions.insert(0, f"assumed nearest {symbol} expiry {day.isoformat()}")
+        return reason + (" (" + "; ".join(assumptions) + ")" if assumptions else "")
 
     def tick(
-        self, segment: str, security: str, q: Quote, now: datetime, paused: bool
+        self,
+        segment: str,
+        security: str,
+        q: Quote,
+        now: datetime,
+        paused: bool,
+        trade_time: int | None = None,
     ) -> None:
         key = segment + ":" + security
         now = now.astimezone(UTC)
@@ -400,7 +570,7 @@ class Research:
         ask, bid = q.ask_qty, q.bid_qty
         with db.db:
             for r in db.all(
-                "SELECT * FROM simulations WHERE segment=? AND security=? AND state IN ('ARMED','OPEN','EXIT') ORDER BY root",
+                "SELECT * FROM simulations WHERE segment=? AND security=? AND (state IN ('ARMED','OPEN','EXIT') OR (state='WAIT' AND reason IN ('green','reclaim'))) ORDER BY root",
                 (segment, security),
             ):
                 root = r["root"]
@@ -411,42 +581,96 @@ class Research:
                     )
                     continue
                 stop = Decimal(r["stop"])
-                if r["state"] == "ARMED":
+                if r["state"] in {"WAIT", "ARMED"}:
+                    if self.delivery_pending:
+                        continue
+                    candle = r["state"] == "WAIT"
+                    since = datetime.fromisoformat(r["stamp"])
+                    if candle:
+                        if not q.ltp or not q.ltp.is_finite() or q.ltp <= 0:
+                            continue
+                        bar = self.completed(
+                            root,
+                            since,
+                            now,
+                            trade_time
+                            if trade_time is not None
+                            else int(now.timestamp()),
+                            q.ltp,
+                            Decimal(r["entry"]) if r["reason"] == "reclaim" else None,
+                        )
+                        if bar is None:
+                            continue
+                        self.minutes.pop(root, None)
+                        evidence = f" | confirmed {datetime.fromtimestamp(bar.start, IST):%H:%M} IST O={bar.opening} L={bar.low} C={bar.close} ask={q.ask}"
+                        db.write(
+                            "UPDATE messages SET outcome=outcome||? WHERE source=? AND message=? AND operation='new'",
+                            (evidence, JITU, root),
+                        )
+                        if r["reason"] == "green":
+                            stop = q.ask - stop
                     if (
                         paused
                         or db.setting("jitu_enabled", "on") != "on"
                         or not in_session(local)
-                        or (now - datetime.fromisoformat(r["stamp"])).total_seconds()
-                        > self.cfg.max_age
+                        or local.time() >= self.cutoff
+                        or (
+                            not candle
+                            and (now - since).total_seconds() > self.cfg.max_age
+                        )
                     ):
                         db.write(
                             "UPDATE simulations SET state='BLOCKED',reason='expired or paused' WHERE root=?",
                             (root,),
                         )
                         continue
-                    if q.bid <= stop:
+                    if stop <= 0 or q.bid <= stop:
                         db.write(
                             "UPDATE simulations SET state='BLOCKED',reason='stop crossed' WHERE root=?",
                             (root,),
                         )
                         continue
-                    if q.ask > Decimal(r["entry"]):
+                    if not candle and q.ask > Decimal(r["entry"]):
                         continue
-                    units = r["units"]
+                    target = (
+                        Decimal(r["target"])
+                        if r["target"]
+                        else q.ask + 2 * (q.ask - stop)
+                    )
+                    if q.ask >= target or q.ask % Decimal(r["tick"]):
+                        db.write(
+                            "UPDATE simulations SET state='BLOCKED',reason='invalid ask or target already reached' WHERE root=?",
+                            (root,),
+                        )
+                        continue
+                    units = (
+                        self.allocation(str(q.ask), str(stop), r["lot"])
+                        if candle
+                        else r["units"]
+                    )
                     if not 0 < units <= MAX_ORDER_UNITS or ask < units:
                         db.write(
-                            "UPDATE simulations SET reason='insufficient capital or ask depth' WHERE root=?",
-                            (root,),
+                            "UPDATE simulations SET state=?,reason='insufficient capital or ask depth' WHERE root=?",
+                            ("BLOCKED" if candle else "ARMED", root),
                         )
                         continue
                     ask -= units
                     db.write(
-                        "UPDATE simulations SET state='OPEN',units=?,buy=?,opened=?,reason='' WHERE root=?",
-                        (units, str(q.ask), now.isoformat(), root),
+                        "UPDATE simulations SET state='OPEN',units=?,buy=?,opened=?,stop=?,target=?,reason='' WHERE root=?",
+                        (
+                            units,
+                            str(q.ask),
+                            now.isoformat(),
+                            str(stop),
+                            str(target),
+                            root,
+                        ),
                     )
                 else:
                     reason = r["reason"] or (
-                        "SL"
+                        "intraday square-off"
+                        if local.time() >= self.cutoff
+                        else "SL"
                         if q.bid <= stop
                         else "Target"
                         if q.bid >= Decimal(r["target"])

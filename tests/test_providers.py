@@ -92,7 +92,7 @@ def test_missing_expiry_needs_eligible_chain(engine):
 
 def test_lifecycle(engine):
     db = engine.ledger
-    assert engine.ingest(msg(1, PLAN + " rejection")) == "awaiting confirmation"
+    assert engine.ingest(msg(1, PLAN + " WAIT")) == "awaiting confirmation"
     engine.ingest(msg(2, "ready", 1))
     assert engine.ingest(msg(3, "ACTIVATE", 2)) == "awaiting book"
     assert engine.ingest(msg(3, "ACTIVATE", 2)) == "duplicate revision"
@@ -106,7 +106,7 @@ def test_lifecycle(engine):
     assert simulation_rows(db.db, WINDOW, active=True)[0]["units"] == 65
     assert engine.ingest(msg(4, "SL TO 118", 3)) == "stop tightened"
     engine.ingest(msg(1, "", operation="delete", revision="delete"))
-    assert engine.ingest(msg(5, "book partially", 4)).startswith("unspecified")
+    assert engine.ingest(msg(5, "book partially", 4)) == "one lot; no partial booking"
     assert not db.all("SELECT * FROM orders")
     assert not db.active()
     configure(db, "provider:jitu:on:fixed:3")
@@ -424,7 +424,8 @@ def test_structured_jitu_thread(
     assert (
         original and f"assumed nearest {symbol} expiry {expiry}" in original["outcome"]
     )
-    assert not engine.research.wanted and not engine.ledger.all("SELECT * FROM orders")
+    assert bool(engine.research.wanted) == (final == "WAIT")
+    assert not engine.ledger.all("SELECT * FROM orders")
 
 
 def test_inferred_activation_and_explicit_precedence(engine):
@@ -437,7 +438,7 @@ def test_inferred_activation_and_explicit_precedence(engine):
         ]
     )
     text = PLAN.replace(" EXPIRY 2026-12-29", "")
-    assert "assumed nearest" in engine.ingest(msg(1, text + " REJECTION"))
+    assert "assumed nearest" in engine.ingest(msg(1, text + " WAIT"))
     assert engine.ingest(msg(2, "Activate", 1)) == "awaiting book"
     engine.research.tick("NSE_FNO", "1", book(), NOW, False)
     assert simulation_rows(engine.ledger.db, WINDOW, active=True)[0]["units"] == 65
@@ -461,3 +462,106 @@ def test_missing_front_strike_does_not_select_later_contract(engine):
         == "contract absent from verified master"
     )
     assert not engine.research.wanted
+
+
+TIMED_PUT = "82900 put me ready rahna 10:04 ki candle close ke baad green candle banne par with 15 points sl"
+
+
+def premium(engine, minute, sec, ltp, ask, *, sensex=False, quantity=500):
+    now = NOW.replace(minute=minute, second=sec)
+    engine.research.tick(
+        "BSE_FNO" if sensex else "NSE_FNO",
+        "777",
+        replace(book(ask - 1, ask, quantity), ltp=D(ltp)),
+        now,
+        False,
+        int(now.timestamp()),
+    )
+
+
+def bar(engine, minute, opening, low, close, *, sensex=False):
+    for sec, price in [(0, opening), (20, low), (40, close), (59, close)]:
+        premium(engine, minute, sec, price, price + 1, sensex=sensex)
+
+
+def test_candle_reclaim_and_fresh_ask(engine):
+    assert "reclaim" in engine.ingest(msg(1, PLAN + " REJECTION"))
+    assert "reclaim" in engine.ingest(msg(2, "ACTIVATE", 1))
+    bar(engine, 0, 121, 121, 124)
+    bar(engine, 1, 122, 119, 118)
+    bar(engine, 2, 119, 118, 121)
+    assert not simulation_rows(engine.ledger.db, WINDOW, active=True)
+    premium(engine, 3, 0, 122, 123)
+    row = simulation_rows(engine.ledger.db, WINDOW, active=True)[0]
+    assert (row["buy"], row["stop"], row["target"]) == ("123", "112", "135")
+    engine.ingest(msg(3, "₹150", 1))
+    engine.ingest(msg(4, "Book partially", 1))
+    engine.research.tick(
+        "NSE_FNO", "777", book(125, 126), NOW.replace(hour=15, minute=10), False
+    )
+    closed = simulation_rows(engine.ledger.db, WINDOW)[0]
+    assert closed["reason"] == "intraday square-off" and closed["gross"] == 130
+    assert not engine.ledger.all("SELECT * FROM orders")
+
+
+def sensex_chain(engine):
+    front = Contract("777", date(2026, 12, 24), D(82900), "PE", 20, D(".05"))
+    engine.research.sensex = Instruments(
+        [front, replace(front, security_id="888", option="CE")]
+    )
+
+
+def test_timed_premium_context_relative_stop_and_two_r(engine):
+    sensex_chain(engine)
+    assert "ambiguous" in engine.ingest(msg(10, TIMED_PUT))
+    engine.ingest(msg(11, "Aaj Sensex ki Expiry h Hero Zero ke liye Ready ho?"))
+    outcome = engine.ingest(msg(12, TIMED_PUT))
+    assert "assumed SENSEX from #11" in outcome and "2R" in outcome
+    assert "2026-12-24" in outcome
+    bar(engine, 4, 400, 399, 404, sensex=True)
+    bar(engine, 5, 406, 405, 411, sensex=True)
+    assert not simulation_rows(engine.ledger.db, WINDOW, active=True)
+    premium(engine, 6, 0, 411, 412, sensex=True)
+    r = simulation_rows(engine.ledger.db, WINDOW, active=True)[0]
+    assert (r["buy"], r["stop"], r["target"], r["units"]) == ("412", "397", "442", 20)
+    for i in range(3):
+        engine.ingest(msg(13 + i, str(430 + 20 * i), 12))
+    assert not simulation_rows(engine.ledger.db, WINDOW)
+    premium(engine, 7, 0, 444, 444, sensex=True)
+    assert simulation_rows(engine.ledger.db, WINDOW)[0]["sell"] == "443"
+
+
+def test_context_conflict_and_age(engine):
+    sensex_chain(engine)
+    engine.ingest(msg(1, "Aaj Sensex ki Expiry h"))
+    engine.ingest(msg(2, PLAN + " REJECTION"))
+    assert "ambiguous" in engine.ingest(msg(3, TIMED_PUT))
+    later = NOW + timedelta(minutes=91)
+    assert "ambiguous" in engine.research.ingest(
+        msg(4, TIMED_PUT, sent_at=later), False, later
+    )
+
+
+@pytest.mark.parametrize("case", ["gap", "cancel", "stale", "shallow", "queued"])
+def test_no_confirmation_from_incomplete_evidence(engine, case):
+    engine.ingest(msg(1, PLAN + " REJECTION"))
+    if case == "gap":
+        premium(engine, 0, 0, 119, 120)
+        premium(engine, 0, 59, 121, 122)
+    else:
+        bar(engine, 0, 119, 119, 121)
+    if case == "cancel":
+        engine.ingest(msg(2, "Wait for green candle close", 1))
+        assert engine.ingest(msg(3, "Inactive this", 2)) == "cancelled"
+    if case == "queued":
+        engine.research.delivery_pending = True
+    premium(
+        engine,
+        1,
+        10 if case == "stale" else 0,
+        121,
+        122,
+        quantity=1 if case == "shallow" else 130,
+    )
+    assert not simulation_rows(engine.ledger.db, WINDOW, active=True)
+    assert not engine.ledger.all("SELECT * FROM orders")
