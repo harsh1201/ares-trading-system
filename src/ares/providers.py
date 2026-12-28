@@ -11,7 +11,15 @@ from ares.config import ROOT, Settings
 from ares.instruments import Instruments
 from ares.ledger import MAX_ORDER_UNITS, Ledger
 from ares.market_data import Quotes
-from ares.models import IST, TELEGRAM_FUTURE_SKEW_SECONDS, Event, Kind, Message, Quote
+from ares.models import (
+    DHAN_FUTURE_SKEW_SECONDS,
+    IST,
+    TELEGRAM_FUTURE_SKEW_SECONDS,
+    Event,
+    Kind,
+    Message,
+    Quote,
+)
 from ares.talos import order_lots
 from ares.trading_calendar import eligible_expiry, trading_open
 
@@ -317,7 +325,7 @@ class Research:
         start = stamp - stamp % 60
         if (
             start < earliest.timestamp()
-            or stamp > now.timestamp()
+            or stamp > now.timestamp() + DHAN_FUTURE_SKEW_SECONDS
             or now.timestamp() - stamp > self.cfg.market_trade_age
         ):
             return None

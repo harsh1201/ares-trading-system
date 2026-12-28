@@ -16,7 +16,7 @@ from websockets.exceptions import WebSocketException
 from ares.execution import Engine
 from ares.ledger import ACTIVE
 from ares.market_recorder import capture
-from ares.models import Quote, elapsed_ms
+from ares.models import DHAN_FUTURE_SKEW_SECONDS, Quote, elapsed_ms
 from ares.runtime_log import lifecycle
 
 HEADER = Struct("<BHBI")
@@ -29,7 +29,6 @@ BATCH = 100
 NIFTY_INDEX = 13
 TICKER = Struct("<BHBIfI")
 WARM_BOOK_LIMIT = 12
-DHAN_FUTURE_SKEW_SECONDS = 5
 
 
 class MarketSocket(Protocol):

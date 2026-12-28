@@ -730,3 +730,65 @@ def test_model_c_completed_closes(engine):
     tick(4, 1, "143")
     assert simulation_rows(engine.ledger.db, WINDOW)[0]["sell"] == "142.05"
     assert not engine.ledger.all("select * from orders")
+
+
+@pytest.mark.parametrize("skew,accepted", [(0, True), (3, True), (5, True), (6, False)])
+@pytest.mark.parametrize("entry", [True, False], ids=["entry", "model_c"])
+def test_jitu_exchange_skew(engine, skew, accepted, entry):
+    plan = PLAN.replace(" Target: 135", "")
+    engine.ingest(msg(1, plan + " REJECTION" if entry else plan))
+    if not entry:
+        engine.research.tick("NSE_FNO", "777", book(), NOW, False)
+
+    def tick(second, price):
+        exchange = NOW + timedelta(minutes=1, seconds=second)
+        engine.research.tick(
+            "NSE_FNO",
+            "777",
+            replace(book(price, price + 1), ltp=D(price)),
+            exchange - timedelta(seconds=skew),
+            False,
+            int(exchange.timestamp()),
+        )
+
+    for sec, price in (
+        [(0, 119), (20, 120), (40, 121), (59, 121)]
+        if entry
+        else [(0, 130), (20, 133), (40, 135), (59, 136)]
+    ):
+        tick(sec, price)
+    before = engine.ledger.one("select state,stop from simulations")
+    assert before["state"] == ("WAIT" if entry else "OPEN")
+    assert before["stop"] == "112"
+    tick(60, 121 if entry else 136)
+    row = engine.ledger.one("select state,stop,buy from simulations")
+    if entry:
+        assert row["state"] == ("OPEN" if accepted else "WAIT")
+        assert row["buy"] == ("122" if accepted else None)
+    else:
+        assert row["state"] == "OPEN"
+        assert row["stop"] == ("120" if accepted else "112")
+    assert not engine.ledger.all("select * from orders")
+
+
+def test_jitu_rejects_stale_and_out_of_order_ticks(engine):
+    research = engine.research
+
+    def sample(stamp, age):
+        traded = NOW + timedelta(seconds=stamp)
+        research.completed(
+            1,
+            NOW,
+            traded + timedelta(seconds=age),
+            int(traded.timestamp()),
+            D(120 + stamp),
+            None,
+        )
+
+    sample(0, research.cfg.market_trade_age + 1)
+    assert not research.minutes
+    sample(4, -3)
+    sample(3, -2)
+    assert research.minutes[1].close == 124
+    sample(59, 0)
+    assert not research.minutes[1].continuous
