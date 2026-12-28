@@ -1,6 +1,6 @@
 # Native execution Phase 1 candidate
 
-Baseline is Git commit `8948b72`. The candidate requires separate approval before merge or deployment.
+Historical engineering record for the Phase 1 candidate based on Git commit `8948b72`. The metrics and approval wording below describe that review, not current production or LIVE eligibility. For the maintained operating rules, see the [README](../README.md).
 
 ## Dhan request budgets
 
