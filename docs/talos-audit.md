@@ -1,6 +1,8 @@
-# TALOS production acceptance audit
+# TALOS production acceptance audit (historical)
 
-## Verdict
+This preserves the original December 15–16 acceptance audit and its contemporaneous evidence limits. Its verdict below is not the standing production authorization or the current runtime state. See [current operating rules](talos-parity.md) and the [README runbook](../README.md); market-session readiness still requires fresh evidence.
+
+## Original verdict
 
 **LIVE acceptance is blocked.** The reviewed code has stronger order ownership, recovery visibility and audit coverage. No available evidence establishes the native account's regular STOP_LOSS amendment behavior or proves order safety under all exchange interleavings. The broker-verification gate remains required. This review used the supplied Problem Brief, ADR and Coding Agent Prompt, the existing repository, official Dhan material, and retained sanitized evidence. The separate TALOS checkout was unavailable.
 

@@ -1,6 +1,6 @@
 # ARES Trading System
 
-ARES processes Telegram signals for single-leg NIFTY CE and PE purchases. The read-only connected SHADOW profile and gated native Dhan normal-order profile use separate account-bound ledgers. Each trade retains its execution mode and filled quantity.
+ARES processes Telegram signals for single-leg intraday option purchases. Spanquant uses the gated native Dhan TALOS path for NIFTY CE and PE. Trade With Jitu supports NIFTY and SENSEX in a separate SHADOW-only simulation path. The original connected SHADOW profile and the native profile use separate account-bound ledgers; Jitu simulations live in the native ledger but never enter its broker order queue. Each trade retains its execution mode and filled quantity.
 
 ## Local setup and fixture demo
 
@@ -18,7 +18,7 @@ Run `.\scripts\ares.ps1 demo-dashboard` in a second terminal and open [the local
 
 ## Connect real data in SHADOW
 
-For the connected ARES deployment, the operator setup window collects Telegram and optional Dhan credentials without echo. Windows restricts the project-local `data/private/` directory to the launching user. The Telegram session and credentials stay there. On first setup, enter the exact provider channel title. Setup verifies the private broadcast channel, saves its identity in `data/channel.json`, and writes its signed ID into local configuration. The collector checks both local values before subscribing.
+For the connected ARES deployment, use an authorized Telegram session and the verified private-channel identity in `data/channel.json` and local configuration. Windows restricts the project-local `data/private/` directory to the launching user. The collector checks the signed channel ID, title and identity before subscribing. Dhan credentials are provisioned by the external Token Manager; do not run credential-writing onboarding or change the provisioned credential.
 
 The connected SHADOW collector uses a read-only broker and runs independently of the loopback dashboard. Connected SHADOW stays in capture-only until the exact expiry is configured, genuine provider-authorized messages have been validated and marked with `runtime.provider_format_confirmed`, and Dhan credentials are present. The Dhan transport allows the read-only profile and quote endpoints. The probe contract checks access and never supplies an expiry for execution.
 
@@ -95,12 +95,12 @@ During startup, preflight, audits, debugging, and recovery, report authenticatio
 ```powershell
 .\.venv\Scripts\ruff.exe format --check src tests
 .\.venv\Scripts\ruff.exe check src tests
-.\.venv\Scripts\mypy.exe src tests
+.\.venv\Scripts\mypy.exe src
 .\.venv\Scripts\python.exe -m pytest --basetemp data/pytest
 .\scripts\ares.ps1 benchmark -Samples 500
 ```
 
-The benchmark uses a temporary SQLite WAL ledger and fixture depth. It includes durable writes and reports nearest-rank percentiles in milliseconds. See [architecture and operating behavior](docs/architecture.md) for the scope of the measurements and the recovery rules.
+Run mypy against production source; test typing can be checked separately with `mypy src tests`. The benchmark uses a temporary SQLite WAL ledger and fixture depth, includes durable writes and reports nearest-rank percentiles in milliseconds. See [architecture and operating behavior](docs/architecture.md) for the scope of the measurements and the recovery rules.
 
 
 ## Release-candidate verification
@@ -113,11 +113,11 @@ The native scoped account reads have their own four-request-per-second pacing la
 
 ARES continues checking each signal's executable book, account scope and fresh capital before dispatch. Signed manual LIVE controls remain available.
 
-## Provider development branch
+## Multi-provider operation
 
 The private settings and verified private-channel record continue to identify Spanquant.
-The optional public source in `providers.toml` is pinned to Trade With Jitu. It uses the
-same authenticated Telegram client and has a separate history cursor. The provider
+The optional secondary source in `providers.toml` is pinned to Trade With Jitu,
+enabled with a one-lot default. It uses the same authenticated Telegram client and has a separate history cursor. The provider
 checkbox pauses entries while capture and open-position management continue. The
 terminal mode and lot selector belong to Spanquant. An explicitly selected SHADOW
 mode persists until a signed LIVE request passes the existing gates. Global pause and
@@ -136,22 +136,31 @@ expiry always takes precedence. Missing strikes never roll to a later expiry.
 Jitu SHADOW uses research assumptions recorded with the message. A missing
 index uses the strike and side in the eligible master, with recent unambiguous
 same-session context (90 minutes) to resolve ties. An explicit strike direction
-wins over conflicting side commentary. Identical edits are archived without
-changing the plan. For rejection, require a completed green one-minute option
-LTP candle closing above the entry. For timed calls, 10:04 denotes the candle
-ending at 10:05 IST. The first eligible full minute starts at 10:05. Only
-observed samples contribute. Gaps can prevent confirmation. The close is the
-reference and a fresh ask with sufficient depth is the simulated fill. Complete
-ordinary limit plans retain their price cap. Missing stops use the candle low.
+wins over conflicting side commentary. Identical-text edits are archived without
+changing the plan. Material changes to a pending root plan block it. Historical
+and recovered Jitu entry messages are audit-only; do not replay them as new
+entries. For rejection, require a completed green one-minute option LTP candle
+closing above the entry. For timed calls, 10:04 denotes the candle
+ending at 10:05 IST. The first eligible full minute cannot start before 10:05 or
+before the signal was received. Only
+observed samples contribute; a candle must begin within its first five seconds,
+have coverage through at least second 55, and be followed by the next minute.
+Exchange timestamps use the same five-second future-skew allowance as the Dhan
+Full feed, while stale and out-of-order samples and excessive gaps remain fenced.
+The close is the reference and a fresh ask with sufficient depth is the simulated
+fill. Complete ordinary limit plans retain their price cap. Missing stops use the candle low.
 Explicit provider stops take priority even when a candle low is offered.
 Relative stops use the simulated fill. Jitu SHADOW Model C keeps explicit
 targets. For targetless trades, R is the initial fill-to-stop distance.
 A completed one-minute option close at or above +2R raises the stop to
 at least breakeven. Trail 2R behind the highest completed close, including
 the activation close, without loosening a tighter stop.
-Cancellation voids a pending entry. Price reports and
-one-lot partial instructions do not close trades. Full exits use available
-bids at stop, target, explicit close, emergency or session square-off.
+Cancellation voids a pending entry. Price reports and one-lot partial instructions
+do not close trades. Full exits use available bids at stop, target, explicit close,
+emergency or session square-off. An insufficient bid leaves an exit pending; do
+not infer a fill without depth. Restart blocks armed or candle-waiting entries and
+rebuilds candle aggregation from new observations; existing simulated stops persist.
+The native shutdown guard does not hold the collector open for SHADOW-only exposure.
 Ambiguous instructions stay in the audit trail.
 
 Dynamic sizing uses a per-entry capital ceiling and the configured TALOS risk and lot
@@ -172,6 +181,9 @@ after primary messages. Overflow is logged and missed revisions may be unavailab
 Jitu history scans run outside 09:00–15:35 IST at minute intervals with separate
 backoff. Identity verification still runs on connection. Spanquant retains its
 existing recovery interval. Shared transport outages can still affect both sources.
+The Full-feed recorder is scoped to owned LIVE trades and NIFTY index ticks, not
+a complete Jitu tick archive.
+Historical candle replay and mock regressions are not proof of executable fills.
 
 Analytics counts distinct posts by publication date, excluding deletion events and
 repeat revisions. Only root instructions count as candidates. Ambiguous or blocked
