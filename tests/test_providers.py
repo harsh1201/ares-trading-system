@@ -528,9 +528,12 @@ def test_timed_premium_context_relative_stop_and_trail(engine):
         engine.ingest(msg(13 + i, str(430 + 20 * i), 12))
     assert not simulation_rows(engine.ledger.db, WINDOW)
     premium(engine, 7, 0, 444, 444, sensex=True)
-    assert simulation_rows(engine.ledger.db, WINDOW, active=True)[0]["stop"] == "428"
-    premium(engine, 8, 0, 428, 429, sensex=True)
-    assert simulation_rows(engine.ledger.db, WINDOW)[0]["sell"] == "428"
+    assert simulation_rows(engine.ledger.db, WINDOW, active=True)[0]["stop"] == "397"
+    bar(engine, 7, 444, 442, 443, sensex=True)
+    premium(engine, 8, 0, 440, 441, sensex=True)
+    assert simulation_rows(engine.ledger.db, WINDOW, active=True)[0]["stop"] == "413"
+    premium(engine, 8, 1, 412, 413, sensex=True)
+    assert simulation_rows(engine.ledger.db, WINDOW)[0]["sell"] == "412"
 
 
 def test_context_conflict_and_age(engine):
@@ -600,7 +603,7 @@ def test_dec28_first(engine):
     assert not engine.ledger.all("select * from orders")
 
 
-@pytest.mark.parametrize("low,expected", [(116, 116), (108, 112), (119, 112)])
+@pytest.mark.parametrize("low,expected", [(116, 112), (108, 112), (119, 112)])
 def test_dec28_second(engine, low, expected):
     december_chain(engine)
     text = "25450 PUT me 11:44 ki candle close ke baad green candle banne par call side entry with 8 points sl or same green candle low"
@@ -632,11 +635,9 @@ def test_dec28_second(engine, low, expected):
     assert paper_table([row])
     tick(46, 1, 130, 131)
     tick(46, 2, 129, 130)
-    assert engine.ledger.one("select stop from simulations")["stop"] == str(
-        expected + 10
-    )
-    tick(46, 3, expected + 10, expected + 11)
-    assert simulation_rows(engine.ledger.db, WINDOW)[0]["sell"] == str(expected + 10)
+    assert engine.ledger.one("select stop from simulations")["stop"] == str(expected)
+    tick(46, 3, expected, expected + 1)
+    assert simulation_rows(engine.ledger.db, WINDOW)[0]["sell"] == str(expected)
     assert not engine.ledger.all("select * from orders")
 
 
@@ -689,3 +690,43 @@ def test_historical_timed_strikes(engine, strike, side, text):
         f"{strike} {side}"
     )
     assert engine.ingest(msg(2, "Inactive this", 1)) == "cancelled"
+
+
+def test_model_c_completed_closes(engine):
+    engine.ingest(
+        msg(
+            1,
+            PLAN.replace("120", "116.85")
+            .replace(" Target: 135", "")
+            .replace("112", "108.85"),
+        )
+    )
+
+    def tick(m, sec, value):
+        price = D(value)
+        premium(engine, m, sec, price, price + D(".05"))
+
+    def stop():
+        return D(engine.ledger.one("select stop from simulations")["stop"])
+
+    tick(0, 0, "116.80")
+    for sec, v in [(20, "153"), (40, "131"), (59, "132.80")]:
+        tick(0, sec, v)
+    tick(1, 0, "134")
+    assert stop() == D("108.85")
+    for sec in (20, 40, 59):
+        tick(1, sec, "132.85")
+    assert stop() == D("108.85")
+    tick(2, 0, "133")
+    assert stop() == D("116.85")
+    for sec in (20, 40, 59):
+        tick(2, sec, "160")
+    tick(3, 0, "155")
+    assert stop() == 144
+    for sec in (20, 40, 59):
+        tick(3, sec, "150")
+    tick(4, 0, "149")
+    assert stop() == 144
+    tick(4, 1, "143")
+    assert simulation_rows(engine.ledger.db, WINDOW)[0]["sell"] == "142.05"
+    assert not engine.ledger.all("select * from orders")

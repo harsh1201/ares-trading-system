@@ -98,12 +98,12 @@ class Minute:
     close: Decimal
     continuous: bool = True
 
-    def confirmed(self, level: Decimal | None) -> bool:
+    def confirmed(self, level: Decimal | None, *, entry: bool) -> bool:
         return (
             self.continuous
             and self.first - self.start <= 5
             and self.last - self.start >= 55
-            and self.close > self.opening
+            and (not entry or self.close > self.opening)
             and (level is None or level < self.close)
         )
 
@@ -188,7 +188,9 @@ class Research:
         if self.minutes:
             waiting = {
                 r["root"]
-                for r in self.db.all("SELECT root FROM simulations WHERE state='WAIT'")
+                for r in self.db.all(
+                    "SELECT root FROM simulations WHERE state='WAIT' OR (state='OPEN' AND target IS NULL)"
+                )
             }
             for root in self.minutes.keys() - waiting:
                 self.minutes.pop(root)
@@ -309,6 +311,8 @@ class Research:
         stamp: int,
         ltp: Decimal,
         level: Decimal | None,
+        *,
+        entry: bool = True,
     ) -> Minute | None:
         start = stamp - stamp % 60
         if (
@@ -331,7 +335,7 @@ class Research:
             bar
             and bar.start + 60 == start
             and now.timestamp() - start <= self.cfg.max_age
-            and bar.confirmed(level)
+            and bar.confirmed(level, entry=entry)
         ):
             return bar
         return None
@@ -476,7 +480,11 @@ class Research:
             if stop:
                 assumptions.append(
                     f"SL fill minus {stop}"
-                    + (" or candle low, tighter valid" if alternative else "")
+                    + (
+                        "; explicit SL takes priority over candle low"
+                        if alternative
+                        else ""
+                    )
                 )
         elif plan:
             symbol, side, strike, expiry, entry, target, stop, conditional = (
@@ -494,7 +502,7 @@ class Research:
         if not stop:
             assumptions.append("assumed SL at confirmation low")
         if not target:
-            assumptions.append("trail highest bid by initial risk")
+            assumptions.append("Model C: trail completed 1m closes by 2R from +2R")
         try:
             explicit = date.fromisoformat(expiry) if expiry else None
         except ValueError:
@@ -534,7 +542,7 @@ class Research:
         if not contract:
             return "contract absent from verified master"
         if (
-            (stop and rule != "alternative" and Decimal(stop) <= 0)
+            (stop and Decimal(stop) <= 0)
             or (entry and stop and Decimal(stop) >= Decimal(entry))
             or (entry and target and Decimal(entry) >= Decimal(target))
             or any(Decimal(v) % contract.tick for v in (stop, entry, target) if v)
@@ -586,6 +594,7 @@ class Research:
             return
         local = now.astimezone(IST)
         db = self.db
+        stamp = trade_time if trade_time is not None else int(now.timestamp())
         ask, bid = q.ask_qty, q.bid_qty
         with db.db:
             for r in db.all(
@@ -612,15 +621,12 @@ class Research:
                             root,
                             since,
                             now,
-                            trade_time
-                            if trade_time is not None
-                            else int(now.timestamp()),
+                            stamp,
                             q.ltp,
                             Decimal(r["entry"]) if r["entry"] else None,
                         )
                         if bar is None:
                             continue
-                        self.minutes.pop(root, None)
                         evidence = f" | confirmed {datetime.fromtimestamp(bar.start, IST):%H:%M} IST O={bar.opening} L={bar.low} C={bar.close} ask={q.ask}"
                         db.write(
                             "UPDATE messages SET outcome=outcome||? WHERE source=? AND message=? AND operation='new'",
@@ -630,15 +636,6 @@ class Research:
                             stop = bar.low
                         elif r["reason"] in {"green", "alternative"}:
                             stop = q.ask - stop
-                            if r["reason"] == "alternative":
-                                stop = max(
-                                    (
-                                        v
-                                        for v in (stop, bar.low)
-                                        if 0 < v < q.bid and not v % Decimal(r["tick"])
-                                    ),
-                                    default=Decimal(0),
-                                )
                         db.write(
                             "UPDATE simulations SET entry=? WHERE source=? AND root=?",
                             (str(bar.close), JITU, root),
@@ -685,6 +682,22 @@ class Research:
                             ("BLOCKED" if candle else "ARMED", root),
                         )
                         continue
+                    if (
+                        not candle
+                        and not r["target"]
+                        and q.ltp
+                        and q.ltp.is_finite()
+                        and q.ltp > 0
+                    ):
+                        self.completed(
+                            root,
+                            now.replace(second=0, microsecond=0),
+                            now,
+                            stamp,
+                            q.ltp,
+                            None,
+                            entry=False,
+                        )
                     ask -= units
                     db.write(
                         "UPDATE simulations SET state='OPEN',units=?,buy=?,opened=?,stop=?,reason=? WHERE root=?",
@@ -702,20 +715,31 @@ class Research:
                         r["state"] == "OPEN"
                         and not r["target"]
                         and r["reason"].startswith("Trail by ")
+                        and q.ltp
+                        and q.ltp.is_finite()
+                        and q.ltp > 0
                     ):
-                        candidate = q.bid - Decimal(
-                            r["reason"].removeprefix("Trail by ")
+                        risk = Decimal(r["reason"].removeprefix("Trail by "))
+                        activation = Decimal(r["buy"]) + 2 * risk
+                        bar = self.completed(
+                            root,
+                            datetime.fromisoformat(r["opened"]).replace(
+                                second=0, microsecond=0
+                            ),
+                            now,
+                            stamp,
+                            q.ltp,
+                            None,
+                            entry=False,
                         )
-                        if (
-                            candidate > stop
-                            and bid >= r["units"]
-                            and not candidate % Decimal(r["tick"])
-                        ):
-                            stop = candidate
-                            db.write(
-                                "UPDATE simulations SET stop=? WHERE source=? AND root=?",
-                                (str(stop), JITU, root),
-                            )
+                        if bar and bar.close >= activation:
+                            candidate = bar.close - 2 * risk
+                            if candidate > stop and not candidate % Decimal(r["tick"]):
+                                stop = candidate
+                                db.write(
+                                    "UPDATE simulations SET stop=? WHERE source=? AND root=?",
+                                    (str(stop), JITU, root),
+                                )
                     reason = (
                         r["reason"]
                         if r["state"] == "EXIT"

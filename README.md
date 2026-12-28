@@ -143,9 +143,13 @@ ending at 10:05 IST. The first eligible full minute starts at 10:05. Only
 observed samples contribute. Gaps can prevent confirmation. The close is the
 reference and a fresh ask with sufficient depth is the simulated fill. Complete
 ordinary limit plans retain their price cap. Missing stops use the candle low.
-Relative stops use the simulated fill. When both are offered, take the tighter
-valid stop. Without a target, trail the highest executable bid by the initial
-risk distance, never lowering the stop. Cancellation voids a pending entry. Price reports and
+Explicit provider stops take priority even when a candle low is offered.
+Relative stops use the simulated fill. Jitu SHADOW Model C keeps explicit
+targets. For targetless trades, R is the initial fill-to-stop distance.
+A completed one-minute option close at or above +2R raises the stop to
+at least breakeven. Trail 2R behind the highest completed close, including
+the activation close, without loosening a tighter stop.
+Cancellation voids a pending entry. Price reports and
 one-lot partial instructions do not close trades. Full exits use available
 bids at stop, target, explicit close, emergency or session square-off.
 Ambiguous instructions stay in the audit trail.
