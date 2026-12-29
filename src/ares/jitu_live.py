@@ -44,8 +44,10 @@ class JituLive:
             and not e.research.delivery_pending
             and self.db.setting("jitu_health") == "connected"
             and self.db.setting("jitu_enabled", "on") == "on"
-            and self.db.setting("jitu_style", "fixed") == "fixed"
-            and self.db.setting("jitu_fixed", str(e.providers[JITU].lots)) == "1"
+            and (
+                self.db.setting("jitu_style") == "capital"
+                or self.db.setting("jitu_fixed", str(e.providers[JITU].lots)) == "1"
+            )
         )
 
     def admit(self, r: sqlite3.Row, q: Quote, stop: Decimal, now: datetime) -> None:
@@ -138,6 +140,11 @@ class JituLive:
                     else "JITU_ABSOLUTE",
                 ),
             )
+            if db.setting("jitu_style") == "capital":
+                db.write(
+                    "UPDATE trades SET sizing=? WHERE id=?",
+                    (db.setting("jitu_capital", "0"), key),
+                )
             oid = db.intent(key, Side.BUY, contract.lot)
             db.write(
                 "UPDATE simulations SET state='ROUTED' WHERE source=? AND root=?",

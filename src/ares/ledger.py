@@ -6,6 +6,7 @@ import json
 import sqlite3
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from time import time
 from uuid import uuid4
@@ -152,7 +153,7 @@ class Ledger:
         }:
             self.write("ALTER TABLE latency ADD COLUMN observed_at TEXT")
         trade_columns = {row["name"] for row in self.all("PRAGMA table_info(trades)")}
-        for column in ("account_scope", "sizing"):
+        for column in ("account_scope", "sizing", "runner_peak", "trail_floor"):
             if column not in trade_columns:
                 self.write(
                     f"ALTER TABLE trades ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
@@ -291,6 +292,40 @@ class Ledger:
                 "INSERT INTO status VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, value),
             )
+
+    def available_allocation(self, key: str, mode: str, exclude: str = "") -> Decimal:
+        """Provider premium budget, net of open cost and reserved unfilled BUYs."""
+        free = Decimal(self.setting(key + "_capital", "0"))
+        if key == "jitu" and mode == "SHADOW":
+            for r in self.all(
+                "SELECT units,buy FROM simulations WHERE source=? AND state IN ('OPEN','EXIT','UNRESOLVED')",
+                (models.JITU,),
+            ):
+                if not r["buy"]:
+                    return Decimal(0)
+                free -= r["units"] * Decimal(r["buy"])
+            return max(Decimal(0), free)
+        for r in self.all(
+            f"""SELECT t.id,t.remaining,t.avg_buy,t.entry_ceiling,t.requested,t.bought,t.fee,
+            o.id AS pending,o.price,o.quantity,
+            (SELECT coalesce(sum(quantity),0) FROM fills WHERE order_id=o.id) filled
+            FROM ownership t LEFT JOIN orders o ON o.trade=t.id AND o.side='BUY' AND o.status IN {PENDING}
+            WHERE t.mode=? AND (t.source=?)=? AND t.id<>? AND (t.remaining>0 OR o.id IS NOT NULL)""",
+            (mode, models.JITU, int(key == "jitu"), exclude),
+        ):
+            free -= r["remaining"] * Decimal(str(r["avg_buy"] or 0)) + Decimal(r["fee"])
+            if r["pending"]:
+                bound = r["entry_ceiling"] or r["price"]
+                if not bound:
+                    # Unsized PREPARED intents have no permission to dispatch yet.
+                    continue
+                free -= max(
+                    0,
+                    (r["requested"] - r["bought"])
+                    if r["entry_ceiling"]
+                    else r["quantity"] - r["filled"],
+                ) * Decimal(bound)
+        return max(Decimal(0), free)
 
     def setting(self, key: str, default: str = "") -> str:
         row = self.one("SELECT value FROM status WHERE key=?", (key,))

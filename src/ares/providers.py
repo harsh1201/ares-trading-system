@@ -156,6 +156,10 @@ def configure(db: Ledger, action: str) -> str:
     if not 1 <= int(value) <= (100 if style == "fixed" else 999999999):
         return "invalid provider size"
     with db.db:
+        if key == "span":
+            db.write(
+                "DELETE FROM status WHERE key IN ('lots_override_LIVE','lots_override_SHADOW')"
+            )
         if key == "jitu" and state == "off":
             db.write(
                 "UPDATE simulations SET state='BLOCKED',reason='provider paused' WHERE state IN ('WAIT','ARMED')"
@@ -765,11 +769,21 @@ class Research:
                             (root,),
                         )
                         continue
+                    # Fixed instructions retain the quantity captured at admission.
+                    # Funded entries compete for the remaining allocation at fill time.
                     units = (
                         self.allocation(str(q.ask), str(stop), r["lot"])
-                        if candle
+                        if candle or db.setting("jitu_style") == "capital"
                         else r["units"]
                     )
+                    if (
+                        segment == "NSE_FNO"
+                        and self.live
+                        and self.live.enabled()
+                        and db.setting("jitu_style") == "capital"
+                    ):
+                        # LIVE account allocation is checked in TALOS with real available funds.
+                        units = r["lot"]
                     if not 0 < units <= MAX_ORDER_UNITS or ask < units:
                         db.write(
                             "UPDATE simulations SET state=?,reason='insufficient capital or ask depth' WHERE root=?",
@@ -880,11 +894,12 @@ def size(
     stop: Decimal,
     lot: int,
     fixed: int,
+    exclude: str = "",
 ) -> int:
     if db.setting(key + "_style") != "capital":
         return fixed * lot
     lots, _ = order_lots(
-        Decimal(db.setting(key + "_capital", "0")),
+        db.available_allocation(key, "SHADOW", exclude) - cfg.shadow.estimated_fee,
         price,
         stop,
         lot,

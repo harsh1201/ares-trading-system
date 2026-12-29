@@ -64,7 +64,7 @@ def test_metrics_unique_posts_not_revisions(target):
     e.research.tick("NSE_FNO", SECURITY, book(), NOW, False)
     e.research.tick("NSE_FNO", SECURITY, book(135, 136), NOW, False)
     assert research_metrics(e.ledger.db, WINDOW) == {
-        "Signals captured": 4,
+        "Messages captured": 4,
         "Entry candidates": 2,
         "Rejected / ambiguous": 1,
         "SHADOW trades": 1,

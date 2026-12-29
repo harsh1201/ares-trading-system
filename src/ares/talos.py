@@ -82,6 +82,14 @@ def order_lots(
     return (lots, "") if lots else (0, "INSUFFICIENT_CAPITAL_OR_RISK_BUDGET")
 
 
+def stepped_floor(
+    entry: Decimal, peak: Decimal, previous: Decimal, tick: Decimal
+) -> Decimal:
+    """Advance only by a full rupee after exchange tick rounding."""
+    candidate = round_tick((entry + peak) / 2, tick)
+    return candidate if candidate >= previous + 1 else previous
+
+
 def stop_limit(trigger: Decimal, tick: Decimal, gap: Decimal) -> Decimal:
     return round_tick(max(tick, trigger - gap), tick)
 
@@ -595,6 +603,20 @@ class TalosExecution:
             current = self.db.trade(row["id"])
             quote = self.engine.quotes.get(row["security"])
             if side == Side.BUY:
+                provider = "jitu" if current["source"] == JITU else "span"
+                capital = self.db.setting(provider + "_style") == "capital"
+                if capital != bool(current["sizing"]):
+                    return False
+                if capital and (
+                    quote is None
+                    or quote.ask > price
+                    or quote.bid <= Decimal(current["option_sl"])
+                    or min(quote.ask_qty, quote.bid_qty) < units
+                    or units * Decimal(current["entry_ceiling"])
+                    + Decimal(current["fee"])
+                    > self.db.available_allocation(provider, "LIVE", current["id"])
+                ):
+                    return False
                 if (
                     not self.entry_allowed(current)
                     or quote is None
@@ -898,6 +920,12 @@ class TalosExecution:
             if not self.stop_mutation_evidence_current(stop, generation):
                 return False
             current = self.db.trade(key)
+            if (
+                profit_lock is not None
+                and Decimal(current["trail_floor"] or 0) > trigger
+            ):
+                self.engine.reconcile_wakeup.set()
+                return False
             if generation is not None and current["close_all"] != row["close_all"]:
                 self.engine.reconcile_wakeup.set()
                 return False
@@ -990,7 +1018,12 @@ class TalosExecution:
                     ceiling = min(ceiling, Decimal(plan["entry"]))
             balance = await self.dhan.available_balance()
             if row["sizing"] and balance is not None and balance.is_finite():
-                balance = min(balance, Decimal(row["sizing"]))
+                provider = "jitu" if row["source"] == JITU else "span"
+                balance = min(
+                    balance,
+                    self.db.available_allocation(provider, "LIVE", key),
+                    Decimal(row["sizing"]),
+                ) - Decimal(row["fee"])
             lots, reason = order_lots(
                 balance,
                 ceiling,
@@ -1002,8 +1035,7 @@ class TalosExecution:
             )
             if row["source"] == JITU:
                 lots = min(lots, 1)
-            if row["sizing"]:
-                lots = min(lots, row["requested"] // row["lot"])
+
             quote = self.engine.quotes.get(row["security"])
             if (
                 quote is None
@@ -1011,6 +1043,10 @@ class TalosExecution:
                 or not self.entry_allowed(self.db.trade(key))
             ):
                 return
+            if row["sizing"]:
+                lots = min(lots, min(quote.bid_qty, quote.ask_qty) // row["lot"])
+                if quote.ask > ceiling or quote.bid <= stop:
+                    lots = 0
             if lots <= 0 or lots * row["lot"] > MAX_ORDER_UNITS:
                 with self.db.db:
                     self.db.write(
@@ -1024,6 +1060,8 @@ class TalosExecution:
             price = round_tick(
                 max(tick, min(ceiling, quote.ltp + self.cfg.entry_slippage_pts)), tick
             )
+            if row["sizing"]:
+                price = max(price, quote.ask)
             if row["source"] == JITU:
                 if (
                     quote.ask > ceiling
@@ -1106,7 +1144,19 @@ class TalosExecution:
         self.engine.wakeup.set()
         return "manual SL queued"
 
-    def runner_floor(self, row: sqlite3.Row, tick: Decimal) -> tuple[Decimal, bool]:
+    def observe_runner(self, security: str, quote: Quote) -> None:
+        """Keep eligible peaks even while the previous broker amendment is pending."""
+        for r in self.db.all(
+            """SELECT * FROM trades WHERE security=? AND parity=1 AND source<>?
+            AND mode='LIVE' AND state='OPEN' AND t1_handled=1 AND close_all=0
+            AND CAST(runner_peak AS REAL)<?""",
+            (security, JITU, float(quote.bid)),
+        ):
+            self.runner_floor(self.db.trade(r["id"]), Decimal(r["tick"]), quote)
+
+    def runner_floor(
+        self, row: sqlite3.Row, tick: Decimal, quote: Quote | None = None
+    ) -> tuple[Decimal, bool]:
         key = row["id"]
         fills = self.db.all(
             "SELECT f.quantity,f.price FROM fills f JOIN orders o ON o.id=f.order_id WHERE o.trade=? AND o.side='BUY'",
@@ -1128,7 +1178,27 @@ class TalosExecution:
             (key, key),
         )
         if tranche and tranche["complete"]:
-            return round_tick((entry + Decimal(row["option_t1"])) / 2, tick), True
+            floor = max(
+                Decimal(row["trail_floor"] or 0),
+                round_tick((entry + Decimal(row["option_t1"])) / 2, tick),
+            )
+            peak = Decimal(row["runner_peak"] or 0)
+            if quote and quote.bid_qty >= row["remaining"] and quote.bid > peak:
+                peak = quote.bid
+                floor = stepped_floor(entry, peak, floor, tick)
+                if peak >= Decimal(row["option_t2"]):
+                    floor = max(floor, Decimal(row["option_t1"]))
+                with self.db.db:
+                    self.db.write(
+                        "UPDATE trades SET runner_peak=?,trail_floor=?,highest_milestone=max(highest_milestone,?) WHERE id=?",
+                        (
+                            str(peak),
+                            str(floor),
+                            2 if peak >= Decimal(row["option_t2"]) else 1,
+                            key,
+                        ),
+                    )
+            return floor, True
         return round_tick(entry, tick), False
 
     def profit_lock_ready(self, row: sqlite3.Row, floor: Decimal) -> bool:
@@ -1282,8 +1352,21 @@ class TalosExecution:
         profit_lock = None
         hold = bool(row["hold_t1"] and lots == 1)
         runner = not buy_open and (row["t1_handled"] or hold)
-        if milestone and runner:
-            floor, locked = self.runner_floor(row, tick)
+        if milestone and runner and row["source"] != JITU:
+            floor, locked = self.runner_floor(row, tick, quote)
+            if locked and milestone >= 2:
+                floor = max(floor, Decimal(row["option_t1"]))
+            if (
+                locked
+                and stop
+                and current
+                >= round_tick(
+                    (Decimal(str(row["avg_buy"])) + Decimal(row["option_t1"])) / 2, tick
+                )
+                and floor < current + 1
+                and not (milestone >= 2 and current < Decimal(row["option_t1"]))
+            ):
+                floor = current
             if locked and (floor > current or (stop is None and floor == current)):
                 if quote is None or quote.ltp is None:
                     floor = current
@@ -1292,7 +1375,7 @@ class TalosExecution:
                 else:
                     profit_lock = floor
             desired = max(desired, floor)
-        if milestone >= 2 and runner:
+        if milestone >= 2 and runner and row["source"] != JITU:
             desired = max(desired, round_tick(Decimal(row["option_t1"]), tick))
         atr = round_tick(Decimal(row["locked_option_sl"] or 0), tick)
         original_one_hold = bool(row["hold_t1"] and row["initial_lots"] == 1)

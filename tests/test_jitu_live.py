@@ -63,6 +63,7 @@ class Portfolio(DhanBook):
         "retry_buy",
         "lost_stop_ack",
         "paused_span",
+        "capital",
         "sl_fill",
         "buy_ack",
         "target",
@@ -203,6 +204,10 @@ def test_jitu_native(tmp_path, monkeypatch, case):
                     == "provider ownership conflict"
                 )
                 return
+            if case == "capital":
+                from ares.providers import configure
+
+                configure(db, "provider:jitu:on:capital:200000")
             if case == "paused_span":
                 db.status("span_enabled", "off")
             plan = (

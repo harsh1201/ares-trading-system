@@ -475,23 +475,37 @@ def test_account_mode_pending_entry_and_exit_evidence(
         assert not app.number_input[0].disabled
         assert not app.text_input
         app.number_input[0].set_value(2).run()
-        lot_request = db.one("SELECT * FROM commands WHERE action='lots:SHADOW:2'")
+        next(b for b in app.button if b.label == "Apply").click().run()
+        lot_request = db.one(
+            "SELECT * FROM commands WHERE action='provider:span:on:fixed:2'"
+        )
         assert lot_request and lot_request["result"] is None
         assert lot_request["proof"] == command_proof(
             lot_request["id"],
             lot_request["action"],
             lot_request["created"],
-            "",
+            "fixture-control",
         )
         assert app.number_input[0].value == 2
-        assert "Confirmed: 1 lot" in " ".join(item.value for item in app.caption)
+        assert "Set · 1 lot" in " ".join(item.value for item in app.caption)
         assert 'class="ares-mode shadow">SHADOW</span>' in body
         assert (
             "Broker acknowledgement" in body and "Simulated acknowledgement" not in body
         )
         perf = next(radio for radio in app.radio if radio.label == "Execution records")
         assert perf.value == "LIVE"
-        perf.set_value("SHADOW").run()
+        provider = next(w for w in app.selectbox if w.label == "Provider")
+        provider.set_value("Trade With Jitu").run()
+        assert not any(r.label == "Execution records" for r in app.radio)
+        assert "Messages captured" in " ".join(
+            item.proto.body for item in app.get("html")
+        )
+        next(w for w in app.selectbox if w.label == "Provider").set_value(
+            "All Providers"
+        ).run()
+        next(r for r in app.radio if r.label == "Execution records").set_value(
+            "SHADOW"
+        ).run()
         body = " ".join(item.proto.body for item in app.get("html"))
         assert (
             "Simulated acknowledgement" in body

@@ -540,7 +540,14 @@ class Engine:
         fixed = policy.lots
         if normal_live and self.talos and self.settings.fixed_lots != 1:
             fixed = self.settings.fixed_lots
-        lots = lot_override(db.setting(f"lots_override_{self.mode}"), fixed)
+        lots = (
+            lot_override(
+                db.setting("span_fixed") or db.setting(f"lots_override_{self.mode}"),
+                fixed,
+            )
+            if db.setting("span_style") != "capital"
+            else 1
+        )
         if self.mode == Mode.LIVE and db.one(
             f"""SELECT 1 FROM trades t WHERE t.mode='LIVE' AND t.source<>?
                 AND t.security=? AND t.product=? AND (t.account_scope=? OR t.account_scope='' OR ?='')
@@ -556,20 +563,21 @@ class Engine:
             return "provider ownership conflict", None, None, validated
         style = db.setting("span_style", "fixed")
         quantity = lots * contract.lot
+        if (
+            style == "capital"
+            and self.mode == Mode.LIVE
+            and not (normal_live and self.talos)
+        ):
+            return "dedicated funds require TALOS", None, None, validated
         if style == "capital" and self.mode == Mode.SHADOW:
-            if not event.option_entry or not event.option_stop:
+            if (
+                not event.option_entry
+                or not event.option_stop
+                or not policy.independent_exit
+            ):
                 return "capital sizing requires premium levels", None, None, validated
-            quantity = size(
-                db,
-                "span",
-                self.settings,
-                event.option_entry,
-                event.option_stop,
-                contract.lot,
-                lots,
-            )
-            if quantity <= 0:
-                return "insufficient simulated capital", None, None, validated
+            # Size at the fresh executable limit inside the dispatch gate.
+            quantity = contract.lot
         if quantity > MAX_ORDER_UNITS:
             return (
                 "requested lot count exceeds the supported order quantity",
@@ -827,6 +835,8 @@ class Engine:
             return
         self.quotes.put(security, quote)
         self.market_version += 1
+        if self.talos and (book := self.quotes.get(security)):
+            self.talos.observe_runner(security, book)
         self.check_option_exit(security, quote.received_ns)
         self.wakeup.set()
 
@@ -1066,8 +1076,12 @@ class Engine:
             ):
                 authorized_lots = policy.lots
                 effective_lots = lot_override(
-                    self.ledger.setting("lots_override_LIVE"), authorized_lots
+                    self.ledger.setting("span_fixed")
+                    or self.ledger.setting("lots_override_LIVE"),
+                    authorized_lots,
                 )
+                if self.ledger.setting("span_style") == "capital":
+                    effective_lots = 1
                 if (
                     not self.settings.native_unattended
                     and effective_lots != authorized_lots
@@ -1271,6 +1285,8 @@ class Engine:
             ),
             default=0,
         )
+        if self.ledger.setting("span_style"):
+            return "use provider sizing"
         if mode != self.mode:
             return "entry mode changed before lot request"
         if mode == Mode.LIVE and self.talos and self.settings.dynamic_sizing_enabled:
@@ -1543,11 +1559,27 @@ class Engine:
             or (side == Side.SELL and price > quote.bid)
         ):
             return None, "executable limit invalid"
+        units = order["quantity"]
+        if side == Side.BUY and trade["mode"] == "SHADOW" and trade["sizing"]:
+            if db.setting("span_style") != "capital":
+                return None, "entry retired: sizing changed"
+            units = size(
+                db,
+                "span",
+                self.settings,
+                price,
+                Decimal(trade["option_sl"]),
+                trade["lot"],
+                1,
+                trade["id"],
+            )
+            if units <= 0 or units > MAX_ORDER_UNITS or units > depth:
+                return None, "insufficient simulated capital or depth"
         return Ticket(
             order["id"],
             trade["security"],
             side,
-            order["quantity"],
+            units,
             price,
             trade["product"],
             ioc=bool(trade["normal_order"] and side == Side.SELL and not urgent),
@@ -1574,6 +1606,15 @@ class Engine:
             return False
         day_exit = ticket.day_exit
         with db.db:
+            if ticket.quantity != order["quantity"]:
+                db.write(
+                    "UPDATE trades SET requested=? WHERE id=?",
+                    (ticket.quantity, order["trade"]),
+                )
+                db.write(
+                    "UPDATE orders SET quantity=? WHERE id=?",
+                    (ticket.quantity, ticket.correlation),
+                )
             db.write(
                 "UPDATE orders SET status='SENDING',price=?,note='',sent_at=?,day_exit=? WHERE id=?",
                 (

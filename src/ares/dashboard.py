@@ -15,14 +15,13 @@ import streamlit as st
 from ares.config import ROOT, Policy, Settings, load_secrets, load_settings
 from ares.instruments import Instruments
 from ares.ledger import (
-    MAX_ORDER_UNITS,
     PENDING,
     connect_db,
     enqueue_command,
     lot_override,
 )
 from ares.models import IST
-from ares.providers import JITU, PLAN, normalize
+from ares.providers import JITU
 from ares.statistics import distribution
 from ares.talos import round_tick
 
@@ -472,7 +471,9 @@ def effective_fixed_lots(
         if mode == "LIVE" and settings and settings.fixed_lots != 1
         else policy.lots
     )
-    return lot_override(status.get(f"lots_override_{mode}", ""), configured)
+    return lot_override(
+        status.get("span_fixed") or status.get(f"lots_override_{mode}", ""), configured
+    )
 
 
 def config_rows(
@@ -551,6 +552,8 @@ def config_rows(
             )
     if mode == "LIVE" and settings and settings.dynamic_sizing_enabled:
         quantity = f"Dynamic · {settings.risk_per_trade_pct:g}% risk per entry"
+    if status.get("span_style") == "capital":
+        quantity = f"Dedicated funds · ₹{int(status['span_capital']):,}"
     buffer = "—"
     if mode == "LIVE" and settings and policy and policy.independent_exit:
         buffer = f"{money(float(settings.entry_slippage_pts))} above fresh LTP · bounded chase"
@@ -574,7 +577,7 @@ def config_rows(
     timing = "—"
     if policy and policy.independent_exit and policy.entry_cutoff and policy.square_off:
         exit_policy = (
-            "T1 booking · 50% runner profit lock · T2 promotes T1 floor · option ATR"
+            "T1 booking · 50% peak trail in ₹1 steps · T2 promotes T1 floor · option ATR"
             if mode == "LIVE"
             else "Full exit at option T1 or SL"
         )
@@ -641,7 +644,7 @@ def header(
     )
     mode_badge = (
         f'<span class="ares-mode {escape(mode.lower())}">{escape(mode)}</span>'
-        if mode in {"SHADOW", "LIVE"}
+        if online and mode in {"SHADOW", "LIVE"}
         else ""
     )
     st.html(
@@ -667,7 +670,11 @@ def realized_fills(
 ) -> list[dict[str, Any]]:
     return read(
         db,
-        """SELECT t.source,f.observed_at,f.quantity*(CAST(f.price AS REAL)-t.avg_buy) AS gross
+        """SELECT t.source,f.observed_at,
+           f.quantity*(t.avg_buy*0.00048+CAST(f.price AS REAL)*0.00195)
+           +23.6*(f.quantity*1.0/t.bought*(SELECT count(DISTINCT b.id) FROM orders b JOIN fills bf ON bf.order_id=b.id WHERE b.trade=t.id AND b.side='BUY')
+           +f.quantity*1.0/(SELECT sum(sf.quantity) FROM fills sf WHERE sf.order_id=o.id)) AS charges,
+           f.quantity*(CAST(f.price AS REAL)-t.avg_buy) AS gross
            FROM fills f JOIN orders o ON o.id=f.order_id JOIN ownership t ON t.id=o.trade
            WHERE t.mode=? AND o.side='SELL' AND f.observed_at>=? AND f.observed_at<?
            ORDER BY f.observed_at,f.rowid""",
@@ -690,6 +697,9 @@ def overview(
         session["gross"] = (session["gross"] or 0) + sum(r["gross"] for r in paper)
         closed_trades += paper_table(paper)
     pnl = session["gross"] or 0
+    fees = sum(f["charges"] for f in realized_fills(db, mode, window))
+    if mode == "SHADOW":
+        fees += sum(f["charges"] for f in paper)
     closed = session["closed"]
     open_count = sum(row[16][0] == mode for row in positions)
     win_rate = f"{session['wins'] / closed:.1%}" if closed else "—"
@@ -698,7 +708,7 @@ def overview(
             f"""<section class="ares-session"><div class="ares-pnl" title="Realized gross profit and loss"><span>Daily P&amp;L</span>
             <strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong><small>{mode} &middot; Realized gross &middot; {datetime.now(IST):%d %b %Y}</small></div>
             <section class="ares-summary" aria-label="Session overview">
-            <div><span>Open trades</span><strong>{open_count}</strong></div>
+            <div><span>Est. net P&amp;L</span><strong>{money(pnl - fees, signed=True)}</strong></div><div><span>Open trades</span><strong>{open_count}</strong></div>
             <div><span>Closed trades</span><strong>{closed}</strong></div>
             <div><span>Win rate</span><strong>{win_rate}</strong></div>
             </section></section>"""
@@ -735,10 +745,11 @@ def overview(
                 "Exit",
                 "Exit (IST)",
                 "Exit reason",
+                "Mode",
                 "Gross P&L",
             ),
             [
-                [row[i] for i in (1, 2, 4, 6, 14, 10, 15, 13, 11)]
+                [row[i] for i in (1, 2, 4, 6, 14, 10, 15, 13, 16, 11)]
                 for row in closed_trades
             ],
             "No completed trades",
@@ -842,6 +853,7 @@ def trade_rows(
             "parity",
             "normal_order",
             "t1_handled",
+            "stop_target",
         )
     )
     order_columns = {row[1] for row in db.execute("PRAGMA table_info(orders)")}
@@ -957,8 +969,16 @@ def trade_rows(
                     {
                         "option T1": "T1",
                         "option T2": "T2",
-                        "option SL": "SL",
-                        "telegram": "Signal",
+                        "option SL": (
+                            "Runner trailing SL"
+                            if row["t1_handled"]
+                            else "Initial SL"
+                            if not row["stop_target"]
+                            or row["stop_target"] == row["option_sl"]
+                            else "Adjusted SL"
+                        ),
+                        "runner profit lock": "Runner trailing SL",
+                        "telegram": "Provider closure",
                     }.get(
                         row["exit_trigger"],
                         (row["exit_trigger"] or "—").replace("_", " "),
@@ -1169,13 +1189,6 @@ def queue_control(path: Path, action: str, secret: str = "") -> None:
         st.info("Request queued.")
 
 
-def queue_lot_change(path: Path, mode: str, field: str) -> None:
-    value = st.session_state.get(field)
-    if routine_controls_local() and type(value) is int:
-        enqueue_command(path, f"lots:{mode}:{value}")
-        st.session_state[f"queued_{path.stem}"] = "Lot change queued for new entries."
-
-
 def trade_actions(
     path: Path,
     *,
@@ -1250,9 +1263,6 @@ def settings_controls(
     mode: str,
     online: bool,
     native_ready: bool,
-    lots: int | None,
-    lots_enabled: bool,
-    quantity: str,
     secret: str,
 ) -> None:
     local_disabled = not online or not routine_controls_local()
@@ -1281,26 +1291,6 @@ def settings_controls(
                 and confirmed
             ):
                 queue_control(path, requested.lower(), secret)
-    with st.container(key="terminal_lots", width="content"):
-        lot_key = f"size_{path.stem}_{mode}_{lots}"
-        requested_lots = st.number_input(
-            "Lots per trade",
-            min_value=1,
-            max_value=MAX_ORDER_UNITS,
-            value=lots or 1,
-            step=1,
-            label_visibility="collapsed",
-            width=114,
-            key=lot_key,
-            help=f"Effective size: {quantity}" if lots is not None else None,
-            disabled=local_disabled or lots is None or not lots_enabled,
-            on_change=queue_lot_change,
-            args=(path, mode, lot_key),
-        )
-        if lots is not None and requested_lots != lots:
-            st.caption(f"Confirmed: {quantity}")
-        if queued := st.session_state.pop(f"queued_{path.stem}", ""):
-            st.info(queued)
 
 
 def live_readiness(
@@ -1519,7 +1509,7 @@ def research_metrics(
 ) -> dict[str, int | float]:
     """Count unique Telegram posts by publication, entries by open and P&L by close."""
     result: dict[str, int | float] = {
-        "Signals captured": 0,
+        "Messages captured": 0,
         "Entry candidates": 0,
         "Rejected / ambiguous": 0,
         "SHADOW trades": 0,
@@ -1543,17 +1533,11 @@ def research_metrics(
         for r in rows
         if r["parent"] is None and r["category"] in ("entry", "conditional")
     ]
-    result["Signals captured"] = len(rows)
+    result["Messages captured"] = len(rows)
     result["Entry candidates"] = len(candidates)
     result["Rejected / ambiguous"] = sum(
         r["state"] == "BLOCKED"
-        or (
-            r["state"] is None
-            and (
-                not PLAN.fullmatch(normalize(r["raw"]))
-                or "audit only" not in r["outcome"]
-            )
-        )
+        or (r["state"] is None and "audit only" not in r["outcome"])
         for r in candidates
     )
     result["SHADOW trades"] = db.execute(
@@ -1578,7 +1562,7 @@ def simulation_rows(
     )
     return read(
         db,
-        f"""SELECT *,closed AS observed_at,round((CAST(sell AS REAL)-CAST(buy AS REAL))*units,2) AS gross
+        f"""SELECT *,closed AS observed_at,47.2+units*(CAST(buy AS REAL)*0.00048+CAST(sell AS REAL)*0.00195) AS charges,round((CAST(sell AS REAL)-CAST(buy AS REAL))*units,2) AS gross
       FROM simulations WHERE {where} ORDER BY closed,root""",
         () if active else window,
     )
@@ -1614,63 +1598,96 @@ def paper_table(rows: list[dict[str, Any]]) -> list[list[tuple[str, str]]]:
 
 
 def provider_controls(
-    path: Path, status: dict[str, str], online: bool, secret: str
+    path: Path,
+    status: dict[str, str],
+    online: bool,
+    secret: str,
+    span_lots: int,
+    authorized: bool,
+    span_pnl: float,
+    jitu_pnl: float,
+    span_mode: str,
 ) -> None:
-    with st.expander("Providers · entry permissions and sizing"):
-        disabled = not (online and secret and routine_controls_local())
-        for provider, label in (("span", "Spanquant"), ("jitu", "Trade With Jitu")):
-            style = status.get(provider + "_style", "fixed")
-            state = status.get(provider + "_enabled", "on")
-            current = status.get(provider + "_" + style, "1")
-            prefix = f"{path.stem}_{provider}_{style}_{state}_{current}"
-            left, middle, right, end = st.columns(
-                [1.5, 1, 1, 0.7], vertical_alignment="bottom"
+    disabled = not (online and secret and routine_controls_local())
+    for provider, label, pnl in (
+        ("span", "Spanquant", span_pnl),
+        ("jitu", "Trade With Jitu", jitu_pnl),
+    ):
+        span = provider == "span"
+        style = status.get(provider + "_style", "fixed")
+        state = status.get(provider + "_enabled", "on")
+        default = span_lots if span else int(status.get("jitu_fixed", "1"))
+        current = (
+            int(status.get(provider + "_capital", "0"))
+            if style == "capital"
+            else default
+        )
+        prefix = f"{path.stem}_{provider}_{style}_{state}_{current}"
+        identity, permission, sizing, amount_col, apply_col, performance = st.columns(
+            [1.45, 1, 1.45, 1.25, 0.72, 1.2], vertical_alignment="center"
+        )
+        mode = (
+            ("LIVE authorized" if authorized else "SHADOW") if span else "SHADOW only"
+        )
+        with identity:
+            st.html(f'<div class="provider-name">{label}<small>{mode}</small></div>')
+        with permission:
+            enabled = st.checkbox(
+                "Entries",
+                value=state == "on",
+                key=prefix + "enabled",
+                disabled=disabled,
             )
-            with left:
-                mode = status.get("mode", "—") if provider == "span" else "SHADOW only"
-                enabled = st.checkbox(
-                    f"{label} · {mode}",
-                    value=state == "on",
-                    key=prefix + "enabled",
-                    disabled=disabled,
+        with sizing:
+            choice = st.selectbox(
+                label + " sizing",
+                ["Fixed lots", "Dedicated funds"],
+                index=int(style == "capital"),
+                key=prefix + "s",
+                disabled=disabled,
+                label_visibility="collapsed",
+            )
+        capital = choice == "Dedicated funds"
+        new = "capital" if capital else "fixed"
+        with amount_col:
+            amount = st.number_input(
+                label + (" allocated ₹" if capital else " lots"),
+                1,
+                999999999 if capital else 100,
+                int(status.get(provider + "_capital", "1")) if capital else default,
+                key=prefix + new,
+                disabled=disabled,
+                label_visibility="collapsed",
+                step=1,
+                format="%d",
+            )
+            if capital:
+                st.caption(
+                    f"₹{amount:,} allocated"
+                    if style == new and amount == current
+                    else f"₹{amount:,} proposed"
                 )
-            with middle:
-                selection = st.selectbox(
-                    "Sizing",
-                    ["Fixed lots", "Dynamic capital"],
-                    index=int(style == "capital"),
-                    key=prefix + "s",
-                    disabled=disabled,
+        with apply_col:
+            changed = (new, amount, enabled) != (style, current, state == "on")
+            if st.button(
+                "Apply", key=prefix + "apply", disabled=disabled or not changed
+            ):
+                queue_control(
+                    path,
+                    f"provider:{provider}:{'on' if enabled else 'off'}:{new}:{amount}",
+                    secret,
                 )
-            dynamic = selection == "Dynamic capital"
-            new_style = "capital" if dynamic else "fixed"
-            with right:
-                if not dynamic and provider == "span":
-                    st.caption("Use terminal lot selector")
-                    amount = 1
-                else:
-                    amount = st.number_input(
-                        "Capital (₹)" if dynamic else "Lots",
-                        1,
-                        999999999 if dynamic else 100,
-                        int(status.get(provider + "_" + new_style, "1")),
-                        key=prefix + new_style,
-                        disabled=disabled,
-                    )
-            with end:
-                if st.button("Apply", key=prefix + "apply", disabled=disabled):
-                    queue_control(
-                        path,
-                        f"provider:{provider}:{'on' if enabled else 'off'}:{new_style}:{amount}",
-                        secret,
-                    )
-        st.caption(
-            "New entries only · Spanquant LIVE dynamic sizing is capped by available funds and selected lots. Jitu uses simulated capital. Global pause overrides both."
-        )
-        st.caption(
-            "Jitu feed · "
-            + (status.get("jitu_health", "unverified") if online else "offline")
-        )
+            if changed:
+                st.caption(
+                    f"Set · ₹{current:,}"
+                    if style == "capital"
+                    else f"Set · {current} {'lot' if current == 1 else 'lots'}"
+                )
+        with performance:
+            caption = span_mode + " gross" if span else "Simulated gross"
+            st.html(
+                f'<div class="provider-total {pnl_class(pnl)}">{money(pnl, signed=True)}<small>{caption}</small></div>'
+            )
 
 
 def analytics(
@@ -1699,13 +1716,19 @@ def analytics(
             key=f"dates_{account_key}",
         )
     with mode_col:
-        selected_mode = st.radio(
-            "Execution records",
-            ("SHADOW", "LIVE"),
-            index=int(mode == "LIVE"),
-            horizontal=True,
-            key=f"analytics_mode_{account_key}",
+        selected_mode = (
+            "SHADOW"
+            if selected_provider == "Trade With Jitu"
+            else st.radio(
+                "Execution records",
+                ("SHADOW", "LIVE"),
+                index=int(mode == "LIVE"),
+                horizontal=True,
+                key=f"analytics_mode_{account_key}",
+            )
         )
+        if selected_provider == "Trade With Jitu":
+            st.caption("SHADOW only")
     if not isinstance(selected, tuple) or len(selected) != 2:
         st.caption("Select a start and end date.")
         return
@@ -1764,6 +1787,7 @@ def analytics(
     total = series[-1]["Cumulative"] if series else 0.0
     summary = (
         ("Gross P&L", money(total, signed=True)),
+        ("Est. net P&L", money(total - sum(f["charges"] for f in fills), signed=True)),
         (
             "Maximum drawdown",
             money(min(row["Drawdown"] for row in series), signed=True)
@@ -1805,7 +1829,7 @@ def analytics(
             st.subheader("Cumulative realized P&L")
             history_chart(series, "Cumulative", "line", by_fill=True)
     else:
-        st.info("No realized fills for this account, mode and date range.")
+        st.caption("No realized fills in this selection.")
     st.subheader("Trade history")
     trades = trade_rows(
         db, status, marks, index, closed_window=window, mode=selected_mode
@@ -2234,19 +2258,6 @@ def monitor() -> None:
                     mode=mode,
                     online=online,
                     native_ready=native_ready,
-                    lots=effective_fixed_lots(
-                        sizing_policy, settings, sizing_mode, status
-                    )
-                    if sizing_policy
-                    else None,
-                    quantity=quantity,
-                    lots_enabled=status.get("lot_controls") == "enabled"
-                    and not (
-                        native_view
-                        and sizing_mode == "LIVE"
-                        and settings
-                        and settings.dynamic_sizing_enabled
-                    ),
                     secret=secret,
                 )
                 trade_actions(
@@ -2283,11 +2294,34 @@ def monitor() -> None:
                     st.warning(status["native_protection"])
             if status.get("span_enabled") == "off":
                 st.warning("Spanquant entries paused by provider control.")
-            if status.get("span_style") == "capital":
-                st.caption(
-                    f"Spanquant capital limit · ₹{int(status['span_capital']):,} per entry · LIVE lots are a ceiling"
-                )
-            provider_controls(path, status, online, secret)
+            span_lots = (
+                effective_fixed_lots(settings.live, settings, "LIVE", status)
+                if live_pending and native_view and settings and settings.live
+                else effective_fixed_lots(sizing_policy, settings, sizing_mode, status)
+                if sizing_policy
+                else int(status.get("span_fixed", "2"))
+            )
+            provider_controls(
+                path,
+                status,
+                online,
+                secret,
+                span_lots,
+                bool(
+                    native_view
+                    and settings
+                    and settings.native_startup_live
+                    and settings.live
+                    and settings.live.confirmed
+                ),
+                sum(
+                    f["gross"]
+                    for f in realized_fills(db, performance_mode, window)
+                    if f["source"] != JITU
+                ),
+                sum(f["gross"] for f in simulation_rows(db, window)),
+                performance_mode,
+            )
             overview(
                 db,
                 performance_mode,
@@ -2301,6 +2335,11 @@ def monitor() -> None:
                     index,
                     closed_window=window,
                     mode=performance_mode,
+                )
+                + (
+                    paper_table(simulation_rows(db, window))
+                    if performance_mode == "LIVE"
+                    else []
                 ),
             )
         with tabs[1]:

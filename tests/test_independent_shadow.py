@@ -571,3 +571,24 @@ def test_idless_updates_cannot_tighten_or_close_same_strategy_positions(
     book(engine, "119.60", "119.70")
     asyncio.run(engine.dispatch_once())
     assert engine.ledger.trade(second)["exit_trigger"] == "option T1"
+
+
+def test_span_dedicated_funds_use_fresh_ask_and_existing_exposure(
+    engine: Engine,
+) -> None:
+    from ares.providers import configure
+
+    db = engine.ledger
+    configure(db, "provider:span:on:capital:80000")
+    engine.market_state(True)
+    book(engine, "95.95", "96.10")
+    assert ingest(engine, FIXTURES[0], 1) == "entry prepared"
+    assert (
+        ingest(engine, FIXTURES[0].replace("LAB-472", "LAB-473"), 2) == "entry prepared"
+    )
+    asyncio.run(engine.dispatch_once())
+    asyncio.run(engine.dispatch_once())
+    positions = db.all("SELECT * FROM ownership WHERE remaining>0")
+    assert [r["remaining"] for r in positions] == [130, 65]
+    assert sum(r["remaining"] * D(str(r["avg_buy"])) for r in positions) <= 80000
+    assert all(r["remaining"] % 65 == 0 for r in positions)

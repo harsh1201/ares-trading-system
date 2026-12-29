@@ -933,3 +933,49 @@ def test_dec29_stop_report_after_exit(engine):
         "125.45",
         "124.95",
     )
+
+
+def test_independent_allocations_same_tick(engine):
+    db = engine.ledger
+    configure(db, "provider:span:on:fixed:2")
+    configure(db, "provider:jitu:on:capital:16000")
+    for i in [1, 2]:
+        engine.ingest(msg(i))
+    engine.research.tick("NSE_FNO", "777", book(), NOW, False)
+    assert sum(r["units"] for r in simulation_rows(db.db, WINDOW, active=True)) == 65
+    assert db.available_allocation("jitu", "SHADOW") == 8200
+    assert db.setting("span_fixed") == "2"
+    configure(db, "provider:span:on:capital:40000")
+    assert db.available_allocation("span", "LIVE") == 40000
+    assert db.available_allocation("jitu", "SHADOW") == 8200
+    engine.research.tick("NSE_FNO", "777", book(136, 137), NOW, False)
+    assert db.available_allocation("jitu", "SHADOW") == 16000
+    assert not db.all("select * from orders")
+
+
+@pytest.mark.parametrize("state", ["PREPARED", "SENDING", "OPEN", "UNCERTAIN"])
+def test_reservation_partial_fill_restart(engine, tmp_path, state):
+    db = engine.ledger
+    configure(db, "provider:span:on:capital:20000")
+    configure(db, "provider:jitu:on:capital:30000")
+    with db.db:
+        db.write("""INSERT INTO trades(id,source,message,strategy,bias,day,security,expiry,lot,tick,mode,product,requested,buffer_ticks,fee,opened_at,entry_ceiling)
+        VALUES('first',1,1,'test','CE','2026-12-29','22','2026-12-29',65,'0.05','LIVE','INTRADAY',130,0,'20','2026-12-29','102')""")
+        db.write(
+            "INSERT INTO orders(id,trade,side,quantity,status,created_at) VALUES('one','first','BUY',130,?,'2026-12-29')",
+            (state,),
+        )
+    assert db.available_allocation("span", "LIVE") == 6720
+    assert db.available_allocation("jitu", "LIVE") == 30000
+    assert db.available_allocation("span", "LIVE", "first") == 20000
+    with db.db:
+        db.write("INSERT INTO fills VALUES('one','a',65,'100','2026-12-29')")
+    assert db.available_allocation("span", "LIVE") == 6850
+    recovered = Ledger(tmp_path / "fixture.db")
+    try:
+        assert recovered.available_allocation("span", "LIVE") == 6850
+        with recovered.db:
+            recovered.write("UPDATE orders SET status='CANCELLED' WHERE id='one'")
+        assert db.available_allocation("span", "LIVE") == 13480
+    finally:
+        recovered.db.close()

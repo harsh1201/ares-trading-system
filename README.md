@@ -38,7 +38,7 @@ The native launcher reads the credential provisioned by the external Dhan Token 
 
 Native execution uses regular DAY LIMIT orders. It reads available capital before sending the first BUY and sizes fixed lots or 4% risk at the maximum chase price. It cancels and verifies a working order before another BUY attempt. The first confirmed exposure receives a DAY SELL SL-LIMIT with a ₹2 trigger-to-limit gap. One verified failure can be retried. Two failed placements initiate a bounded emergency DAY LIMIT exit.
 
-T1 can arrive through a fresh option bid or an authenticated Telegram update. A multi-lot trade reduces the existing stop in place before sending the T1 tranche. Partial and zero fills reconcile before protection is resized. Once the tranche is fully confirmed, the runner locks half the distance from weighted entry to option T1, rounded to the contract tick. An already crossed floor uses the owned full-exit path. T2 promotes protection to the T1 floor or a higher eligible option ATR. A one-lot trade closes at T1 by default.
+T1 can arrive through a fresh option bid or an authenticated Telegram update. A multi-lot trade reduces the existing stop in place before sending the T1 tranche. Partial and zero fills reconcile before protection is resized. Once the tranche is fully confirmed, the runner locks half the distance from weighted entry to option T1, rounded to the contract tick. The floor then follows half the gain from weighted entry to the highest fresh bid covering the runner, advancing in improvements of at least ₹1 after tick rounding. This continues above T2. An already crossed new floor uses the owned full-exit path. T2 promotes protection to the T1 floor or a higher eligible option ATR. A one-lot trade closes at T1 by default.
 
 Full exits reconcile the owned position and confirm the conflicting stop is terminal before sending a DAY LIMIT. A three-second watchdog makes the order eligible for cancellation. Up to two retries recheck scoped positions and step the limit down ₹1.50. Unconfirmed cancellation fences replacement orders and conflicting protection. TALOS records each cancellation attempt before dispatch. If the original broker order is still confirmed working, ARES may retry cancellation after at least ten seconds, up to three attempts in total per order including the first. Failed status checks never authorize another cancellation or a replacement. After the limit, reconciliation continues and an unresolved order requires operator review. A later authenticated CLOSED can rearm an exhausted exit. A triggered SL-LIMIT or a working DAY LIMIT may remain unfilled. See [TALOS execution and acceptance](docs/talos-parity.md) for release gates, evidence and rollback.
 
@@ -76,7 +76,7 @@ A bounded Telegram history poll accounts for retained messages missing from push
 
 For an unresolved normal-order BUY fully offset by a separately identified manual MARKET SELL, keep entries paused and use `python -m ares.manual_exit ORIGINAL_CORRELATION BUY_ORDER_ID MANUAL_SELL_ORDER_ID` for a read-only dry run. The command requires the bound exclusive INTRADAY account, a pending close for the original trade, exact matching fills and confirmed broker flatness. While the collector is stopped, append `--apply` to record the broker fills and manual attribution in one ledger transaction. The engine lock prevents concurrent collection during the write. Confirm ledger and broker flatness before restarting and resuming.
 
-For standing native authorization, set `normal_live_verified = true`, `native_startup_live = true` and `native_unattended = true` in the native runtime policy. Remove the three rollout dates and the pinned LIVE expiry. ARES selects the nearest eligible NIFTY expiry from the verified master, including expiry-day contracts. Existing trades keep their original instrument IDs. On regular trading days, LIVE can activate at 09:15 IST once the preflight and readiness gates pass. A bounded set of strikes near the fresh NIFTY index tick supplies the initial option books. The persisted LIVE lot override determines both required startup depth and subsequent entry sizing.
+For standing native authorization, set `normal_live_verified = true`, `native_startup_live = true` and `native_unattended = true` in the native runtime policy. Remove the three rollout dates and the pinned LIVE expiry. ARES selects the nearest eligible NIFTY expiry from the verified master, including expiry-day contracts. Existing trades keep their original instrument IDs. On regular trading days, LIVE can activate at 09:15 IST once the preflight and readiness gates pass. A bounded set of strikes near the fresh NIFTY index tick supplies the initial option books. The Spanquant fixed size determines startup depth. Dedicated funds requires at least one lot of depth and checks the full quantity at dispatch.
 
 ARES revalidates the NSE F&O calendar hourly during the scheduled session window and retries failures every five minutes. Temporary fetch failures retain the last verified calendar for up to 24 hours. New LIVE entries are blocked once that evidence expires. The bundled 2026 calendar includes the published November 8 special opening. Special sessions require confirmed hours. [NSE/FAOP/71777](https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf) · [NSE/FAOP/76940](https://archives.nseindia.com/content/circulars/FAOP76940.pdf)
 
@@ -119,7 +119,7 @@ The private settings and verified private-channel record continue to identify Sp
 The optional public source in `providers.toml` is pinned to Trade With Jitu. It uses the
 same authenticated Telegram client and has a separate history cursor. The provider
 checkbox pauses entries while capture and open-position management continue. The
-terminal mode and lot selector belong to Spanquant. An explicitly selected SHADOW
+terminal mode belongs to Spanquant. Each provider has one sizing control. An explicitly selected SHADOW
 mode persists until a signed LIVE request passes the existing gates. Global pause and
 emergency controls cover both sources.
 
@@ -172,11 +172,13 @@ one-lot partial instructions do not close trades. Full exits use available
 bids at stop, target, explicit close, emergency or session square-off.
 Ambiguous instructions stay in the audit trail.
 
-Dynamic sizing uses a per-entry capital ceiling and the configured TALOS risk and lot
-limits. Spanquant LIVE is also bounded by available funds and the selected lot count.
-Settings changes are signed through the existing local command queue. Sizing is
-captured at admission and cannot resize an existing position. Analytics can combine
-providers within a mode. LIVE totals never include simulations.
+### Provider sizing and reporting
+
+Each row applies a signed change to its own entry permissions and size. Spanquant defaults to two fixed lots and Jitu to one SHADOW lot. Fixed lots uses the contract lot size. Dedicated funds allocates rupees across a provider’s open positions and reserved BUY quantities. Switching to funds removes the old fixed ceiling. Legacy Spanquant overrides are retired on the first provider change. Existing positions keep their quantities.
+
+LIVE admission checks fresh executable depth, broker funds, the configured risk allowance and lot cap. A priced reservation covers the maximum chase cost. Unsettled LIVE BUYs block new dispatch across the account. SHADOW uses simulated capital and available book depth, with no claim on broker cash. Neither sizing mode grants Jitu LIVE authority. The separate NIFTY gate still caps a future authorized order at one lot.
+
+Overview shows provider results separately. Analytics combines providers only within the selected execution mode. Estimated net deducts ₹23.60 per executed order plus illustrative turnover costs of 0.048% on buys and 0.195% on sells. Entry costs are prorated on partial exits. Simulations assume one entry and one exit order. Use contract notes for actual charges.
 
 ### Research transport priority
 
