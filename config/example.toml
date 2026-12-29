@@ -31,7 +31,7 @@ provider_format_confirmed = false
 # fixed_lots = 1  # Existing live.lots and local fixed-lot overrides are supported.
 # risk_per_trade_pct = 4.0
 # max_lots_cap omitted means uncapped by policy.
-# default_nifty_lot_size = 65
+# Lot size must be present in the instrument master.
 # entry_watchdog_sec = 1.5
 # entry_slippage_pts = 1.50
 # entry_chase_step_pts = 1.00

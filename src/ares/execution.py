@@ -13,7 +13,7 @@ from pathlib import Path
 from time import perf_counter_ns, time
 
 from ares.broker import TERMINAL, BrokerError, LiveBroker, Shadow
-from ares.config import Settings
+from ares.config import DEFAULT_FIXED_LOTS, Settings
 from ares.instruments import Instruments
 from ares.jitu_live import JituLive
 from ares.ledger import (
@@ -538,7 +538,11 @@ class Engine:
         validated = perf_counter_ns()
         key = f"{msg.source}/{msg.message_id}"
         fixed = policy.lots
-        if normal_live and self.talos and self.settings.fixed_lots != 1:
+        if (
+            normal_live
+            and self.talos
+            and self.settings.fixed_lots != DEFAULT_FIXED_LOTS
+        ):
             fixed = self.settings.fixed_lots
         lots = (
             lot_override(

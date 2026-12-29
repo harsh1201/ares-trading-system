@@ -1,4 +1,4 @@
-"""Interactive local credential entry for ARES."""
+"""Telegram session setup only. Credential files are never written."""
 
 import argparse
 import asyncio
@@ -6,10 +6,8 @@ import csv
 import json
 import logging
 import re
-import secrets
 import subprocess
 import warnings
-from dataclasses import replace
 from getpass import GetPassWarning, getpass
 from io import StringIO
 from pathlib import Path
@@ -35,19 +33,6 @@ def protect_private() -> None:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-
-
-def save_creds(value: Secrets) -> None:
-    values = {
-        "ARES_TELEGRAM_API_ID": str(value.telegram_id or ""),
-        "ARES_TELEGRAM_API_HASH": value.telegram_hash,
-        "ARES_DHAN_CLIENT_ID": value.dhan_id,
-        "ARES_DHAN_ACCESS_TOKEN": value.dhan_token,
-        "ARES_CONTROL_SECRET": value.control or secrets.token_urlsafe(32),
-    }
-    if any("\r" in field or "\n" in field for field in values.values()):
-        raise ValueError("credentials must be single-line values")
-    atomic_write(PRIVATE / ".env", "".join(f"{k}={v}\n" for k, v in values.items()))
 
 
 def atomic_write(path: Path, contents: str) -> None:
@@ -125,76 +110,20 @@ def configure_channel(channel: dict) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--native-dhan", action="store_true")
-    args = parser.parse_args()
+    # Reject legacy arguments before filesystem, authentication or network access.
+    argparse.ArgumentParser(
+        description="Verify an already provisioned Telegram session. Dhan onboarding is disabled."
+    ).parse_args()
     logging.basicConfig(level=logging.CRITICAL)
     warnings.simplefilter("error", GetPassWarning)
-    print("ARES credential setup. Credentials and codes are hidden as you type.")
-    print(
-        "Enter them here in this local window only. Leave an unavailable credential blank."
-    )
     try:
         with exclusive(ROOT / "data/onboarding.lock"):
-            protect_private()
-            if args.native_dhan:
-                account = load_settings(native=True).native_live_account
-                token = getpass("Native Dhan access token: ").strip()
-                if not account or not re.fullmatch(
-                    r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token
-                ):
-                    raise ValueError("configured native account and JWT are required")
-                atomic_write(
-                    PRIVATE / ".env.native",
-                    f"ARES_DHAN_CLIENT_ID={account}\nARES_DHAN_ACCESS_TOKEN={token}\n",
-                )
-                print("Native Dhan token saved in the local private profile.")
-                return
             creds = load_secrets()
-            try:
-                api_id = getpass(
-                    "Telegram API ID (Enter to keep the current value): "
-                ).strip()
-                api_hash = getpass(
-                    "Telegram API hash (Enter to keep the current value): "
-                ).strip()
-                if (
-                    api_id.isdecimal()
-                    and int(api_id) > 0
-                    and re.fullmatch(r"[a-fA-F0-9]{32}", api_hash)
-                ):
-                    pending = replace(
-                        creds, telegram_id=int(api_id), telegram_hash=api_hash
-                    )
-                elif not api_id and not api_hash:
-                    pending = creds
-                else:
-                    raise ValueError(
-                        "provide both a numeric API ID and 32-character API hash"
-                    )
-                if pending.telegram_id and pending.telegram_hash:
-                    channel = asyncio.run(authenticate(pending))
-                    configure_channel(channel)
-                    save_creds(pending)
-                    creds = load_secrets()
-                    print(
-                        "Telegram authenticated and the exact ARES channel was verified."
-                    )
-                else:
-                    print("Telegram setup skipped.")
-            except Exception as exc:
-                print(f"Telegram setup incomplete ({type(exc).__name__}).")
-            dhan_id = getpass("Dhan client ID (Enter to skip): ").strip()
-            dhan_token = (
-                getpass("Dhan API access token (Enter to skip): ").strip()
-                if dhan_id
-                else ""
-            )
-            if dhan_id and dhan_token:
-                save_creds(replace(creds, dhan_id=dhan_id, dhan_token=dhan_token))
-                print("Dhan credentials saved locally for read-only verification.")
-            elif dhan_id:
-                print("Dhan setup incomplete. Both values are required.")
+            if not creds.telegram_id or not creds.telegram_hash:
+                raise ValueError("Telegram credentials must already be provisioned")
+            protect_private()
+            configure_channel(asyncio.run(authenticate(creds)))
+            print("Telegram authenticated and the exact ARES channel was verified.")
     except (
         OSError,
         RuntimeError,

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ares import models
-from ares.config import ROOT, Settings
+from ares.config import DEFAULT_JITU_LOTS, ROOT, Settings
 from ares.instruments import Instruments
 from ares.ledger import MAX_ORDER_UNITS, Ledger
 from ares.market_data import Quotes
@@ -41,7 +41,7 @@ class Provider:
 
 def registry(cfg: Settings) -> dict[int, Provider]:
     result = {
-        s: Provider("Spanquant", p, False, cfg.fixed_lots)
+        s: Provider(models.SPAN_NAME, p, False, cfg.fixed_lots)
         for s, p in cfg.sources.items()
         if s != JITU
     }
@@ -52,7 +52,7 @@ def registry(cfg: Settings) -> dict[int, Provider]:
         if (
             row["source"] == JITU
             and row["enabled"] is True
-            and row["title"] == "Trade With Jitu"
+            and row["title"] == models.JITU_NAME
             and type(row["lots"]) is int
             and 1 <= row["lots"] <= 100
         ):
@@ -121,8 +121,9 @@ class Minute:
     continuous: bool = True
 
     def model_c(self, entry: Decimal, risk: Decimal) -> Decimal | None:
-        if risk > 0 and self.close >= entry + 2 * risk:
-            return self.close - 2 * risk
+        distance = 2 * risk
+        if risk > 0 and self.close >= entry + distance:
+            return self.close - distance
         return None
 
     def confirmed(self, level: Decimal | None, *, entry: bool) -> bool:
@@ -185,7 +186,9 @@ class Research:
         self.cutoff = (cfg.live or cfg.shadow).square_off or time(15, 10)
         self.books = Quotes(cfg.quote_age, 128)
         self.wanted: set[tuple[str, str]] = set()
-        self.default = registry(cfg).get(JITU, Provider("", "", True, 1)).lots
+        self.default = (
+            registry(cfg).get(JITU, Provider("", "", True, DEFAULT_JITU_LOTS)).lots
+        )
         if master:
             try:
                 self.sensex = Instruments.load(master, sensex=True)

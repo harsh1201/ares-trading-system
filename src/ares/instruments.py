@@ -36,7 +36,6 @@ class Instruments:
         cls,
         path: Path,
         *,
-        default_nifty_lot_size: int | None = None,
         sensex: bool = False,
     ) -> "Instruments":
         contracts = []
@@ -74,7 +73,7 @@ class Instruments:
                     row["SM_EXPIRY_DATE"].strip().partition(" ")[0].split("T")[0]
                 )
                 raw_lot = row["LOT_SIZE"].strip()
-                lot = Decimal(raw_lot or str(default_nifty_lot_size or 0))
+                lot = Decimal(raw_lot or 0)
                 if not lot.is_finite() or lot != lot.to_integral_value() or lot <= 0:
                     raise ValueError("invalid NIFTY lot size")
                 contracts.append(

@@ -428,6 +428,17 @@ def test_verified_holiday_feed_retries_and_rejects_empty_year(
         {"tradingDate": d.replace(year=2027).strftime("%d-%b-%Y")}
         for d in trading_calendar.HOLIDAYS[2026]
     ]
+    expiry = date(2027, 1, 5)
+    contracts = Instruments(
+        [
+            *master().by_id.values(),
+            Contract("8881", expiry, D(25000), "CE", 70, D(".05")),
+            Contract("8882", expiry, D(25000), "PE", 70, D(".05")),
+        ]
+    )
+    december = date(2026, 12, 30)
+    assert trading_calendar.eligible_expiry(contracts, december) == expiry
+    assert trading_calendar.eligible_expiry(contracts, day, now=moment) is None
     replies = iter(({"FO": []}, {"FO": rows}))
     get = pytest.MonkeyPatch()
 
@@ -446,6 +457,11 @@ def test_verified_holiday_feed_retries_and_rejects_empty_year(
         trading_calendar.refresh_calendar(moment + timedelta(minutes=5))
         assert trading_open(day) == time(9, 15)
         assert trading_open(date(2027, 1, 26)) is None
+        session_cfg = resolve_session(
+            authorization(), contracts, day, now=moment + timedelta(minutes=5)
+        )
+        assert session_cfg.live and session_cfg.live.session_day == day
+        assert session_cfg.live.expiry == expiry
     finally:
         get.undo()
 

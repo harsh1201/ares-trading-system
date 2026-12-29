@@ -86,7 +86,9 @@ If a position or order survives square-off, keep ARES paused and available for r
 
 ## Dhan credential ownership
 
-The external Dhan Token Manager is solely responsible for generating, renewing, revoking, replacing, and modifying the credential. For credential handling, ARES may consume the provisioned credential and perform read-only authentication and connectivity checks. Never call credential renewal endpoints, run the legacy credential-writing onboarding command, write to the credential file, or modify or interfere with the Token Manager.
+The setup command only authenticates Telegram with already provisioned API settings. Legacy Dhan onboarding is disabled. Missing master lot sizes invalidate the master even if a legacy profile specifies a fallback.
+
+The external Dhan Token Manager is solely responsible for generating, renewing, revoking, replacing, and modifying the credential. For credential handling, ARES may consume the provisioned credential and perform read-only authentication and connectivity checks. Never call credential renewal endpoints, write to the credential file, or modify or interfere with the Token Manager.
 
 During startup, preflight, audits, debugging, and recovery, report authentication failures or upcoming expiry to the operator and leave credential management to the Token Manager. Keep the existing readiness gates in force. After the Token Manager restores access, verify it with the existing read-only preflight.
 

@@ -13,6 +13,8 @@ from typing import Any
 from ares.models import IST, MAX_OPTION_PRICE_INR
 from ares.parsers import PARSERS
 
+DEFAULT_FIXED_LOTS = 1
+DEFAULT_JITU_LOTS = 1
 ROOT = Path(__file__).resolve().parents[2]
 PRIVATE = ROOT / "data/private"
 
@@ -135,10 +137,9 @@ class Settings:
     sl_limit_gap_pts: Decimal = Decimal("2.00")
     one_lot_hold_t1: bool = False
     dynamic_sizing_enabled: bool = False
-    fixed_lots: int = 1
+    fixed_lots: int = DEFAULT_FIXED_LOTS
     risk_per_trade_pct: Decimal = Decimal("4.0")
     max_lots_cap: int | None = None
-    default_nifty_lot_size: int = 65
     entry_watchdog_sec: float = 1.5
     entry_slippage_pts: Decimal = Decimal("1.50")
     entry_chase_step_pts: Decimal = Decimal("1.00")
@@ -162,10 +163,8 @@ class Settings:
                     self.native_unattended,
                 )
             )
-            or any(
-                type(value) is not int or value < 1
-                for value in (self.fixed_lots, self.default_nifty_lot_size)
-            )
+            or type(self.fixed_lots) is not int
+            or self.fixed_lots < 1
             or (
                 self.max_lots_cap is not None
                 and (type(self.max_lots_cap) is not int or self.max_lots_cap < 1)
@@ -389,6 +388,8 @@ def load_settings(*, native: bool = False) -> Settings:
             sources[chat] = source["parser"]
             trusted_senders[chat] = frozenset(source.get("trusted_senders", []))
         runtime = dict(raw.get("runtime", {}))
+        # Older profiles may specify a fallback. Only the master can supply lot size.
+        runtime.pop("default_nifty_lot_size", None)
         if runtime.get("native_unattended") is True and (
             not native
             or any(key in raw.get("live", {}) for key in ("session_day", "expiry"))

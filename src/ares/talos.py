@@ -82,12 +82,20 @@ def order_lots(
     return (lots, "") if lots else (0, "INSUFFICIENT_CAPITAL_OR_RISK_BUDGET")
 
 
+RUNNER_STEP = Decimal("1")
+
+
+def runner_lock(entry: Decimal, peak: Decimal, tick: Decimal) -> Decimal:
+    """Half the premium gain, rounded to the contract tick."""
+    return round_tick((entry + peak) / 2, tick)
+
+
 def stepped_floor(
     entry: Decimal, peak: Decimal, previous: Decimal, tick: Decimal
 ) -> Decimal:
     """Advance only by a full rupee after exchange tick rounding."""
-    candidate = round_tick((entry + peak) / 2, tick)
-    return candidate if candidate >= previous + 1 else previous
+    candidate = runner_lock(entry, peak, tick)
+    return candidate if candidate >= previous + RUNNER_STEP else previous
 
 
 def stop_limit(trigger: Decimal, tick: Decimal, gap: Decimal) -> Decimal:
@@ -1180,7 +1188,7 @@ class TalosExecution:
         if tranche and tranche["complete"]:
             floor = max(
                 Decimal(row["trail_floor"] or 0),
-                round_tick((entry + Decimal(row["option_t1"])) / 2, tick),
+                runner_lock(entry, Decimal(row["option_t1"]), tick),
             )
             peak = Decimal(row["runner_peak"] or 0)
             if quote and quote.bid_qty >= row["remaining"] and quote.bid > peak:
@@ -1360,10 +1368,10 @@ class TalosExecution:
                 locked
                 and stop
                 and current
-                >= round_tick(
-                    (Decimal(str(row["avg_buy"])) + Decimal(row["option_t1"])) / 2, tick
+                >= runner_lock(
+                    Decimal(str(row["avg_buy"])), Decimal(row["option_t1"]), tick
                 )
-                and floor < current + 1
+                and floor < current + RUNNER_STEP
                 and not (milestone >= 2 and current < Decimal(row["option_t1"]))
             ):
                 floor = current

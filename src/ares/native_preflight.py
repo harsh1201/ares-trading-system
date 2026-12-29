@@ -20,7 +20,6 @@ async def preflight(
     settings = settings or load_settings(native=True)
     instruments = instruments or Instruments.load(
         ROOT / "data/instruments.csv",
-        default_nifty_lot_size=settings.default_nifty_lot_size,
     )
     now = datetime.now(IST)
     today = now.date()

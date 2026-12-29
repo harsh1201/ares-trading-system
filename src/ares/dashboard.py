@@ -13,7 +13,16 @@ from typing import Any
 
 import streamlit as st
 
-from ares.config import ROOT, Policy, Settings, load_secrets, load_settings
+from ares import models
+from ares.config import (
+    DEFAULT_FIXED_LOTS,
+    DEFAULT_JITU_LOTS,
+    ROOT,
+    Policy,
+    Settings,
+    load_secrets,
+    load_settings,
+)
 from ares.instruments import Instruments
 from ares.ledger import (
     PENDING,
@@ -21,10 +30,9 @@ from ares.ledger import (
     enqueue_command,
     lot_override,
 )
-from ares.models import IST, Contract
-from ares.providers import JITU
+from ares.models import IST, JITU, JITU_NAME, SPAN_NAME, Contract
 from ares.statistics import distribution
-from ares.talos import round_tick
+from ares.talos import round_tick, runner_lock
 
 DEMO = os.environ.get("ARES_DASHBOARD_DEMO") == "1"
 CONNECTED = os.environ.get("ARES_CONNECTED_SHADOW") == "1"
@@ -459,7 +467,7 @@ def load_index() -> Instruments | None:
 
 def source_name(source: int, status: dict[str, str]) -> str:
     if source == JITU:
-        return "Trade With Jitu"
+        return JITU_NAME
     channel = status.get("channel", "")
     return channel.split(" (", 1)[0] if f"({source})" in channel else str(source)
 
@@ -469,7 +477,7 @@ def effective_fixed_lots(
 ) -> int:
     configured = (
         settings.fixed_lots
-        if mode == "LIVE" and settings and settings.fixed_lots != 1
+        if mode == "LIVE" and settings and settings.fixed_lots != DEFAULT_FIXED_LOTS
         else policy.lots
     )
     return lot_override(
@@ -666,14 +674,20 @@ def header(
     )
 
 
+# Reporting estimates only. SHADOW assumes one entry and one exit order.
+ORDER_CHARGE = 23.6
+BUY_RATE = 0.00048
+SELL_RATE = 0.00195
+
+
 def realized_fills(
     db: sqlite3.Connection, mode: str, window: tuple[str, str]
 ) -> list[dict[str, Any]]:
     return read(
         db,
-        """SELECT t.source,f.observed_at,
-           f.quantity*(t.avg_buy*0.00048+CAST(f.price AS REAL)*0.00195)
-           +23.6*(f.quantity*1.0/t.bought*(SELECT count(DISTINCT b.id) FROM orders b JOIN fills bf ON bf.order_id=b.id WHERE b.trade=t.id AND b.side='BUY')
+        f"""SELECT t.source,f.observed_at,
+           f.quantity*(t.avg_buy*{BUY_RATE}+CAST(f.price AS REAL)*{SELL_RATE})
+           +{ORDER_CHARGE}*(f.quantity*1.0/t.bought*(SELECT count(DISTINCT b.id) FROM orders b JOIN fills bf ON bf.order_id=b.id WHERE b.trade=t.id AND b.side='BUY')
            +f.quantity*1.0/(SELECT sum(sf.quantity) FROM fills sf WHERE sf.order_id=o.id)) AS charges,
            f.quantity*(CAST(f.price AS REAL)-t.avg_buy) AS gross
            FROM fills f JOIN orders o ON o.id=f.order_id JOIN ownership t ON t.id=o.trade
@@ -871,7 +885,7 @@ def stop_label(row: dict[str, Any]) -> str:
     if row["t1_handled"] and row["avg_buy"] and row["option_t1"]:
         tick = Decimal(row["tick"])
         entry = Decimal(str(row["avg_buy"]))
-        fixed = round_tick((entry + Decimal(row["option_t1"])) / 2, tick)
+        fixed = runner_lock(entry, Decimal(row["option_t1"]), tick)
         if level == fixed:
             return "Fixed profit lock"
         if level == round_tick(entry, tick):
@@ -880,7 +894,7 @@ def stop_label(row: dict[str, Any]) -> str:
             row["runner_peak"]
             and level > fixed
             and level == Decimal(row["trail_floor"] or 0)
-            and level <= round_tick((entry + Decimal(row["runner_peak"])) / 2, tick)
+            and level <= runner_lock(entry, Decimal(row["runner_peak"]), tick)
         ):
             return "Runner trailing SL"
         return "Runner SL"
@@ -1013,7 +1027,7 @@ def trade_rows(
         result.append(
             [
                 (f"#{row['signal']}" if row["signal"] else str(row["message"]), "num"),
-                ("Trade With Jitu" if row["source"] == JITU else "Spanquant", ""),
+                (JITU_NAME if row["source"] == JITU else SPAN_NAME, ""),
                 (instrument, ""),
                 (expiry, ""),
                 (quantity, "num"),
@@ -1620,7 +1634,7 @@ def simulation_rows(
     )
     return read(
         db,
-        f"""SELECT *,closed AS observed_at,47.2+units*(CAST(buy AS REAL)*0.00048+CAST(sell AS REAL)*0.00195) AS charges,round((CAST(sell AS REAL)-CAST(buy AS REAL))*units,2) AS gross
+        f"""SELECT *,closed AS observed_at,{2 * ORDER_CHARGE}+units*(CAST(buy AS REAL)*{BUY_RATE}+CAST(sell AS REAL)*{SELL_RATE}) AS charges,round((CAST(sell AS REAL)-CAST(buy AS REAL))*units,2) AS gross
       FROM simulations WHERE {where} ORDER BY closed,root""",
         () if active else window,
     )
@@ -1632,7 +1646,7 @@ def paper_table(rows: list[dict[str, Any]]) -> list[list[tuple[str, str]]]:
         pnl = r["gross"]
         values = [
             str(r["root"]),
-            "Trade With Jitu",
+            JITU_NAME,
             r["label"],
             r["expiry"],
             str(r["units"]),
@@ -1668,13 +1682,15 @@ def provider_controls(
 ) -> None:
     disabled = not (online and secret and routine_controls_local())
     for provider, label, pnl in (
-        ("span", "Spanquant", span_pnl),
-        ("jitu", "Trade With Jitu", jitu_pnl),
+        ("span", SPAN_NAME, span_pnl),
+        ("jitu", JITU_NAME, jitu_pnl),
     ):
         span = provider == "span"
         style = status.get(provider + "_style", "fixed")
         state = status.get(provider + "_enabled", "on")
-        default = span_lots if span else int(status.get("jitu_fixed", "1"))
+        default = (
+            span_lots if span else int(status.get("jitu_fixed", str(DEFAULT_JITU_LOTS)))
+        )
         current = (
             int(status.get(provider + "_capital", "0"))
             if style == "capital"
@@ -1688,7 +1704,11 @@ def provider_controls(
             mode = (
                 ("LIVE authorized" if authorized else "SHADOW")
                 if span
-                else "SHADOW only"
+                else (
+                    "SHADOW only"
+                    if not models.JITU_LIVE_AUTHORIZED
+                    else "LIVE eligible"
+                )
             )
             with identity:
                 st.html(
@@ -1767,7 +1787,7 @@ def analytics(
     with provider_col:
         selected_provider = st.selectbox(
             "Provider",
-            ["All Providers", "Spanquant", "Trade With Jitu"],
+            ["All Providers", SPAN_NAME, JITU_NAME],
             key=f"provider_{account_key}",
         )
     with date_col:
@@ -1777,11 +1797,12 @@ def analytics(
             max_value=today,
             key=f"dates_{account_key}",
         )
+    shadow_only = selected_provider == JITU_NAME and not models.JITU_LIVE_AUTHORIZED
     with mode_col:
         preference = f"analytics_preference_{account_key}"
         selected_mode = (
             "SHADOW"
-            if selected_provider == "Trade With Jitu"
+            if shadow_only
             else st.radio(
                 "Execution records",
                 ("SHADOW", "LIVE"),
@@ -1790,7 +1811,7 @@ def analytics(
                 key=f"analytics_mode_{account_key}",
             )
         )
-        if selected_provider == "Trade With Jitu":
+        if shadow_only:
             st.caption("SHADOW only")
         else:
             st.session_state[preference] = selected_mode
@@ -1800,10 +1821,10 @@ def analytics(
     window = date_window(*selected)
     paper = (
         simulation_rows(db, window)
-        if selected_mode == "SHADOW" and selected_provider != "Spanquant"
+        if selected_mode == "SHADOW" and selected_provider != SPAN_NAME
         else []
     )
-    span = selected_provider != "Trade With Jitu"
+    span = selected_provider != JITU_NAME
 
     def include(source: int) -> bool:
         return selected_provider == "All Providers" or (source == JITU) == (not span)
@@ -1866,11 +1887,11 @@ def analytics(
             history_chart(daily, equity=False)
     else:
         st.caption("No realized fills in this selection.")
-    if selected_provider == "Trade With Jitu" or (
+    if selected_provider == JITU_NAME or (
         selected_provider == "All Providers" and selected_mode == "SHADOW"
     ):
         metrics = research_metrics(db, window)
-        st.subheader("Trade With Jitu · research")
+        st.subheader(f"{JITU_NAME} · research")
         st.html(
             '<section class="ares-summary" aria-label="Jitu capture and simulation">'
             + "".join(

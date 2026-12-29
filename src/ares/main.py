@@ -416,12 +416,7 @@ async def run(
             raise ValueError("data/instruments.csv is missing; see the README")
         try:
             master_stamp = file_stamp(master)
-            instruments = Instruments.load(
-                master,
-                default_nifty_lot_size=settings.default_nifty_lot_size
-                if native_live
-                else None,
-            )
+            instruments = Instruments.load(master)
             master_status = f"{len(instruments.by_id):,} NIFTY options indexed"
         except (OSError, ValueError, InvalidOperation) as exc:
             if not connected:

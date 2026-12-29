@@ -11,6 +11,8 @@ IST = ZoneInfo("Asia/Kolkata")
 # Conservative local envelope for NIFTY option prices and INR buffers.
 TELEGRAM_FUTURE_SKEW_SECONDS = 5
 DHAN_FUTURE_SKEW_SECONDS = 5
+SPAN_NAME = "Spanquant"
+JITU_NAME = "Trade With Jitu"
 JITU = -1003833055686
 # No configuration, Telegram, or dashboard action can grant this authorization.
 JITU_LIVE_AUTHORIZED = False

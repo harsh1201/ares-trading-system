@@ -94,6 +94,22 @@ def test_csv_resolution_and_paise_conversion(tmp_path: Path) -> None:
         index.resolve(expiry, Decimal(24050), "CE", expiry + timedelta(days=1)) is None
     )
 
+    master.write_text(master.read_text().replace(",75,5", ",,5"))
+    with pytest.raises(ValueError, match="lot size"):
+        Instruments.load(master)
+
+
+def test_legacy_dhan_setup_rejected_before_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ares import onboard
+
+    monkeypatch.setattr("sys.argv", ["onboard", "--native-dhan"])
+    monkeypatch.setattr(
+        onboard, "exclusive", lambda *_: pytest.fail("unexpected setup IO")
+    )
+    with pytest.raises(SystemExit) as result:
+        onboard.main()
+    assert result.value.code == 2
+
 
 def test_telegram_revision_and_forwarded_audit_flag() -> None:
     now = datetime.now(IST)
