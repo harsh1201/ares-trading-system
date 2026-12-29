@@ -674,21 +674,12 @@ def header(
     )
 
 
-# Reporting estimates only. SHADOW assumes one entry and one exit order.
-ORDER_CHARGE = 23.6
-BUY_RATE = 0.00048
-SELL_RATE = 0.00195
-
-
 def realized_fills(
     db: sqlite3.Connection, mode: str, window: tuple[str, str]
 ) -> list[dict[str, Any]]:
     return read(
         db,
-        f"""SELECT t.source,f.observed_at,
-           f.quantity*(t.avg_buy*{BUY_RATE}+CAST(f.price AS REAL)*{SELL_RATE})
-           +{ORDER_CHARGE}*(f.quantity*1.0/t.bought*(SELECT count(DISTINCT b.id) FROM orders b JOIN fills bf ON bf.order_id=b.id WHERE b.trade=t.id AND b.side='BUY')
-           +f.quantity*1.0/(SELECT sum(sf.quantity) FROM fills sf WHERE sf.order_id=o.id)) AS charges,
+        """SELECT t.source,f.observed_at,
            f.quantity*(CAST(f.price AS REAL)-t.avg_buy) AS gross
            FROM fills f JOIN orders o ON o.id=f.order_id JOIN ownership t ON t.id=o.trade
            WHERE t.mode=? AND o.side='SELL' AND f.observed_at>=? AND f.observed_at<?
@@ -710,18 +701,16 @@ def daily_summary(
         session["wins"] += sum(r["gross"] > 0 for r in paper)
         session["gross"] = (session["gross"] or 0) + sum(r["gross"] for r in paper)
     pnl = session["gross"] or 0
-    fees = sum(f["charges"] for f in realized_fills(db, mode, window))
-    if mode == "SHADOW":
-        fees += sum(f["charges"] for f in paper)
+    label = "Simulated gross" if mode == "SHADOW" else "Realized gross"
     closed = session["closed"]
     open_count = sum(row[16][0] == mode for row in positions)
     win_rate = f"{session['wins'] / closed:.1%}" if closed else "—"
     with st.container(key="pnl_surface"):
         st.html(
-            f"""<section class="ares-session"><div class="ares-pnl" title="Realized gross profit and loss"><span>{mode} &nbsp; / &nbsp; Daily P&amp;L</span>
-            <strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong><small>Realized gross &middot; {datetime.now(IST):%d %b %Y}</small></div>
+            f"""<section class="ares-session"><div class="ares-pnl" title="{label} profit and loss"><span>{mode} &nbsp; / &nbsp; Daily P&amp;L</span>
+            <strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong><small>{label} &middot; {datetime.now(IST):%d %b %Y}</small></div>
             <section class="ares-summary" aria-label="Session overview">
-            <div><span>Estimated net</span><strong class="{pnl_class(pnl - fees)}">{money(pnl - fees, signed=True)}</strong></div><div><span>Open · {mode}</span><strong>{open_count}</strong></div>
+            <div><span>Open · {mode}</span><strong>{open_count}</strong></div>
             <div><span>Closed trades · {mode}</span><strong>{closed}</strong></div>
             <div><span>Win rate</span><strong>{win_rate}</strong></div>
             </section></section>"""
@@ -757,7 +746,7 @@ def overview(
         )
     with st.container(key="closed_surface"):
         st.html(
-            '<section class="history-title"><b>Today’s trades</b><span>LIVE &amp; SHADOW</span></section>'
+            '<section class="history-title"><b>Today’s trades</b><span>LIVE &amp; SHADOW (simulated)</span></section>'
         )
         table(
             (
@@ -1484,16 +1473,15 @@ def display_commands(
 def session_equity(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float]:
     """Session closes for the chart, gross drawdown at every realized fill."""
     daily: dict[str, dict[str, Any]] = {}
-    total = fees = peak = drawdown = 0.0
+    total = peak = drawdown = 0.0
     for row in rows:
         day = clock(row["observed_at"], "%Y-%m-%d")
         total += row["gross"]
-        fees += row["charges"]
         peak = max(peak, total)
         drawdown = min(drawdown, total - peak)
         point = daily.setdefault(day, {"day": day, "Daily": 0.0})
         point["Daily"] += row["gross"]
-        point.update(Gross=total, Net=total - fees)
+        point["Gross"] = total
     return list(daily.values()), drawdown
 
 
@@ -1532,20 +1520,12 @@ def history_chart(rows: list[dict[str, Any]], *, equity: bool) -> None:
                 },
             },
             "y": {
-                "field": "value" if equity else "Daily",
+                "field": "Gross" if equity else "Daily",
                 "type": "quantitative",
                 "title": None,
                 "axis": {"format": ",.0f"},
             },
-            "color": {
-                "field": "curve",
-                "type": "nominal",
-                "scale": {
-                    "domain": ["Gross", "Estimated net"],
-                    "range": ["#8795aa", "#89c5fa"],
-                },
-                "legend": {"orient": "top", "title": None, "labelColor": "#c9d1dd"},
-            }
+            "color": {"value": "#89c5fa"}
             if equity
             else {
                 "condition": {"test": "datum.Daily < 0", "value": "#df858a"},
@@ -1553,26 +1533,14 @@ def history_chart(rows: list[dict[str, Any]], *, equity: bool) -> None:
             },
             "tooltip": [
                 {"field": "day", "type": "nominal", "title": "Session (IST)"},
-                *(
-                    {
-                        "field": k,
-                        "type": "quantitative",
-                        "format": ",.2f",
-                        "title": "Estimated net" if k == "Net" else k,
-                    }
-                    for k in (["Gross", "Net"] if equity else ["Daily"])
-                ),
+                {
+                    "field": "Gross" if equity else "Daily",
+                    "type": "quantitative",
+                    "format": ",.2f",
+                },
             ],
         },
     }
-    if equity:
-        spec["transform"] = [
-            {"fold": ["Gross", "Net"], "as": ["series", "value"]},
-            {
-                "calculate": "datum.series === 'Net' ? 'Estimated net' : 'Gross'",
-                "as": "curve",
-            },
-        ]
     st.vega_lite_chart(spec=spec, width="stretch", theme=None)
 
 
@@ -1634,7 +1602,7 @@ def simulation_rows(
     )
     return read(
         db,
-        f"""SELECT *,closed AS observed_at,{2 * ORDER_CHARGE}+units*(CAST(buy AS REAL)*{BUY_RATE}+CAST(sell AS REAL)*{SELL_RATE}) AS charges,round((CAST(sell AS REAL)-CAST(buy AS REAL))*units,2) AS gross
+        f"""SELECT *,closed AS observed_at,round((CAST(sell AS REAL)-CAST(buy AS REAL))*units,2) AS gross
       FROM simulations WHERE {where} ORDER BY closed,root""",
         () if active else window,
     )
@@ -1766,7 +1734,11 @@ def provider_controls(
                             secret,
                         )
             with performance:
-                caption = (span_mode if span else "SHADOW") + " gross"
+                caption = (
+                    "LIVE gross"
+                    if span and span_mode == "LIVE"
+                    else "SHADOW · simulated gross"
+                )
                 st.html(
                     f'<div class="provider-total {pnl_class(pnl)}">{money(pnl, signed=True)}<small>{caption}</small></div>'
                 )
@@ -1850,9 +1822,13 @@ def analytics(
     wins = [r["gross"] for r in closed if r["gross"] > 0]
     losses = [r["gross"] for r in closed if r["gross"] < 0]
     total = daily[-1]["Gross"] if daily else 0.0
-    net = daily[-1]["Net"] if daily else 0.0
     summary = (
-        ("Estimated net P&L", money(net, signed=True)),
+        (
+            "Simulated gross P&L"
+            if selected_mode == "SHADOW"
+            else "Realized gross P&L",
+            money(total, signed=True),
+        ),
         ("Maximum drawdown · gross", money(drawdown, signed=True) if fills else "—"),
         (
             "Profit factor · gross",
@@ -1875,12 +1851,16 @@ def analytics(
     )
     win_rate = f"{len(wins) / len(closed):.1%}" if closed else "—"
     st.html(
-        f'<div class="stats-line"><b>{selected_mode}</b> Gross {money(total, signed=True)} &nbsp; · &nbsp; {len(closed)} closed &nbsp; · &nbsp; Win rate {win_rate} &nbsp; · &nbsp; Avg win {money(sum(wins) / len(wins) if wins else None, signed=True)} &nbsp; · &nbsp; Avg loss {money(sum(losses) / len(losses) if losses else None, signed=True)}</div>'
+        f'<div class="stats-line"><b>{selected_mode}</b> &nbsp; · &nbsp; {len(closed)} closed &nbsp; · &nbsp; Win rate {win_rate} &nbsp; · &nbsp; Avg win {money(sum(wins) / len(wins) if wins else None, signed=True)} &nbsp; · &nbsp; Avg loss {money(sum(losses) / len(losses) if losses else None, signed=True)}</div>'
     )
     if daily:
         cumulative_col, daily_col = st.columns([1.4, 1])
         with cumulative_col:
-            st.subheader("Cumulative realized P&L")
+            st.subheader(
+                "Cumulative simulated P&L"
+                if selected_mode == "SHADOW"
+                else "Cumulative realized P&L"
+            )
             history_chart(daily, equity=True)
         with daily_col:
             st.subheader("Daily gross P&L")

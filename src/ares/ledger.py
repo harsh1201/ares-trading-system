@@ -85,21 +85,18 @@ CREATE VIEW IF NOT EXISTS ownership AS
 SELECT t.*,
     COALESCE(b.qty, 0) AS bought, COALESCE(s.qty, 0) AS sold,
     COALESCE(b.qty, 0) - COALESCE(s.qty, 0) AS remaining,
-    b.average AS avg_buy, s.average AS avg_sell,
-    COALESCE(b.fees, 0) + COALESCE(s.fees, 0) AS estimated_fees
+    b.average AS avg_buy, s.average AS avg_sell
 FROM trades t
 LEFT JOIN (
     SELECT o.trade, sum(f.quantity) qty,
-        sum(f.quantity * CAST(f.price AS REAL)) / sum(f.quantity) average,
-        count(DISTINCT o.id) * CAST(t.fee AS REAL) fees
-    FROM orders o JOIN fills f ON f.order_id = o.id JOIN trades t ON t.id = o.trade
+        sum(f.quantity * CAST(f.price AS REAL)) / sum(f.quantity) average
+    FROM orders o JOIN fills f ON f.order_id = o.id
     WHERE o.side = 'BUY' GROUP BY o.trade
 ) b ON b.trade = t.id
 LEFT JOIN (
     SELECT o.trade, sum(f.quantity) qty,
-        sum(f.quantity * CAST(f.price AS REAL)) / sum(f.quantity) average,
-        count(DISTINCT o.id) * CAST(t.fee AS REAL) fees
-    FROM orders o JOIN fills f ON f.order_id = o.id JOIN trades t ON t.id = o.trade
+        sum(f.quantity * CAST(f.price AS REAL)) / sum(f.quantity) average
+    FROM orders o JOIN fills f ON f.order_id = o.id
     WHERE o.side = 'SELL' GROUP BY o.trade
 ) s ON s.trade = t.id;
 """

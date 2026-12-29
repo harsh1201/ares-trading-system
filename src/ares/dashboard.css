@@ -126,6 +126,7 @@
 .ares-pnl span, .ares-summary span { font-size: .8rem; color: var(--ares-muted); }
 .ares-pnl strong { font: 610 clamp(2rem,3.25vw,2.9rem)/1.15 var(--ares-font); letter-spacing: -.045em; }
 .ares-summary { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 1rem; }
+.ares-session .ares-summary { grid-template-columns: repeat(3,minmax(0,1fr)); }
 .ares-summary strong { font: 530 1.48rem/1.3 var(--ares-font); letter-spacing: -.025em; }
 .ares-analytics-summary { grid-template-columns: repeat(4,minmax(0,1fr)); background: var(--ares-surface); padding: 1.25rem; margin: .5rem 0 1rem; border-radius: 6px; }
 .ares-analytics-summary strong { font-size: clamp(1.08rem,1.65vw,1.5rem); }

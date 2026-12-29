@@ -180,7 +180,7 @@ Each row applies a signed change to its own entry permissions and size. Spanquan
 
 LIVE admission checks fresh executable depth, broker funds, the configured risk allowance and lot cap. A priced reservation covers the maximum chase cost. Unsettled LIVE BUYs block new dispatch across the account. SHADOW uses simulated capital and available book depth, with no claim on broker cash. Neither sizing mode grants Jitu LIVE authority. The separate NIFTY gate still caps a future authorized order at one lot.
 
-Overview shows provider results separately. Analytics combines providers only within the selected execution mode. Estimated net deducts ₹23.60 per executed order plus illustrative turnover costs of 0.048% on buys and 0.195% on sells. Entry costs are prorated on partial exits. Simulations assume one entry and one exit order. Use contract notes for actual charges.
+Overview shows provider results separately. Analytics combines providers only within the selected execution mode. LIVE gross P&L uses confirmed fills. SHADOW results are simulated. The dashboard does not estimate charges or net P&L.
 
 ### Research transport priority
 

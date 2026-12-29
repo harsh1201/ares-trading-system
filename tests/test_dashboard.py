@@ -267,7 +267,8 @@ def test_dashboard_render_and_pause(tmp_path: Path, monkeypatch) -> None:
         body = " ".join(item.proto.body for item in app.get("html"))
         assert "<h1>ARES</h1>" in body and "SHADOW" in body
         assert "Closed trades" in body and "Daily P&amp;L" in body
-        assert "Cumulative realized P&L" in [item.value for item in app.subheader]
+        assert "Estimated net" not in body and "Simulated gross" in body
+        assert "Cumulative simulated P&L" in [item.value for item in app.subheader]
         assert "Maximum drawdown" in body
         assert "Entry (IST)" in body and "Exit (IST)" in body
         assert not any(
@@ -628,14 +629,14 @@ def test_equity_session_closes_and_intraday_drawdown():
 
     points, dd = session_equity(
         [
-            dict(observed_at="2026-12-24T04:01:00+00:00", gross=120, charges=12),
-            dict(observed_at="2026-12-24T05:01:00+00:00", gross=-80, charges=8),
-            dict(observed_at="2026-12-28T04:01:00+00:00", gross=100, charges=20),
+            dict(observed_at="2026-12-24T04:01:00+00:00", gross=120),
+            dict(observed_at="2026-12-24T05:01:00+00:00", gross=-80),
+            dict(observed_at="2026-12-28T04:01:00+00:00", gross=100),
         ]
     )
     assert points == [
-        dict(day="2026-12-24", Daily=40, Gross=40, Net=20),
-        dict(day="2026-12-28", Daily=100, Gross=140, Net=100),
+        dict(day="2026-12-24", Daily=40, Gross=40),
+        dict(day="2026-12-28", Daily=100, Gross=140),
     ]
     assert dd == -80
 
