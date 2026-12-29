@@ -14,6 +14,7 @@ from ares.config import Settings
 from ares.ledger import MAX_ORDER_UNITS, PENDING
 from ares.models import (
     IST,
+    JITU,
     TELEGRAM_FUTURE_SKEW_SECONDS,
     Event,
     Message,
@@ -421,6 +422,8 @@ class TalosExecution:
                     "UPDATE trades SET initial_lots=max(coalesce(initial_lots,0),1,? / lot),state=CASE WHEN close_all THEN 'EXIT' ELSE 'OPEN' END WHERE id=?",
                     (before["bought"] + delta, key),
                 )
+                if before["source"] == JITU and delta:
+                    self.engine.jitu.filled(key)
             if order["side"] == Side.SELL and delta:
                 if (
                     order["trigger_price"] is None
@@ -552,6 +555,11 @@ class TalosExecution:
                     trades=unresolved,
                 )
 
+    def provider_enabled(self, row: sqlite3.Row) -> bool:
+        if row["source"] == JITU:
+            return self.engine.jitu.permitted() and row["requested"] == row["lot"]
+        return self.db.setting("span_enabled", "on") == "on"
+
     def entry_allowed(self, row: sqlite3.Row) -> bool:
         local = self.now().astimezone(IST)
         policy = self.cfg.live
@@ -561,7 +569,7 @@ class TalosExecution:
             and policy.entry_cutoff is not None
             and local.time() < policy.entry_cutoff
             and not self.engine.paused
-            and self.db.setting("span_enabled", "on") == "on"
+            and self.provider_enabled(row)
             and self.engine.mode == Mode.LIVE
             and not row["close_all"]
             and -TELEGRAM_FUTURE_SKEW_SECONDS
@@ -592,8 +600,31 @@ class TalosExecution:
                     or quote is None
                     or quote.ltp is None
                     or quote.ltp <= Decimal(current["option_sl"])
+                    or (
+                        current["source"] == JITU
+                        and (
+                            units != current["lot"]
+                            or quote.ask_qty < units
+                            or quote.bid <= Decimal(current["option_sl"])
+                            or quote.ask > price
+                            or (
+                                current["option_t1"]
+                                and price >= Decimal(current["option_t1"])
+                            )
+                        )
+                    )
                 ):
                     return False
+            elif (
+                current["source"] == JITU
+                and trigger is not None
+                and quote
+                and (quote.bid <= trigger or (quote.ltp and quote.ltp <= trigger))
+            ):
+                with self.db.db:
+                    self.engine.request_close(current["id"], "Jitu stop crossed")
+                self.engine.reconcile_wakeup.set()
+                return False
             elif (
                 not self.allowed(current)
                 or units > current["remaining"]
@@ -872,6 +903,15 @@ class TalosExecution:
                 return False
             if not self.allowed(current):
                 return False
+            if current["source"] == JITU:
+                book = self.engine.quotes.get(current["security"])
+                if (
+                    current["close_all"]
+                    or not book
+                    or not book.ltp
+                    or min(book.ltp, book.bid) <= trigger
+                ):
+                    return False
             if profit_lock is not None and not self.profit_lock_ready(
                 current, profit_lock
             ):
@@ -918,7 +958,7 @@ class TalosExecution:
         if not self.entry_allowed(row):
             if (
                 self.engine.paused
-                or self.db.setting("span_enabled", "on") != "on"
+                or not self.provider_enabled(row)
                 or self.engine.mode != Mode.LIVE
                 or row["close_all"]
                 or (
@@ -932,7 +972,7 @@ class TalosExecution:
         if quote is None or quote.ltp is None:
             return
         stop, tick = Decimal(row["option_sl"]), Decimal(row["tick"])
-        t1 = Decimal(row["option_t1"])
+        t1 = Decimal(row["option_t1"] or 0)
         if quote.ltp <= stop:
             self.retire_buy(key, prepared)
             self.note(key, "PRICE_BELOW_SL")
@@ -941,6 +981,13 @@ class TalosExecution:
             ceiling = entry_ceiling(
                 Decimal(row["entry_anchor"]), stop, t1, tick, self.cfg
             )
+            if row["source"] == JITU:
+                plan = self.db.one(
+                    "SELECT entry,reason FROM simulations WHERE source=? AND root=?",
+                    (JITU, row["message"]),
+                )
+                if plan and plan["reason"] == "awaiting book" and plan["entry"]:
+                    ceiling = min(ceiling, Decimal(plan["entry"]))
             balance = await self.dhan.available_balance()
             if row["sizing"] and balance is not None and balance.is_finite():
                 balance = min(balance, Decimal(row["sizing"]))
@@ -953,6 +1000,8 @@ class TalosExecution:
                 self.cfg,
                 dynamic=bool(row["sizing"]),
             )
+            if row["source"] == JITU:
+                lots = min(lots, 1)
             if row["sizing"]:
                 lots = min(lots, row["requested"] // row["lot"])
             quote = self.engine.quotes.get(row["security"])
@@ -975,6 +1024,16 @@ class TalosExecution:
             price = round_tick(
                 max(tick, min(ceiling, quote.ltp + self.cfg.entry_slippage_pts)), tick
             )
+            if row["source"] == JITU:
+                if (
+                    quote.ask > ceiling
+                    or (t1 and quote.ask >= t1)
+                    or quote.bid <= stop
+                    or quote.ask_qty < units
+                ):
+                    self.retire_buy(key, prepared)
+                    return
+                price = quote.ask
             with self.db.db:
                 self.db.write(
                     "UPDATE trades SET requested=?,entry_ceiling=? WHERE id=?",
@@ -1148,7 +1207,24 @@ class TalosExecution:
             row = self.db.trade(key)
         quote = self.engine.quotes.get(row["security"])
         milestone = row["highest_milestone"]
-        if quote:
+        if row["source"] == JITU and quote and not row["close_all"]:
+            floor = max(
+                current, Decimal(row["manual_stop"] or 0), Decimal(row["option_sl"])
+            )
+            if (
+                (row["option_t1"] and quote.bid >= Decimal(row["option_t1"]))
+                or (floor > current or stop is None)
+                and (quote.bid <= floor or (quote.ltp and quote.ltp <= floor))
+            ):
+                with self.db.db:
+                    self.engine.request_close(
+                        key,
+                        "Jitu target"
+                        if row["option_t1"] and quote.bid >= Decimal(row["option_t1"])
+                        else "Jitu stop crossed",
+                    )
+                row = self.db.trade(key)
+        if quote and row["source"] != JITU:
             if quote.bid >= Decimal(row["option_t2"]):
                 milestone = 2
             elif quote.bid >= Decimal(row["option_t1"]):
@@ -1198,7 +1274,11 @@ class TalosExecution:
             if kind == "FULL" or not row["t1_handled"]:
                 self.note(key, "EXIT_CHASE_EXHAUSTED")
 
-        desired = current
+        desired = (
+            max(current, Decimal(row["option_sl"]))
+            if row["source"] == JITU
+            else current
+        )
         profit_lock = None
         hold = bool(row["hold_t1"] and lots == 1)
         runner = not buy_open and (row["t1_handled"] or hold)
@@ -1401,7 +1481,7 @@ class TalosExecution:
                             self.filled(regular)
                             or row["close_all"]
                             or self.engine.paused
-                            or self.db.setting("span_enabled", "on") != "on"
+                            or not self.provider_enabled(row)
                         )
                     )
                 )

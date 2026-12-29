@@ -10,6 +10,7 @@ from pathlib import Path
 from time import time
 from uuid import uuid4
 
+from ares import models
 from ares.models import Event, Message, Quote, Side, elapsed_ms
 
 SCHEMA = """
@@ -156,15 +157,26 @@ class Ledger:
                 self.write(
                     f"ALTER TABLE trades ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
                 )
-        self.write("""
-          CREATE TRIGGER IF NOT EXISTS cross_provider BEFORE INSERT ON trades
-          WHEN NEW.mode='LIVE' AND (NEW.source=-1003833055686 OR EXISTS(
+        guard = f"NEW.source={models.JITU}"
+        if models.JITU_LIVE_AUTHORIZED:
+            guard += " AND (NEW.requested<>NEW.lot OR NEW.product<>'INTRADAY' OR NEW.account_scope='' OR NEW.normal_order<>1 OR NEW.parity<>1)"
+        trigger = f"""
+          CREATE TRIGGER cross_provider BEFORE INSERT ON trades
+          WHEN NEW.mode='LIVE' AND ({guard} OR EXISTS(
             SELECT 1 FROM trades t WHERE t.mode='LIVE' AND t.security=NEW.security
             AND t.product=NEW.product AND t.source<>NEW.source
             AND (t.account_scope=NEW.account_scope OR t.account_scope='' OR NEW.account_scope='')
             AND (t.state IN ('ENTRY','OPEN','EXIT') OR EXISTS(
              SELECT 1 FROM orders o WHERE o.trade=t.id AND o.status IN ('PREPARED','SENDING','OPEN','UNCERTAIN')
-            )))) BEGIN SELECT RAISE(ABORT,'provider ownership conflict'); END""")
+            )))) BEGIN SELECT RAISE(ABORT,'provider ownership conflict'); END""".strip()
+        previous = self.one(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='cross_provider'"
+        )
+        if not previous or previous["sql"] != trigger:
+            with self.db:
+                self.write("BEGIN IMMEDIATE")
+                self.write("DROP TRIGGER IF EXISTS cross_provider")
+                self.write(trigger)
         for column in (
             "option_sl",
             "option_t1",

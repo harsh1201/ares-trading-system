@@ -125,6 +125,24 @@ emergency controls cover both sources.
 
 Jitu is SHADOW only. It records messages and parent links in the same SQLite ledger.
 The simulations table holds paper entries and exits outside the broker order queue.
+The isolated NSE route is authorization-locked in source. Dashboard controls
+cannot grant permission. Only mocked transports exercise the one-lot path.
+It uses TALOS intents, broker-fill protection, reconciliation and recovery,
+with one active Jitu trade and no shared LIVE contract across providers.
+SENSEX remains simulated. Routed plans carry no simulated P&L.
+
+A fresh authenticated risk-free reply tightens the matching trade to its
+actual entry or retains a higher stop. A crossed floor requests a full exit.
+The initial Model C distance is unchanged. An SL report is informational.
+
+Entry candles need an observed trade in the first exchange second. A new
+exchange minute can be buffered up to five seconds ahead of local time.
+Both clocks must cross the boundary before action. The bounded recorder
+writes jitu_quote (exchange epoch, UTC receipt, monotonic time, LTP and book)
+and jitu_bar (thread, first/last samples, observed levels and decision).
+These observations cannot establish the exchange's first tick when the feed
+omits it. Reconcile them with historical candles before LIVE authorization.
+
 The supported explicit plan grammar is illustrated by this synthetic example.
 
     BUY NIFTY PE 25550 EXPIRY 2026-12-29 ENTRY 120 TARGET 135 SL 112

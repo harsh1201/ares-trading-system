@@ -320,6 +320,64 @@ class MarketRecorder:
             ltp=quote.ltp,
         )
 
+    def jitu_quote(
+        self,
+        segment: str,
+        security: str,
+        now: datetime,
+        q: Quote,
+        trade_time: int | None,
+        usable: bool,
+    ) -> None:
+        capture(
+            lambda: self._offer(
+                Stamp(now, q.received_ns),
+                "jitu_quote",
+                segment=segment,
+                security_id=security,
+                exchange_epoch=trade_time,
+                ltp=q.ltp,
+                bid=q.bid,
+                ask=q.ask,
+                bid_qty=q.bid_qty,
+                ask_qty=q.ask_qty,
+                usable=usable,
+            ),
+            self,
+        )
+
+    def jitu_bar(
+        self,
+        root: int,
+        now: datetime,
+        start: int,
+        first: int,
+        last: int,
+        opening: Decimal,
+        low: Decimal,
+        close: Decimal,
+        continuous: bool,
+        entry: bool,
+        accepted: bool,
+    ) -> None:
+        capture(
+            lambda: self._offer(
+                Stamp(now, perf_counter_ns()),
+                "jitu_bar",
+                root=root,
+                start=start,
+                first=first,
+                last=last,
+                opening=opening,
+                low=low,
+                close=close,
+                continuous=continuous,
+                entry=entry,
+                accepted=accepted,
+            ),
+            self,
+        )
+
     def ticker(
         self,
         security: str,

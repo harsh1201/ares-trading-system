@@ -62,7 +62,7 @@ def engine(tmp_path, monkeypatch):
         ("Active it 130", "activate"),
         ("Inactive this", "cancel"),
         ("325→350 book partially", "partial"),
-        ("Risky free kar lena", "stop"),
+        ("Risky free kar lena", "breakeven"),
         ("519🔥, 100+points", "information"),
         ("VIP join BUY NIFTY CE", "information"),
         ("Done for Day", "information"),
@@ -761,6 +761,10 @@ def test_jitu_exchange_skew(engine, skew, accepted, entry):
     assert before["state"] == ("WAIT" if entry else "OPEN")
     assert before["stop"] == "112"
     tick(60, 121 if entry else 136)
+    if skew:
+        pending = engine.ledger.one("SELECT state,stop FROM simulations")
+        assert pending["state"] == before["state"] and pending["stop"] == before["stop"]
+        tick(60 + skew, 121 if entry else 136)
     row = engine.ledger.one("select state,stop,buy from simulations")
     if entry:
         assert row["state"] == ("OPEN" if accepted else "WAIT")
@@ -792,3 +796,140 @@ def test_jitu_rejects_stale_and_out_of_order_ticks(engine):
     assert research.minutes[1].close == 124
     sample(59, 0)
     assert not research.minutes[1].continuous
+
+
+@pytest.mark.parametrize(
+    "path", ["crossed", "breakeven", "stale", "thin", "tighter", "wrong_thread"]
+)
+def test_dec29_explicit_risk_free(engine, path):
+    plan = PLAN.replace(" Target: 135", "")
+    engine.ingest(msg(3448, plan))
+    engine.research.tick("NSE_FNO", "777", book(), NOW, False)
+    engine.ingest(msg(3449, "144 -> 150", 3448))
+    if path == "tighter":
+        engine.ingest(msg(34491, "SL TO 121", 3448))
+    price = 118 if path in {"crossed", "thin", "stale"} else 127
+    q = book(price, price + 1, 10 if path == "thin" else 65)
+    if path == "stale":
+        q = replace(q, received_ns=perf_counter_ns() - 60_000_000_000)
+    engine.research.tick("NSE_FNO", "777", q, NOW, False)
+    update = msg(
+        3450,
+        "152\U0001f525, make it risk free",
+        3555 if path == "wrong_thread" else 3449,
+    )
+    engine.ingest(update)
+    assert engine.ingest(update) == "duplicate revision"
+    row = engine.ledger.one("select * from simulations")
+    if path == "wrong_thread":
+        assert row["stop"] == "112"
+    elif path == "crossed":
+        assert row["state"] == "CLOSED" and row["sell"] == "118"
+    elif path == "thin":
+        assert row["state"] == "EXIT" and row["sell"] is None
+        engine.research.tick("NSE_FNO", "777", book(116, 117), NOW, False)
+        assert engine.ledger.one("select sell from simulations")["sell"] == "116"
+    else:
+        assert row["state"] == "OPEN" and row["stop"] == (
+            "121" if path == "tighter" else "120"
+        )
+        assert row["reason"] == "Trail by 8"
+    assert not engine.ledger.all("select * from orders")
+
+
+@pytest.mark.parametrize(
+    "opening,first,accepted",
+    [("148.80", 0, False), ("140.05", 2, False), ("140.05", 0, True)],
+)
+def test_dec29_candle_evidence(engine, tmp_path, opening, first, accepted):
+    from test_market_recorder import finish, saved
+
+    from ares.market_recorder import MarketRecorder
+
+    december_chain(engine)
+    ce = Contract("63787", date(2026, 12, 29), D(25100), "CE", 65, D(".05"))
+    engine.research.nifty = Instruments(
+        [ce, replace(ce, security_id="63788", option="PE")]
+    )
+    rec = MarketRecorder(tmp_path / "capture")
+    engine.research.recorder = rec
+    start = NOW.replace(hour=14, minute=6)
+    sent = start.replace(minute=3, second=22)
+    plan = "25100 call me 14:04 ki candle close hone ke baad green candle banne par call side entry with 8 points sl"
+    assert "awaiting confirmation" in engine.research.ingest(
+        msg(3448, plan, sent_at=sent), False, sent
+    )
+
+    def feed(sec, price):
+        trade = start + timedelta(seconds=sec)
+        engine.research.tick(
+            "NSE_FNO",
+            "63787",
+            replace(book(144, "144.15"), ltp=D(price)),
+            trade - timedelta(seconds=2),
+            False,
+            int(trade.timestamp()),
+        )
+
+    try:
+        for sec, price in [
+            (first, opening),
+            (20, "142.95"),
+            (40, "143.40"),
+            (59, "143.95"),
+            (60, "144"),
+        ]:
+            feed(sec, price)
+        assert engine.ledger.one("select state from simulations")["state"] == "WAIT"
+        feed(62, "144")
+    finally:
+        finish(rec)
+    data = saved(tmp_path / "capture")
+    bars = [x for x in data if x["kind"] == "jitu_bar"]
+    quotes = [x for x in data if x["kind"] == "jitu_quote"]
+    assert (
+        len(bars) == 1 and bars[0]["root"] == 3448 and bars[0]["accepted"] == accepted
+    )
+    assert (
+        len(quotes) == 6
+        and quotes[0]["exchange_epoch"] == int(start.timestamp()) + first
+    )
+    assert quotes[-1]["ask"] == "144.15" and quotes[-1]["bid_qty"] == 500
+    row = engine.ledger.one("select * from simulations")
+    assert row["state"] == ("OPEN" if accepted else "WAIT")
+
+
+def test_dec29_stop_report_after_exit(engine):
+    ce = Contract("63792", date(2026, 12, 29), D(25150), "CE", 65, D(".05"))
+    engine.research.nifty = Instruments(
+        [ce, replace(ce, security_id="63793", option="PE")]
+    )
+    sent = NOW.replace(hour=11, minute=53, second=9)
+    text = "25150 call me 11:54 ki candle close ke baad green candle banne par call side entry with 8 points sl"
+    engine.research.ingest(msg(3442, text, sent_at=sent), False, sent)
+    for sec, px in [
+        (0, "131.65"),
+        (20, "130.40"),
+        (40, "133"),
+        (59, "134"),
+        (60, "133.40"),
+    ]:
+        trade = sent.replace(minute=57, second=0) + timedelta(seconds=sec)
+        engine.research.tick(
+            "NSE_FNO",
+            "63792",
+            replace(book("133.40", "133.45"), ltp=D(px)),
+            trade,
+            False,
+        )
+    at = sent.replace(hour=12, minute=1, second=49)
+    engine.research.tick("NSE_FNO", "63792", book("124.95", "125"), at, False)
+    at += timedelta(seconds=20)
+    engine.research.ingest(msg(3446, "Sl in this", 3442, sent_at=at), False, at)
+    row = engine.ledger.one("select * from simulations")
+    assert (row["state"], row["buy"], row["stop"], row["sell"]) == (
+        "CLOSED",
+        "133.45",
+        "125.45",
+        "124.95",
+    )

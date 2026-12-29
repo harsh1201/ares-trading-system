@@ -15,6 +15,7 @@ from time import perf_counter_ns, time
 from ares.broker import TERMINAL, BrokerError, LiveBroker, Shadow
 from ares.config import Settings
 from ares.instruments import Instruments
+from ares.jitu_live import JituLive
 from ares.ledger import (
     ACTIVE,
     MAX_ORDER_UNITS,
@@ -110,6 +111,9 @@ class Engine:
         self.master_path = master_path
         self.master_stamp = master_stamp
         self.market_recorder = market_recorder
+        self.jitu = JituLive(self)
+        self.research.live = self.jitu
+        self.research.recorder = market_recorder
         self.talos = (
             TalosExecution(self)
             if normal_native and native and not legacy_native_fixture
@@ -774,6 +778,7 @@ class Engine:
         self.market_version += 1
         if not connected:
             self.quotes.clear()
+            self.research.books.clear()
             self.ledger.replace_market_marks({})
         self.ledger.status(
             "quotes",
@@ -849,7 +854,7 @@ class Engine:
         if self.talos:
             with db.db:
                 for row in db.all(
-                    "SELECT id,option_t1,option_t2 FROM trades WHERE parity=1 AND security=? AND state='OPEN' AND close_all=0",
+                    "SELECT id,option_t1,option_t2 FROM trades WHERE parity=1 AND option_t2 IS NOT NULL AND security=? AND state='OPEN' AND close_all=0",
                     (security,),
                 ):
                     level = (

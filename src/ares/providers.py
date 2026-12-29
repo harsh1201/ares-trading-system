@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from ares import models
 from ares.config import ROOT, Settings
 from ares.instruments import Instruments
 from ares.ledger import MAX_ORDER_UNITS, Ledger
@@ -20,10 +22,13 @@ from ares.models import (
     Message,
     Quote,
 )
+from ares.models import JITU as JITU
 from ares.talos import order_lots
 from ares.trading_calendar import eligible_expiry, trading_open
 
-JITU = -1003833055686
+if TYPE_CHECKING:
+    from ares.jitu_live import JituLive
+    from ares.market_recorder import MarketRecorder
 
 
 @dataclass(frozen=True)
@@ -51,7 +56,9 @@ def registry(cfg: Settings) -> dict[int, Provider]:
             and type(row["lots"]) is int
             and 1 <= row["lots"] <= 100
         ):
-            result[JITU] = Provider(row["title"], "jitu", True, row["lots"])
+            result[JITU] = Provider(
+                row["title"], "jitu", not models.JITU_LIVE_AUTHORIZED, row["lots"]
+            )
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return result
@@ -70,6 +77,13 @@ def classify(text: str) -> str:
         return (
             "conditional" if re.search("REJECTION|CANDLE|WAIT|ABOVE", text) else "entry"
         )
+    if text == "SL IN THIS":
+        return "stop_report"
+    if re.fullmatch(
+        r"(?:\d+(?:\.\d+)?[^\w]*)?(?:(?:MAKE IT )?RISK[ -]?FREE|(?:MOVE )?SL (?:TO )?BREAK[ -]?EVEN|RISKY? FREE KAR LENA)[.!]*",
+        text,
+    ):
+        return "breakeven"
     if re.search(r"\d+ (CALL|PUT)\b|CANDLE", text):
         return "conditional"
     if re.match(r"ACTIV(E|ATE)\b", text):
@@ -106,10 +120,15 @@ class Minute:
     close: Decimal
     continuous: bool = True
 
+    def model_c(self, entry: Decimal, risk: Decimal) -> Decimal | None:
+        if risk > 0 and self.close >= entry + 2 * risk:
+            return self.close - 2 * risk
+        return None
+
     def confirmed(self, level: Decimal | None, *, entry: bool) -> bool:
         return (
             self.continuous
-            and self.first - self.start <= 5
+            and self.first - self.start <= (0 if entry else 5)
             and self.last - self.start >= 55
             and (not entry or self.close > self.opening)
             and (level is None or level < self.close)
@@ -155,6 +174,9 @@ class Research:
         self.db, self.cfg, self.nifty = db, cfg, nifty
         self.sensex: Instruments | None = None
         self.minutes: dict[int, Minute] = {}
+        self.pending_closes: dict[int, Minute] = {}
+        self.live: JituLive | None = None
+        self.recorder: MarketRecorder | None = None
         self.delivery_pending = False
         self.cutoff = (cfg.live or cfg.shadow).square_off or time(15, 10)
         self.books = Quotes(cfg.quote_age, 128)
@@ -197,11 +219,12 @@ class Research:
             waiting = {
                 r["root"]
                 for r in self.db.all(
-                    "SELECT root FROM simulations WHERE state='WAIT' OR (state='OPEN' AND target IS NULL)"
+                    "SELECT root FROM simulations WHERE state IN ('WAIT','ROUTED') OR (state='OPEN' AND target IS NULL)"
                 )
             }
             for root in self.minutes.keys() - waiting:
                 self.minutes.pop(root)
+                self.pending_closes.pop(root, None)
         self.pending = bool(
             self.db.one(
                 "SELECT 1 FROM simulations WHERE state IN ('WAIT','ARMED') LIMIT 1"
@@ -210,7 +233,7 @@ class Research:
         self.wanted = {
             (r["segment"], r["security"])
             for r in self.db.all(
-                """SELECT segment,security FROM simulations WHERE state IN ('ARMED','OPEN','EXIT')
+                """SELECT segment,security FROM simulations WHERE state IN ('ARMED','OPEN','EXIT','ROUTED')
                 OR (state='WAIT' AND reason IN ('green','alternative','above'))"""
             )
         }
@@ -274,6 +297,15 @@ class Research:
                 if previous and previous["raw"] == msg.text:
                     reason = "identical edit; audit only"
                 elif msg.operation == "edit":
+                    if (
+                        self.live
+                        and root == mid
+                        and db.one(
+                            "SELECT 1 FROM simulations WHERE source=? AND root=? AND state='ROUTED'",
+                            (JITU, root),
+                        )
+                    ):
+                        self.live.manage(root, "cancel", text)
                     db.write(
                         "UPDATE simulations SET state='BLOCKED',reason='edited plan' WHERE source=? AND root=? AND state IN ('WAIT','ARMED')",
                         (JITU, mid),
@@ -337,15 +369,35 @@ class Research:
             bar.last = stamp
             bar.close = ltp
             bar.low = min(bar.low, ltp)
-            return None
-        self.minutes[root] = Minute(start, stamp, stamp, ltp, ltp, ltp)
-        if (
-            bar
-            and bar.start + 60 == start
-            and now.timestamp() - start <= self.cfg.max_age
-            and bar.confirmed(level, entry=entry)
-        ):
-            return bar
+        else:
+            self.pending_closes.pop(root, None)
+            self.minutes[root] = Minute(start, stamp, stamp, ltp, ltp, ltp)
+            if bar and bar.start + 60 == start:
+                self.pending_closes[root] = bar
+        # Accept skewed samples but wait for both clocks to cross the boundary.
+        if now.timestamp() >= start:
+            closed = self.pending_closes.pop(root, None)
+            if closed:
+                accepted = (
+                    now.timestamp() - start <= self.cfg.max_age
+                    and closed.confirmed(level, entry=entry)
+                )
+                if self.recorder:
+                    self.recorder.jitu_bar(
+                        root,
+                        now,
+                        closed.start,
+                        closed.first,
+                        closed.last,
+                        closed.opening,
+                        closed.low,
+                        closed.close,
+                        closed.continuous,
+                        entry,
+                        accepted,
+                    )
+                if accepted:
+                    return closed
         return None
 
     def allocation(self, entry: str, stop: str, lot: int) -> int:
@@ -387,6 +439,8 @@ class Research:
                     key,
                 )
                 return "cancelled"
+            if row["state"] == "ROUTED" and self.live:
+                return self.live.manage(root, kind, text)
             return "not a pending entry"
         if (
             row
@@ -401,7 +455,32 @@ class Research:
                 key,
             )
             return "pending instructions changed"
+        if row and row["state"] == "ROUTED" and self.live:
+            return (
+                self.live.manage(root, kind, text)
+                if kind != "cancel"
+                else "ambiguous cancellation"
+            )
         if row and row["state"] == "OPEN":
+            if kind == "breakeven":
+                floor = max(Decimal(row["stop"]), Decimal(row["buy"]))
+                db.write(
+                    "UPDATE simulations SET stop=? WHERE source=? AND root=?",
+                    (str(floor), *key),
+                )
+                book = self.books.get(row["segment"] + ":" + row["security"])
+                if book and book.bid <= floor:
+                    db.write(
+                        "UPDATE simulations SET state='EXIT',reason='breakeven crossed' WHERE source=? AND root=?",
+                        key,
+                    )
+                    if book.bid_qty >= row["units"]:
+                        db.write(
+                            "UPDATE simulations SET state='CLOSED',sell=?,closed=? WHERE source=? AND root=?",
+                            (str(book.bid), now.astimezone(UTC).isoformat(), *key),
+                        )
+                    return "breakeven crossed"
+                return "breakeven applied"
             if kind == "partial" and row["units"] == row["lot"]:
                 return "one lot; no partial booking"
             if kind == "exit":
@@ -598,6 +677,10 @@ class Research:
         key = segment + ":" + security
         now = now.astimezone(UTC)
         self.books.put(key, q)
+        if self.recorder:
+            self.recorder.jitu_quote(
+                segment, security, now, q, trade_time, self.books.get(key) is q
+            )
         if not self.books.get(key):
             return
         local = now.astimezone(IST)
@@ -606,10 +689,13 @@ class Research:
         ask, bid = q.ask_qty, q.bid_qty
         with db.db:
             for r in db.all(
-                "SELECT * FROM simulations WHERE segment=? AND security=? AND (state IN ('ARMED','OPEN','EXIT') OR (state='WAIT' AND reason IN ('green','alternative','above'))) ORDER BY root",
+                "SELECT * FROM simulations WHERE segment=? AND security=? AND (state IN ('ARMED','OPEN','EXIT','ROUTED') OR (state='WAIT' AND reason IN ('green','alternative','above'))) ORDER BY root",
                 (segment, security),
             ):
                 root = r["root"]
+                if r["state"] == "ROUTED" and self.live:
+                    self.live.on_quote(r, q, now, stamp)
+                    continue
                 if r["stamp"][:10] != local.date().isoformat():
                     db.write(
                         "UPDATE simulations SET state='UNRESOLVED',reason='session ended without exit evidence' WHERE root=?",
@@ -706,6 +792,9 @@ class Research:
                             None,
                             entry=False,
                         )
+                    if segment == "NSE_FNO" and self.live and self.live.enabled():
+                        self.live.admit(r, q, stop, now)
+                        continue
                     ask -= units
                     db.write(
                         "UPDATE simulations SET state='OPEN',units=?,buy=?,opened=?,stop=?,reason=? WHERE root=?",
@@ -728,7 +817,6 @@ class Research:
                         and q.ltp > 0
                     ):
                         risk = Decimal(r["reason"].removeprefix("Trail by "))
-                        activation = Decimal(r["buy"]) + 2 * risk
                         bar = self.completed(
                             root,
                             datetime.fromisoformat(r["opened"]).replace(
@@ -740,8 +828,10 @@ class Research:
                             None,
                             entry=False,
                         )
-                        if bar and bar.close >= activation:
-                            candidate = bar.close - 2 * risk
+                        candidate = (
+                            bar.model_c(Decimal(r["buy"]), risk) if bar else None
+                        )
+                        if candidate is not None:
                             if candidate > stop and not candidate % Decimal(r["tick"]):
                                 stop = candidate
                                 db.write(

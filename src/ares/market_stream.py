@@ -275,6 +275,7 @@ async def stream_session(socket: MarketSocket, engine: Engine) -> None:
                             lifecycle("research_quote_error", error=type(exc).__name__)
 
     engine.research.minutes.clear()
+    engine.research.pending_closes.clear()
     engine.market_state(True)
     engine.subscriptions_changed.set()
     if recorder is not None:

@@ -667,7 +667,7 @@ def realized_fills(
 ) -> list[dict[str, Any]]:
     return read(
         db,
-        """SELECT f.observed_at,f.quantity*(CAST(f.price AS REAL)-t.avg_buy) AS gross
+        """SELECT t.source,f.observed_at,f.quantity*(CAST(f.price AS REAL)-t.avg_buy) AS gross
            FROM fills f JOIN orders o ON o.id=f.order_id JOIN ownership t ON t.id=o.trade
            WHERE t.mode=? AND o.side='SELL' AND f.observed_at>=? AND f.observed_at<?
            ORDER BY f.observed_at,f.rowid""",
@@ -941,7 +941,7 @@ def trade_rows(
         result.append(
             [
                 (f"#{row['signal']}" if row["signal"] else str(row["message"]), "num"),
-                ("Spanquant", ""),
+                ("Trade With Jitu" if row["source"] == JITU else "Spanquant", ""),
                 (instrument, ""),
                 (expiry, ""),
                 (quantity, "num"),
@@ -1731,13 +1731,14 @@ def analytics(
         st.caption(
             "Unique posts by publication date, including commentary. Candidates exclude replies. SHADOW trades count entries and gross P&L counts exits in this range."
         )
-        if selected_mode == "LIVE":
-            st.info(
-                "Trade With Jitu is SHADOW only. Select SHADOW for simulated trade history."
-            )
-            return
     span = selected_provider != "Trade With Jitu"
-    fills = realized_fills(db, selected_mode, window) if span else []
+
+    def include(source: int) -> bool:
+        return selected_provider == "All Providers" or (source == JITU) == (not span)
+
+    fills = [
+        f for f in realized_fills(db, selected_mode, window) if include(f["source"])
+    ]
     fills.extend(paper)
     fills.sort(key=lambda row: row["observed_at"])
     totals: dict[str, float] = {}
@@ -1751,12 +1752,12 @@ def analytics(
              SELECT o.trade,max(f.observed_at) AS at
              FROM orders o JOIN fills f ON f.order_id=o.id WHERE o.side='SELL' GROUP BY o.trade
            )
-           SELECT round((t.avg_sell-t.avg_buy)*t.sold,2) AS gross
+           SELECT t.source,round((t.avg_sell-t.avg_buy)*t.sold,2) AS gross
            FROM ownership t JOIN last_exits x ON x.trade=t.id
            WHERE t.mode=? AND t.state='CLOSED' AND x.at>=? AND x.at<?""",
         (selected_mode, *window),
     )
-    closed = (closed if span else []) + paper
+    closed = [c for c in closed if include(c["source"])] + paper
     wins = [r["gross"] for r in closed if r["gross"] > 0]
     losses = [r["gross"] for r in closed if r["gross"] < 0]
     series = realized_equity(fills)
@@ -1809,7 +1810,11 @@ def analytics(
     trades = trade_rows(
         db, status, marks, index, closed_window=window, mode=selected_mode
     )
-    trades = (trades if span else []) + paper_table(paper)
+    trades = [
+        t
+        for t in trades
+        if selected_provider == "All Providers" or t[1][0] == selected_provider
+    ] + paper_table(paper)
     table(
         (
             "Provider",
