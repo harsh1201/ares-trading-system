@@ -1,5 +1,6 @@
 """Read-only Streamlit terminal over the ARES ledger."""
 
+import json
 import os
 import sqlite3
 from contextlib import closing
@@ -20,7 +21,7 @@ from ares.ledger import (
     enqueue_command,
     lot_override,
 )
-from ares.models import IST
+from ares.models import IST, Contract
 from ares.providers import JITU
 from ares.statistics import distribution
 from ares.talos import round_tick
@@ -682,12 +683,11 @@ def realized_fills(
     )
 
 
-def overview(
+def daily_summary(
     db: sqlite3.Connection,
     mode: str,
     window: tuple[str, str],
     positions: list[list[tuple[str, str]]],
-    closed_trades: list[list[tuple[str, str]]],
 ) -> None:
     session = session_metrics(db, mode, window)
     if mode == "SHADOW":
@@ -695,7 +695,6 @@ def overview(
         session["closed"] += len(paper)
         session["wins"] += sum(r["gross"] > 0 for r in paper)
         session["gross"] = (session["gross"] or 0) + sum(r["gross"] for r in paper)
-        closed_trades += paper_table(paper)
     pnl = session["gross"] or 0
     fees = sum(f["charges"] for f in realized_fills(db, mode, window))
     if mode == "SHADOW":
@@ -705,16 +704,26 @@ def overview(
     win_rate = f"{session['wins'] / closed:.1%}" if closed else "—"
     with st.container(key="pnl_surface"):
         st.html(
-            f"""<section class="ares-session"><div class="ares-pnl" title="Realized gross profit and loss"><span>Daily P&amp;L</span>
-            <strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong><small>{mode} &middot; Realized gross &middot; {datetime.now(IST):%d %b %Y}</small></div>
+            f"""<section class="ares-session"><div class="ares-pnl" title="Realized gross profit and loss"><span>{mode} &nbsp; / &nbsp; Daily P&amp;L</span>
+            <strong class="{pnl_class(pnl)}">{money(pnl, signed=True)}</strong><small>Realized gross &middot; {datetime.now(IST):%d %b %Y}</small></div>
             <section class="ares-summary" aria-label="Session overview">
-            <div><span>Est. net P&amp;L</span><strong>{money(pnl - fees, signed=True)}</strong></div><div><span>Open trades</span><strong>{open_count}</strong></div>
-            <div><span>Closed trades</span><strong>{closed}</strong></div>
+            <div><span>Estimated net</span><strong class="{pnl_class(pnl - fees)}">{money(pnl - fees, signed=True)}</strong></div><div><span>Open · {mode}</span><strong>{open_count}</strong></div>
+            <div><span>Closed trades · {mode}</span><strong>{closed}</strong></div>
             <div><span>Win rate</span><strong>{win_rate}</strong></div>
             </section></section>"""
         )
+
+
+def overview(
+    positions: list[list[tuple[str, str]]], closed_trades: list[list[tuple[str, str]]]
+) -> None:
     with st.container(key="positions_surface"):
-        st.subheader("Open positions")
+        if positions:
+            st.subheader("Open positions")
+        else:
+            st.html(
+                '<section class="flat-line"><b>Open positions</b><span>None</span></section>'
+            )
         if any(row[8] == UNCONFIRMED_STOP for row in positions):
             st.error("Full stop-loss coverage unconfirmed.")
         table(
@@ -730,11 +739,12 @@ def overview(
                 "Mode",
             ),
             [[row[i] for i in (1, 2, 5, 6, 7, 8, 9, 11, 16)] for row in positions],
-            "No open positions",
-            show_headers=True,
+            "",
         )
     with st.container(key="closed_surface"):
-        st.subheader("Today's trades")
+        st.html(
+            '<section class="history-title"><b>Today’s trades</b><span>LIVE &amp; SHADOW</span></section>'
+        )
         table(
             (
                 "Provider",
@@ -831,6 +841,52 @@ def fresh_marks(
     )
 
 
+def contract_name(row: dict[str, Any], contract: Contract | None) -> str:
+    """Never use a recycled security ID from another expiry."""
+    if contract and contract.expiry.isoformat() == row["expiry"]:
+        return f"NIFTY {contract.strike.normalize():f} {contract.option}"
+    try:
+        event = json.loads(row["entry_event"] or "{}")
+        if (
+            isinstance(event, dict)
+            and event.get("kind") == "entry"
+            and event.get("option") in ("CE", "PE")
+            and str(event.get("strike", "")).isdecimal()
+            and event.get("expiry") in (None, row["expiry"])
+        ):
+            return f"NIFTY {event['strike']} {event['option']}"
+    except ValueError:
+        pass
+    return f"NIFTY · {row['security']}"
+
+
+def stop_label(row: dict[str, Any]) -> str:
+    """Use filled trigger evidence, never a pending amendment or release date."""
+    trigger = row["filled_stop"]
+    if not trigger:
+        return "Runner exit" if row["t1_handled"] else "SL"
+    level = Decimal(trigger)
+    if row["option_sl"] and level == Decimal(row["option_sl"]):
+        return "Initial SL"
+    if row["t1_handled"] and row["avg_buy"] and row["option_t1"]:
+        tick = Decimal(row["tick"])
+        entry = Decimal(str(row["avg_buy"]))
+        fixed = round_tick((entry + Decimal(row["option_t1"])) / 2, tick)
+        if level == fixed:
+            return "Fixed profit lock"
+        if level == round_tick(entry, tick):
+            return "Breakeven SL"
+        if (
+            row["runner_peak"]
+            and level > fixed
+            and level == Decimal(row["trail_floor"] or 0)
+            and level <= round_tick((entry + Decimal(row["runner_peak"])) / 2, tick)
+        ):
+            return "Runner trailing SL"
+        return "Runner SL"
+    return "Adjusted SL"
+
+
 def trade_rows(
     db: sqlite3.Connection,
     status: dict[str, str],
@@ -854,6 +910,8 @@ def trade_rows(
             "normal_order",
             "t1_handled",
             "stop_target",
+            "trail_floor",
+            "runner_peak",
         )
     )
     order_columns = {row[1] for row in db.execute("PRAGMA table_info(orders)")}
@@ -873,6 +931,11 @@ def trade_rows(
         if "pending_quantity" in order_columns
         else "NULL"
     )
+    filled_stop = (
+        """(SELECT p.trigger_price FROM orders p JOIN fills sf ON sf.order_id=p.id WHERE p.trade=t.id AND p.side='SELL' ORDER BY sf.observed_at DESC,sf.rowid DESC LIMIT 1)"""
+        if "trigger_price" in order_columns
+        else "NULL"
+    )
     fill_time = "f.observed_at"
     if db.execute(
         "SELECT 1 FROM sqlite_schema WHERE name='fill_exchange_times'"
@@ -887,9 +950,10 @@ def trade_rows(
     )
     rows = read(
         db,
-        f"""SELECT t.id,t.signal,t.source,t.message,t.security,t.expiry,t.requested,t.bought,t.sold,t.lot,
+        f"""SELECT t.id,t.signal,t.source,t.message,t.security,t.expiry,t.tick,t.requested,t.bought,t.sold,t.lot,
                   t.remaining,t.avg_buy,t.avg_sell,t.mode,t.state,
-                  {levels}, {runner_working} AS runner_working,
+                  (SELECT m.event FROM messages m WHERE m.trade=t.id AND m.source=t.source AND m.message=t.message AND m.operation='new' ORDER BY m.id LIMIT 1) AS entry_event,
+                  {filled_stop} AS filled_stop,{levels}, {runner_working} AS runner_working,
                   {confirmed_talos_stop} AS confirmed_talos_stop,
                   MIN({fill_time}) FILTER (WHERE o.side='BUY') AS first_entry,
                   MAX({fill_time}) FILTER (WHERE o.side='SELL') AS last_exit
@@ -909,11 +973,7 @@ def trade_rows(
     )
     for row in rows:
         contract = index.by_id.get(row["security"]) if index else None
-        instrument = (
-            f"NIFTY {contract.strike.normalize():f} {contract.option}"
-            if contract
-            else f"NIFTY · {row['security']}"
-        )
+        instrument = contract_name(row, contract)
         expiry = date.fromisoformat(row["expiry"]).strftime("%d %b %Y")
         mark = marks.get(row["security"]) if row["remaining"] else None
         avg_buy, avg_sell = row["avg_buy"], row["avg_sell"]
@@ -969,15 +1029,8 @@ def trade_rows(
                     {
                         "option T1": "T1",
                         "option T2": "T2",
-                        "option SL": (
-                            "Runner trailing SL"
-                            if row["t1_handled"]
-                            else "Initial SL"
-                            if not row["stop_target"]
-                            or row["stop_target"] == row["option_sl"]
-                            else "Adjusted SL"
-                        ),
-                        "runner profit lock": "Runner trailing SL",
+                        "option SL": stop_label(row),
+                        "runner profit lock": stop_label(row),
                         "telegram": "Provider closure",
                     }.get(
                         row["exit_trigger"],
@@ -1198,7 +1251,6 @@ def trade_actions(
     activates_live: bool,
     paused: bool,
     entry_state: tuple[str, str],
-    size: str,
     secret: str,
 ) -> None:
     local_disabled = not online or not routine_controls_local()
@@ -1213,7 +1265,7 @@ def trade_actions(
         with st.container(width="content"):
             name, reason = entry_state
             st.html(
-                f'<div class="ares-admission"><span>{escape(size)}</span>'
+                f'<div class="ares-admission">'
                 f'<b title="{escape(reason)}">Entries {escape(name.lower())}</b></div>'
             )
         with st.container(width="content"):
@@ -1415,93 +1467,99 @@ def display_commands(
     table(("Requested (IST)", "Action", "State", "Evidence"), rows, "")
 
 
-def history_chart(
-    rows: list[dict[str, Any]], key: str, mark: str, *, by_fill: bool = False
-) -> None:
-    x_field = "at" if by_fill else "day"
-    mark_style: dict[str, Any] = {"type": mark, "color": "#92acf0"}
-    if by_fill:
-        mark_style["interpolate"] = "step-after"
-    st.vega_lite_chart(
-        spec={
-            "data": {"values": rows},
-            "height": 180,
-            "background": "transparent",
-            "mark": mark_style,
-            "encoding": {
-                **(
-                    {
-                        "color": {
-                            "condition": {
-                                "test": "datum.Daily < 0",
-                                "value": "#e98b91",
-                            },
-                            "value": "#58c59b",
-                        }
-                    }
-                    if key == "Daily"
-                    else {}
-                ),
-                "x": {
-                    "field": x_field,
-                    "type": "temporal",
-                    "title": None,
-                    "axis": {
-                        "format": "%d %b %H:%M" if by_fill else "%d %b",
-                        "grid": False,
-                        "tickCount": 5,
-                    },
-                },
-                "y": {
-                    "field": key,
-                    "type": "quantitative",
-                    "title": None,
-                    "axis": {"format": ",.0f"},
-                },
-                "tooltip": [
-                    {
-                        "field": x_field,
-                        "type": "temporal",
-                        "title": "IST session",
-                        "format": "%d %b %Y %H:%M" if by_fill else "%d %b %Y",
-                    },
-                    {"field": key, "type": "quantitative", "format": ",.2f"},
-                ],
-            },
-            "config": {
-                "axis": {
-                    "labelColor": "#a1a8b1",
-                    "gridColor": "#22252b",
-                    "tickColor": "transparent",
-                    "domain": False,
-                },
-                "view": {"stroke": "transparent"},
-            },
-        },
-        width="stretch",
-        theme=None,
-    )
-
-
-def realized_equity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    series: list[dict[str, Any]] = []
-    total = peak = 0.0
+def session_equity(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float]:
+    """Session closes for the chart, gross drawdown at every realized fill."""
+    daily: dict[str, dict[str, Any]] = {}
+    total = fees = peak = drawdown = 0.0
     for row in rows:
-        observed = timestamp(row["observed_at"])
-        if observed is None:
-            continue
-        local = observed.astimezone(IST).replace(tzinfo=None)
-        if not series:
-            opening = datetime.combine(local.date(), time(9, 15))
-            series.append(
-                {"at": min(opening, local).isoformat(), "Cumulative": 0, "Drawdown": 0}
-            )
+        day = clock(row["observed_at"], "%Y-%m-%d")
         total += row["gross"]
-        peak = max(total, peak)
-        series.append(
-            {"at": local.isoformat(), "Cumulative": total, "Drawdown": total - peak}
-        )
-    return series
+        fees += row["charges"]
+        peak = max(peak, total)
+        drawdown = min(drawdown, total - peak)
+        point = daily.setdefault(day, {"day": day, "Daily": 0.0})
+        point["Daily"] += row["gross"]
+        point.update(Gross=total, Net=total - fees)
+    return list(daily.values()), drawdown
+
+
+def history_chart(rows: list[dict[str, Any]], *, equity: bool) -> None:
+    spec: dict[str, Any] = {
+        "height": 174,
+        "background": "transparent",
+        "data": {"values": rows},
+        "config": {
+            "axis": {
+                "labelColor": "#b1bac7",
+                "gridColor": "#22262d",
+                "domain": False,
+                "ticks": False,
+                "labelPadding": 8,
+            },
+            "view": {"stroke": None},
+        },
+        "mark": {"type": "line", "point": True, "strokeWidth": 2}
+        if equity
+        else {
+            "type": "bar",
+            "width": min(38, 320 // len(rows)) if len(rows) < 12 else {"band": 0.58},
+        },
+        "encoding": {
+            "x": {
+                "field": "day",
+                "type": "ordinal",
+                "sort": "ascending",
+                "title": None,
+                "axis": {
+                    "labelExpr": "timeFormat(timeParse(datum.label, '%Y-%m-%d'), '%d %b')",
+                    "labelAngle": 0,
+                    "labelOverlap": True,
+                    "grid": False,
+                },
+            },
+            "y": {
+                "field": "value" if equity else "Daily",
+                "type": "quantitative",
+                "title": None,
+                "axis": {"format": ",.0f"},
+            },
+            "color": {
+                "field": "curve",
+                "type": "nominal",
+                "scale": {
+                    "domain": ["Gross", "Estimated net"],
+                    "range": ["#8795aa", "#89c5fa"],
+                },
+                "legend": {"orient": "top", "title": None, "labelColor": "#c9d1dd"},
+            }
+            if equity
+            else {
+                "condition": {"test": "datum.Daily < 0", "value": "#df858a"},
+                "value": "#66bb9b",
+            },
+            "tooltip": [
+                {"field": "day", "type": "nominal", "title": "Session (IST)"},
+                *(
+                    {
+                        "field": k,
+                        "type": "quantitative",
+                        "format": ",.2f",
+                        "title": "Estimated net" if k == "Net" else k,
+                    }
+                    for k in (["Gross", "Net"] if equity else ["Daily"])
+                ),
+            ],
+        },
+    }
+    if equity:
+        spec["transform"] = [
+            {"fold": ["Gross", "Net"], "as": ["series", "value"]},
+            {
+                "calculate": "datum.series === 'Net' ? 'Estimated net' : 'Gross'",
+                "as": "curve",
+            },
+        ]
+    st.vega_lite_chart(spec=spec, width="stretch", theme=None)
 
 
 def research_metrics(
@@ -1623,71 +1681,75 @@ def provider_controls(
             else default
         )
         prefix = f"{path.stem}_{provider}_{style}_{state}_{current}"
-        identity, permission, sizing, amount_col, apply_col, performance = st.columns(
-            [1.45, 1, 1.45, 1.25, 0.72, 1.2], vertical_alignment="center"
-        )
-        mode = (
-            ("LIVE authorized" if authorized else "SHADOW") if span else "SHADOW only"
-        )
-        with identity:
-            st.html(f'<div class="provider-name">{label}<small>{mode}</small></div>')
-        with permission:
-            enabled = st.checkbox(
-                "Entries",
-                value=state == "on",
-                key=prefix + "enabled",
-                disabled=disabled,
+        with st.container(key=f"provider_{provider}"):
+            identity, permission, editor, performance = st.columns(
+                [1.45, 1.1, 1.25, 1.25], vertical_alignment="center"
             )
-        with sizing:
-            choice = st.selectbox(
-                label + " sizing",
-                ["Fixed lots", "Dedicated funds"],
-                index=int(style == "capital"),
-                key=prefix + "s",
-                disabled=disabled,
-                label_visibility="collapsed",
+            mode = (
+                ("LIVE authorized" if authorized else "SHADOW")
+                if span
+                else "SHADOW only"
             )
-        capital = choice == "Dedicated funds"
-        new = "capital" if capital else "fixed"
-        with amount_col:
-            amount = st.number_input(
-                label + (" allocated ₹" if capital else " lots"),
-                1,
-                999999999 if capital else 100,
-                int(status.get(provider + "_capital", "1")) if capital else default,
-                key=prefix + new,
-                disabled=disabled,
-                label_visibility="collapsed",
-                step=1,
-                format="%d",
-            )
-            if capital:
-                st.caption(
-                    f"₹{amount:,} allocated"
-                    if style == new and amount == current
-                    else f"₹{amount:,} proposed"
+            with identity:
+                st.html(
+                    f'<div class="provider-name">{label}<small>{mode}</small></div>'
                 )
-        with apply_col:
-            changed = (new, amount, enabled) != (style, current, state == "on")
-            if st.button(
-                "Apply", key=prefix + "apply", disabled=disabled or not changed
-            ):
-                queue_control(
-                    path,
-                    f"provider:{provider}:{'on' if enabled else 'off'}:{new}:{amount}",
-                    secret,
+            with permission:
+                st.html(
+                    '<span class="entry-state">'
+                    + ("Entries allowed" if state == "on" else "Entries paused")
+                    + "</span>"
                 )
-            if changed:
-                st.caption(
-                    f"Set · ₹{current:,}"
+            with editor:
+                summary = (
+                    f"Funds · ₹{current:,}"
                     if style == "capital"
-                    else f"Set · {current} {'lot' if current == 1 else 'lots'}"
+                    else f"Fixed · {current} {'lot' if current == 1 else 'lots'}"
                 )
-        with performance:
-            caption = span_mode + " gross" if span else "Simulated gross"
-            st.html(
-                f'<div class="provider-total {pnl_class(pnl)}">{money(pnl, signed=True)}<small>{caption}</small></div>'
-            )
+                with st.popover(summary):
+                    st.markdown(f"**{label}**")
+                    enabled = st.checkbox(
+                        "Entries",
+                        value=state == "on",
+                        key=prefix + "enabled",
+                        disabled=disabled,
+                    )
+                    choice = st.selectbox(
+                        label + " sizing",
+                        ["Fixed lots", "Dedicated funds"],
+                        index=int(style == "capital"),
+                        key=prefix + "s",
+                        disabled=disabled,
+                    )
+                    capital = choice == "Dedicated funds"
+                    new = "capital" if capital else "fixed"
+                    amount = st.number_input(
+                        "Allocated capital (₹)" if capital else "Lots",
+                        1,
+                        999999999 if capital else 100,
+                        int(status.get(provider + "_capital", "1"))
+                        if capital
+                        else default,
+                        key=prefix + new,
+                        disabled=disabled,
+                        step=1,
+                    )
+                    changed = (new, amount, enabled) != (style, current, state == "on")
+                    if changed:
+                        st.caption("Set · " + summary.split(" · ")[1])
+                    if st.button(
+                        "Apply", key=prefix + "apply", disabled=disabled or not changed
+                    ):
+                        queue_control(
+                            path,
+                            f"provider:{provider}:{'on' if enabled else 'off'}:{new}:{amount}",
+                            secret,
+                        )
+            with performance:
+                caption = (span_mode if span else "SHADOW") + " gross"
+                st.html(
+                    f'<div class="provider-total {pnl_class(pnl)}">{money(pnl, signed=True)}<small>{caption}</small></div>'
+                )
 
 
 def analytics(
@@ -1716,19 +1778,22 @@ def analytics(
             key=f"dates_{account_key}",
         )
     with mode_col:
+        preference = f"analytics_preference_{account_key}"
         selected_mode = (
             "SHADOW"
             if selected_provider == "Trade With Jitu"
             else st.radio(
                 "Execution records",
                 ("SHADOW", "LIVE"),
-                index=int(mode == "LIVE"),
+                index=int(st.session_state.get(preference, mode) == "LIVE"),
                 horizontal=True,
                 key=f"analytics_mode_{account_key}",
             )
         )
         if selected_provider == "Trade With Jitu":
             st.caption("SHADOW only")
+        else:
+            st.session_state[preference] = selected_mode
     if not isinstance(selected, tuple) or len(selected) != 2:
         st.caption("Select a start and end date.")
         return
@@ -1738,22 +1803,6 @@ def analytics(
         if selected_mode == "SHADOW" and selected_provider != "Spanquant"
         else []
     )
-    if selected_provider == "Trade With Jitu" or (
-        selected_provider == "All Providers" and selected_mode == "SHADOW"
-    ):
-        metrics = research_metrics(db, window)
-        st.subheader("Trade With Jitu · research")
-        st.html(
-            '<section class="ares-summary" aria-label="Jitu capture and simulation">'
-            + "".join(
-                f"<div><span>{escape(label)}</span><strong>{money(value, signed=True) if label.endswith('P&L') else value}</strong></div>"
-                for label, value in metrics.items()
-            )
-            + "</section>"
-        )
-        st.caption(
-            "Unique posts by publication date, including commentary. Candidates exclude replies. SHADOW trades count entries and gross P&L counts exits in this range."
-        )
     span = selected_provider != "Trade With Jitu"
 
     def include(source: int) -> bool:
@@ -1764,11 +1813,7 @@ def analytics(
     ]
     fills.extend(paper)
     fills.sort(key=lambda row: row["observed_at"])
-    totals: dict[str, float] = {}
-    for fill in fills:
-        day = clock(fill["observed_at"], "%Y-%m-%d")
-        totals[day] = totals.get(day, 0) + fill["gross"]
-    daily = [{"day": day, "gross": value} for day, value in totals.items()]
+    daily, drawdown = session_equity(fills)
     closed = read(
         db,
         """WITH last_exits AS (
@@ -1783,26 +1828,17 @@ def analytics(
     closed = [c for c in closed if include(c["source"])] + paper
     wins = [r["gross"] for r in closed if r["gross"] > 0]
     losses = [r["gross"] for r in closed if r["gross"] < 0]
-    series = realized_equity(fills)
-    total = series[-1]["Cumulative"] if series else 0.0
+    total = daily[-1]["Gross"] if daily else 0.0
+    net = daily[-1]["Net"] if daily else 0.0
     summary = (
-        ("Gross P&L", money(total, signed=True)),
-        ("Est. net P&L", money(total - sum(f["charges"] for f in fills), signed=True)),
+        ("Estimated net P&L", money(net, signed=True)),
+        ("Maximum drawdown · gross", money(drawdown, signed=True) if fills else "—"),
         (
-            "Maximum drawdown",
-            money(min(row["Drawdown"] for row in series), signed=True)
-            if series
-            else "—",
-        ),
-        ("Win rate", f"{len(wins) / len(closed):.1%}" if closed else "—"),
-        ("Profit factor", f"{sum(wins) / abs(sum(losses)):.2f}" if losses else "—"),
-        ("Average win", money(sum(wins) / len(wins), signed=True) if wins else "—"),
-        (
-            "Average loss",
-            money(sum(losses) / len(losses), signed=True) if losses else "—",
+            "Profit factor · gross",
+            f"{sum(wins) / abs(sum(losses)):.2f}" if losses else "—",
         ),
         (
-            "Expectancy",
+            "Expectancy · gross",
             money(sum(r["gross"] for r in closed) / len(closed), signed=True)
             if closed
             else "—",
@@ -1816,20 +1852,33 @@ def analytics(
         )
         + "</section>"
     )
-    if series:
-        daily_col, cumulative_col = st.columns(2)
-        with daily_col:
-            st.subheader("Daily gross P&L")
-            history_chart(
-                [{"day": row["day"], "Daily": row["gross"]} for row in daily],
-                "Daily",
-                "bar",
-            )
+    win_rate = f"{len(wins) / len(closed):.1%}" if closed else "—"
+    st.html(
+        f'<div class="stats-line"><b>{selected_mode}</b> Gross {money(total, signed=True)} &nbsp; · &nbsp; {len(closed)} closed &nbsp; · &nbsp; Win rate {win_rate} &nbsp; · &nbsp; Avg win {money(sum(wins) / len(wins) if wins else None, signed=True)} &nbsp; · &nbsp; Avg loss {money(sum(losses) / len(losses) if losses else None, signed=True)}</div>'
+    )
+    if daily:
+        cumulative_col, daily_col = st.columns([1.4, 1])
         with cumulative_col:
             st.subheader("Cumulative realized P&L")
-            history_chart(series, "Cumulative", "line", by_fill=True)
+            history_chart(daily, equity=True)
+        with daily_col:
+            st.subheader("Daily gross P&L")
+            history_chart(daily, equity=False)
     else:
         st.caption("No realized fills in this selection.")
+    if selected_provider == "Trade With Jitu" or (
+        selected_provider == "All Providers" and selected_mode == "SHADOW"
+    ):
+        metrics = research_metrics(db, window)
+        st.subheader("Trade With Jitu · research")
+        st.html(
+            '<section class="ares-summary" aria-label="Jitu capture and simulation">'
+            + "".join(
+                f"<div><span>{escape(label)}</span><strong>{money(value, signed=True) if label.endswith('P&L') else value}</strong></div>"
+                for label, value in metrics.items()
+            )
+            + "</section>"
+        )
     st.subheader("Trade history")
     trades = trade_rows(
         db, status, marks, index, closed_window=window, mode=selected_mode
@@ -2087,9 +2136,6 @@ def monitor() -> None:
             and (not online or mode != "LIVE")
             else []
         )
-        shown_configuration = (
-            active_configuration or offline_shadow_configuration or staged_configuration
-        )
         sizing_mode = mode if running_policy else "LIVE" if native_view else "SHADOW"
         sizing_policy = (
             running_policy or (settings.live if native_view else settings.shadow)
@@ -2106,12 +2152,6 @@ def monitor() -> None:
         native_ready = native_view and not live_blocker
         live_pending = native_view and status.get("startup_live_pending") == "yes"
         market_open = market_is_open(now)
-        quantity = dict(shown_configuration).get("Quantity", "—")
-        next_quantity = (
-            dict(staged_configuration).get("Quantity", quantity)
-            if live_pending
-            else quantity
-        )
         secret = load_secrets().control
         with runtime_col:
             header(mode, online, health, market_open)
@@ -2250,6 +2290,10 @@ def monitor() -> None:
                     native_execution_details(path, quote_age)
         tabs = st.tabs(TABS)
         with tabs[0]:
+            positions = trade_rows(
+                db, status, marks, index, open_only=True
+            ) + paper_table(simulation_rows(db, window, active=True))
+            daily_summary(db, performance_mode, window, positions)
             with st.container(
                 key="terminal_controls", horizontal=True, vertical_alignment="center"
             ):
@@ -2268,7 +2312,6 @@ def monitor() -> None:
                     activates_live=live_pending and mode != "LIVE",
                     paused=status.get("paused") == "true",
                     entry_state=entry_state,
-                    size=next_quantity.removesuffix(" · units unverified"),
                     secret=secret,
                 )
             if config_error:
@@ -2322,26 +2365,15 @@ def monitor() -> None:
                 sum(f["gross"] for f in simulation_rows(db, window)),
                 performance_mode,
             )
-            overview(
-                db,
-                performance_mode,
-                window,
-                trade_rows(db, status, marks, index, open_only=True)
-                + paper_table(simulation_rows(db, window, active=True)),
-                trade_rows(
-                    db,
-                    status,
-                    marks,
-                    index,
-                    closed_window=window,
-                    mode=performance_mode,
-                )
-                + (
-                    paper_table(simulation_rows(db, window))
-                    if performance_mode == "LIVE"
-                    else []
-                ),
+            history = trade_rows(
+                db, status, marks, index, closed_window=window, mode=performance_mode
             )
+            if performance_mode == "LIVE":
+                history += trade_rows(
+                    db, status, marks, index, closed_window=window, mode="SHADOW"
+                )
+            history += paper_table(simulation_rows(db, window))
+            overview(positions, sorted(history, key=lambda r: r[15][0], reverse=True))
         with tabs[1]:
             analytics(db, now, performance_mode, status, marks, index, path.stem)
 

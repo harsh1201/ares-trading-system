@@ -621,3 +621,78 @@ def test_dashboard_marks_open_trades_from_fresh_ledger_quotes(
         assert any("Collector offline" in item.proto.body for item in app.get("html"))
     finally:
         engine.ledger.db.close()
+
+
+def test_equity_session_closes_and_intraday_drawdown():
+    from ares.dashboard import session_equity
+
+    points, dd = session_equity(
+        [
+            dict(observed_at="2026-12-24T04:01:00+00:00", gross=120, charges=12),
+            dict(observed_at="2026-12-24T05:01:00+00:00", gross=-80, charges=8),
+            dict(observed_at="2026-12-28T04:01:00+00:00", gross=100, charges=20),
+        ]
+    )
+    assert points == [
+        dict(day="2026-12-24", Daily=40, Gross=40, Net=20),
+        dict(day="2026-12-28", Daily=100, Gross=140, Net=100),
+    ]
+    assert dd == -80
+
+
+def test_historical_trigger_and_reused_security():
+    from ares.dashboard import contract_name, stop_label
+
+    row = dict(
+        filled_stop="57.45",
+        option_sl="42.20",
+        t1_handled=1,
+        avg_buy=51.75,
+        option_t1="63.15",
+        tick=".05",
+        runner_peak=None,
+        trail_floor=None,
+    )
+    assert stop_label(row) == "Fixed profit lock"
+    assert stop_label(dict(row, filled_stop="60.10")) == "Runner SL"
+    assert (
+        stop_label(
+            dict(row, filled_stop="60.10", runner_peak="68.45", trail_floor="60.10")
+        )
+        == "Runner trailing SL"
+    )
+    assert stop_label(dict(row, filled_stop="42.20")) == "Initial SL"
+    old = dict(
+        expiry="2026-12-29",
+        security="64019",
+        entry_event='{"kind":"entry","strike":"25400","option":"CE"}',
+    )
+    other = SimpleNamespace(expiry=datetime(2027, 1, 5).date())
+    assert contract_name(old, other) == "NIFTY 25400 CE"
+    assert contract_name(dict(old, entry_event="{}"), other) == "NIFTY · 64019"
+
+
+def test_closed_runner_uses_filled_trigger_over_stale_target(tmp_path: Path) -> None:
+    from ares.dashboard import trade_rows
+
+    db = seed_talos_dashboard(tmp_path / "fixed.sqlite3")
+    try:
+        with db.db:
+            db.write(
+                "UPDATE trades SET state='CLOSED',exit_trigger='option SL',stop_target='91'"
+            )
+            db.write(
+                "UPDATE orders SET status='TRADED',trigger_price='110' WHERE trigger_price IS NOT NULL"
+            )
+            db.write(
+                "INSERT INTO fills SELECT id,'final',65,'109.80',? FROM orders WHERE trigger_price IS NOT NULL",
+                (utc(),),
+            )
+        assert (
+            trade_rows(
+                db.db, {}, {}, None, closed_window=("2000", "2100"), mode="LIVE"
+            )[0][13][0]
+            == "Fixed profit lock"
+        )
+    finally:
+        db.db.close()
