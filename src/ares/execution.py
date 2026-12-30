@@ -842,8 +842,6 @@ class Engine:
             return
         self.quotes.put(security, quote)
         self.market_version += 1
-        if self.talos and (book := self.quotes.get(security)):
-            self.talos.observe_runner(security, book)
         self.check_option_exit(security, quote.received_ns)
         self.wakeup.set()
 
@@ -871,7 +869,7 @@ class Engine:
         if self.talos:
             with db.db:
                 for row in db.all(
-                    "SELECT id,option_t1,option_t2 FROM trades WHERE parity=1 AND option_t2 IS NOT NULL AND security=? AND state='OPEN' AND close_all=0",
+                    "SELECT id,option_t1,option_t2,highest_milestone FROM trades WHERE parity=1 AND option_t2 IS NOT NULL AND security=? AND state='OPEN' AND close_all=0",
                     (security,),
                 ):
                     level = (
@@ -879,11 +877,8 @@ class Engine:
                         if quote.bid >= Decimal(row["option_t2"])
                         else int(quote.bid >= Decimal(row["option_t1"]))
                     )
-                    if level:
-                        db.write(
-                            "UPDATE trades SET highest_milestone=? WHERE id=? AND highest_milestone<?",
-                            (level, row["id"], level),
-                        )
+                    if level and level > row["highest_milestone"]:
+                        self.talos.target(row["id"], level)
         for row in candidates:
             runner = row["runner_stop"] is not None
             target = row["option_t2"] if runner else row["option_t1"]

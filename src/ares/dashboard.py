@@ -586,7 +586,7 @@ def config_rows(
     timing = "—"
     if policy and policy.independent_exit and policy.entry_cutoff and policy.square_off:
         exit_policy = (
-            "T1 booking · 50% peak trail in ₹1 steps · T2 promotes T1 floor · option ATR"
+            "T1 half booking · fixed 50% profit lock · full exit at T2"
             if mode == "LIVE"
             else "Full exit at option T1 or SL"
         )
@@ -1032,8 +1032,9 @@ def trade_rows(
                     {
                         "option T1": "T1",
                         "option T2": "T2",
+                        "T2 booking": "T2",
                         "option SL": stop_label(row),
-                        "runner profit lock": stop_label(row),
+                        "runner profit lock": "Runner lock crossed",
                         "telegram": "Provider closure",
                     }.get(
                         row["exit_trigger"],
@@ -1978,15 +1979,7 @@ def native_execution_details(path: Path, quote_age: float) -> None:
                 and Decimal(row["stop_trigger"])
                 >= round_tick(Decimal(str(avg)), Decimal(row["tick"]))
             )
-            floor = (
-                " · T2 / T1 floor confirmed"
-                if confirmed
-                and row["highest_milestone"] >= 2
-                and Decimal(row["stop_trigger"]) >= Decimal(row["option_t1"])
-                else " · T2 / T1 floor pending"
-                if row["highest_milestone"] >= 2
-                else ""
-            )
+            floor = " · T2 exit pending" if row["highest_milestone"] >= 2 else ""
             mark = marks.get(row["security"])
             realized = (
                 ((row["avg_sell"] or avg) - avg) * row["sold"]

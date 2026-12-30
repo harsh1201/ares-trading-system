@@ -45,8 +45,8 @@ from ares.talos import (
 D = Decimal
 RUNNER_LOCK_CASES = {
     "runner-lock-restart",
-    "runner-step",
-    "runner-step-rejected",
+    "fixed-premium-t2",
+    "gap-t2",
     "runner-lock-crossed",
     "runner-lock-crossed-before-send",
 }
@@ -167,7 +167,7 @@ class DhanBook:
                         and row["orderStatus"] in {"PENDING", "PART_TRADED"}
                     )
                     assert working <= self.net
-                    if self.scenario == "partial-exit" and oid == "3":
+                    if self.scenario in {"partial-exit", "pending-t2"} and oid == "3":
                         self.fill(oid, 65, body["price"])
                     elif self.scenario not in {
                         "zero-exit",
@@ -203,10 +203,7 @@ class DhanBook:
                     400, json={"errorCode": "DH-FIXTURE", "errorMessage": "stop filled"}
                 )
             if (
-                self.scenario == "runner-step-rejected"
-                and self.reject_profit_lock
-                and body["triggerPrice"] == 104.65
-                or self.scenario in {"lock-retry", "lock-to-floor", "lock-to-atr"}
+                self.scenario in {"lock-retry", "lock-to-floor", "lock-to-atr"}
                 and self.reject_profit_lock
                 and D(str(body["triggerPrice"]))
                 == round_tick(
@@ -222,11 +219,6 @@ class DhanBook:
                     },
                 )
             if self.scenario == "atr-retry-budget" and body["triggerPrice"] == 103:
-                return httpx.Response(
-                    400,
-                    json={"errorCode": "DH-FIXTURE", "errorMessage": "invalid trigger"},
-                )
-            if self.scenario == "atr-rejected" and body["triggerPrice"] > 145:
                 return httpx.Response(
                     400,
                     json={"errorCode": "DH-FIXTURE", "errorMessage": "invalid trigger"},
@@ -439,13 +431,14 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "entry-chase",
         "zero-exit",
         "uncertain-exit",
-        "hold-one",
+        "one-lot-t1",
         "uncertain-entry",
         "partial-entry-working",
         "partial-exit",
         "wick",
         "external-stop",
-        "atr-rejected",
+        "pending-t2",
+        "two-lot-t2-restart",
         "atr-retry-budget",
         "partial-stop",
         "external-trim",
@@ -487,11 +480,11 @@ def test_native_talos_lifecycle(
     async def run() -> None:
         lot_count = (
             2
-            if broker_case.startswith(("retry503", "providerpause"))
+            if broker_case.startswith(("retry503", "providerpause", "two-lot"))
             else (
                 1
                 if broker_case
-                in {"hold-one", "telegram-time-only", "filled-stop-reported-as-limit"}
+                in {"one-lot-t1", "telegram-time-only", "filled-stop-reported-as-limit"}
                 else 3
             )
         )
@@ -519,7 +512,6 @@ def test_native_talos_lifecycle(
             native_provider_max_age=180
             if broker_case == "telegram-time-only"
             else None,
-            one_lot_hold_t1=broker_case == "hold-one",
         )
         now = NOW
 
@@ -607,6 +599,26 @@ def test_native_talos_lifecycle(
                 CONTRACT.security_id,
                 Quote(price, price + D(".10"), 650, 650, perf_counter_ns(), price),
             )
+
+        def restart_after_fill() -> None:
+            nonlocal ledger, engine
+            ledger.db.close()
+            ledger = Ledger(tmp_path / "talos.sqlite3")
+            engine = Engine(
+                settings,
+                ledger,
+                base.instruments,
+                Quotes(3, 8),
+                adapter,
+                "secret",
+                native=SuperOrderAdapter(
+                    adapter, approved_account="9901", intraday_only=True
+                ),
+                normal_native=True,
+            )
+            engine.recover()
+            engine.native_order_access = engine.telegram_ready = True
+            engine.market_state(True)
 
         async def pump(n: int, seconds: float = 0, bid: str = "96.00") -> None:
             nonlocal now
@@ -1454,6 +1466,12 @@ def test_native_talos_lifecycle(
             if broker_case == "partial-stop":
                 remote.fill("2", 65, remote.orders["2"]["price"])
                 await pump(1)
+            if broker_case == "gap-t2":
+                quote("150")
+                await pump(8, bid="110")
+                assert remote.net == 0 and remote.orders["3"]["filledQty"] == 195
+                assert ledger.trade(row["id"])["exit_trigger"] == "T2 booking"
+                return
             sent = now + timedelta(seconds=1)
             now = sent + timedelta(seconds=12)
             t1 = "#LAB-472 TRADE UPDATE\nAction: Target 1 Reached!\nTrigger Source: Spot Index Touch\nStatus: T1_HIT"
@@ -1478,64 +1496,38 @@ def test_native_talos_lifecycle(
                 assert remote.orders["3"]["filledQty"] == 130
                 assert remote.orders["2"]["quantity"] == 65
                 assert D(str(remote.orders["2"]["triggerPrice"])) == before
-                if broker_case == "runner-step-rejected":
+                if broker_case == "fixed-premium-t2":
                     await pump(4, bid="110")
-                    await pump(4, bid="113.90")
-                    assert remote.orders["2"]["triggerPrice"] == 103.65
-                    pending = ledger.trade(row["id"])
-                    assert D(pending["trail_floor"]) == D("104.65")
-                    assert pending["note"] == "SL_RATCHET_REJECTED"
-                    remote.reject_profit_lock = False
-                    await pump(2, 5, bid="112")
-                    assert remote.orders["2"]["triggerPrice"] == 104.65
-                    return
-                if broker_case == "runner-step":
-                    await pump(4, bid="110")
-                    assert remote.orders["2"]["triggerPrice"] == 103.65
                     count = len(remote.mutations)
-                    await pump(2, bid="113.80")
+                    await pump(5, bid="141.15")
+                    assert remote.orders["2"]["triggerPrice"] == 103.65
                     assert len(remote.mutations) == count
-                    await pump(3, bid="113.90")
-                    assert remote.orders["2"]["triggerPrice"] == 104.65
-                    quote("160")
-                    quote("166")
-                    quote("163")
-                    assert D(ledger.trade(row["id"])["runner_peak"]) == 166
-                    await pump(4, bid="163")
-                    assert remote.orders["2"]["triggerPrice"] == 130.70
-                    assert len(remote.mutations) == count + 2
-                    quote("180")
-                    await pump(8, bid="134")
-                    assert remote.net == 0
-                    assert (
-                        ledger.trade(row["id"])["exit_trigger"] == "runner profit lock"
+                    engine.observe_market_quote(
+                        CONTRACT.security_id,
+                        Quote(
+                            D("142"),
+                            D("143"),
+                            650,
+                            650,
+                            perf_counter_ns() - 4_000_000_000,
+                            D("142"),
+                        ),
                     )
+                    assert not ledger.trade(row["id"])["close_all"]
+                    quote("141.20")
+                    await pump(8, bid="130")
+                    assert remote.net == 0 and remote.orders["4"]["filledQty"] == 65
+                    assert ledger.trade(row["id"])["exit_trigger"] == "T2 booking"
                     return
                 if broker_case == "runner-lock-restart":
                     await pump(4, bid="118.00")
-                    assert remote.orders["2"]["triggerPrice"] == 106.70
-                    ledger.db.close()
-                    ledger = Ledger(tmp_path / "talos.sqlite3")
-                    engine = Engine(
-                        settings,
-                        ledger,
-                        base.instruments,
-                        Quotes(3, 8),
-                        adapter,
-                        "secret",
-                        native=SuperOrderAdapter(
-                            adapter, approved_account="9901", intraday_only=True
-                        ),
-                        normal_native=True,
-                    )
-                    engine.recover()
-                    engine.native_order_access = engine.telegram_ready = True
-                    engine.market_state(True)
+                    assert remote.orders["2"]["triggerPrice"] == 103.65
+                    restart_after_fill()
                     await pump(5, bid=bid)
                     assert remote.net == 65 and len(remote.orders) == 3
-                    assert remote.orders["2"]["triggerPrice"] == 106.70
-                    assert remote.orders["2"]["price"] == 104.70
-                    assert D(ledger.trade(row["id"])["runner_peak"]) == 118
+                    assert remote.orders["2"]["triggerPrice"] == 103.65
+                    assert remote.orders["2"]["price"] == 101.65
+                    assert not ledger.trade(row["id"])["runner_peak"]
                     assert engine.ingest(message) == "duplicate revision"
                 else:
                     await pump(6, bid=bid)
@@ -1577,11 +1569,8 @@ def test_native_talos_lifecycle(
                     == "provider update recorded"
                 )
                 await pump(3, bid="140.00")
-                expected = (
-                    130 if broker_case == "lock-to-atr" else float(row["option_t1"])
-                )
-                assert remote.orders["2"]["triggerPrice"] == expected
-                assert remote.net == 65
+                await pump(5, bid="140.00")
+                assert remote.net == 0 and remote.orders["4"]["filledQty"] == 65
                 return
             if broker_case == "reject-preshrink":
                 state = ledger.trade(row["id"])
@@ -1598,9 +1587,28 @@ def test_native_talos_lifecycle(
                 assert remote.net == 130 and remote.orders["2"]["quantity"] == 130
                 assert ledger.trade(row["id"])["t1_handled"] == 1
                 return
-            if broker_case == "hold-one":
-                assert remote.net == 65 and len(remote.orders) == 2
-                assert ledger.trade(row["id"])["t1_handled"] == 1
+            if broker_case == "one-lot-t1":
+                assert remote.net == 0 and remote.orders["3"]["filledQty"] == 65
+                return
+            if broker_case == "two-lot-t2-restart":
+                assert remote.orders["3"]["filledQty"] == remote.net == 65
+                assert remote.orders["2"]["quantity"] == 65
+                quote("142")
+                assert ledger.trade(row["id"])["close_all"]
+                restart_after_fill()
+                await pump(8, bid="116")
+                assert remote.net == 0 and remote.orders["4"]["filledQty"] == 65
+                assert ledger.trade(row["id"])["exit_trigger"] == "T2 booking"
+                return
+            if broker_case == "pending-t2":
+                assert remote.net == 130 and remote.orders["3"]["filledQty"] == 65
+                quote("142")
+                restart_after_fill()
+                await pump(10, 3.25, bid="135")
+                assert remote.orders["3"]["orderStatus"] == "CANCELLED"
+                assert remote.orders["4"]["filledQty"] == 130
+                assert remote.net == 0 and ledger.trade(row["id"])["state"] == "CLOSED"
+                return
             elif broker_case in {"zero-exit", "uncertain-exit"}:
                 await pump(15, 3.25, bid="100.00")
                 if broker_case == "uncertain-exit":
@@ -1656,23 +1664,8 @@ def test_native_talos_lifecycle(
                 )
             now += timedelta(seconds=1)
             t2 = "#LAB-472 TRADE UPDATE\nAction: Target 2 Reached!\nStatus: T2_REACHED"
-            if broker_case == "atr-rejected":
-                t2 += "\nOption SL: ₹ 148.00 (ATR Trailing retained)"
-            assert (
-                engine.ingest(replay_message(t2, 3, now)) == "provider update recorded"
-            )
-            await pump(3, bid="140.00")
-            assert remote.net == 65 and remote.orders["2"]["triggerPrice"] == float(
-                row["option_t1"]
-            )
-            now += timedelta(seconds=1)
-            atr = "#LAB-472 TRADE UPDATE\nAction: ATR trailing stop tightened.\nStatus: T2_REACHED\nActive Option SL: ₹ 130.00"
-            assert (
-                engine.ingest(replay_message(atr, 4, now)) == "provider update recorded"
-            )
-            await pump(3, bid="140.00")
-            assert remote.orders["2"]["triggerPrice"] == 130
             assert engine.talos is not None
+            quote("140")
             assert (
                 engine.talos.manual_tighten(row["id"], "140")
                 == "manual SL must tighten and stay below live LTP"
@@ -1680,8 +1673,16 @@ def test_native_talos_lifecycle(
             assert (
                 engine.talos.manual_tighten(row["id"], "135.025") == "manual SL queued"
             )
-            await pump(2, bid="140.00")
+            await pump(2, bid="140")
             assert remote.orders["2"]["triggerPrice"] == 135.05
+            now += timedelta(seconds=1)
+            update = replay_message(t2, 3, now)
+            assert engine.ingest(update) == "provider update recorded"
+            assert engine.ingest(update) == "duplicate revision"
+            await pump(8, bid="140")
+            assert remote.net == 0
+            assert remote.orders["4"]["filledQty"] == 65
+            assert ledger.trade(row["id"])["exit_trigger"] == "T2 booking"
         finally:
             ledger.db.close()
             await adapter.http.aclose()

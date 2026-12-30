@@ -82,20 +82,13 @@ def order_lots(
     return (lots, "") if lots else (0, "INSUFFICIENT_CAPITAL_OR_RISK_BUDGET")
 
 
-RUNNER_STEP = Decimal("1")
+T1_FRACTION = Decimal("0.50")
+RUNNER_LOCK_FRACTION = Decimal("0.50")
 
 
-def runner_lock(entry: Decimal, peak: Decimal, tick: Decimal) -> Decimal:
-    """Half the premium gain, rounded to the contract tick."""
-    return round_tick((entry + peak) / 2, tick)
-
-
-def stepped_floor(
-    entry: Decimal, peak: Decimal, previous: Decimal, tick: Decimal
-) -> Decimal:
-    """Advance only by a full rupee after exchange tick rounding."""
-    candidate = runner_lock(entry, peak, tick)
-    return candidate if candidate >= previous + RUNNER_STEP else previous
+def runner_lock(entry: Decimal, nominal_t1: Decimal, tick: Decimal) -> Decimal:
+    """Lock half the nominal T1 gain from confirmed weighted BUY fills."""
+    return round_tick(entry + (nominal_t1 - entry) * RUNNER_LOCK_FRACTION, tick)
 
 
 def stop_limit(trigger: Decimal, tick: Decimal, gap: Decimal) -> Decimal:
@@ -205,28 +198,24 @@ class TalosExecution:
         self.engine.reconcile_wakeup.set()
         return False
 
+    def target(self, key: str, level: int) -> None:
+        """Latch a validated Spanquant target in the caller's ledger transaction."""
+        row = self.db.trade(key)
+        if row["source"] == JITU or row["close_all"]:
+            return
+        if level > row["highest_milestone"]:
+            self.db.write(
+                "UPDATE trades SET highest_milestone=? WHERE id=?", (level, key)
+            )
+        if level == 2:
+            self.engine.request_close(key, "T2 booking")
+
     def observe(self, row: sqlite3.Row, event: Event, msg: Message) -> None:
         stamp = msg.sent_at.astimezone(UTC).isoformat()
         key = row["id"]
         if event.status in {"T1_HIT", "T2_HIT"}:
-            milestone = 2 if event.status == "T2_HIT" else 1
-            self.db.write(
-                "UPDATE trades SET highest_milestone=max(highest_milestone,?) WHERE id=?",
-                (milestone, key),
-            )
-            if milestone == 2 and (
-                not row["milestone_at"] or stamp >= row["milestone_at"]
-            ):
-                self.db.write(
-                    "UPDATE trades SET milestone_at=? WHERE id=?", (stamp, key)
-                )
-                if event.protection_mode == "T1_FLOOR" and (
-                    not row["atr_at"] or stamp >= row["atr_at"]
-                ):
-                    self.db.write(
-                        "UPDATE trades SET atr_active=0, locked_option_sl=NULL, atr_at=?, protection_mode='T1_FLOOR' WHERE id=?",
-                        (stamp, key),
-                    )
+            self.target(key, 2 if event.status == "T2_HIT" else 1)
+            return
         stop = (
             event.active_option_stop
             if event.status == "OPTION_SL_UPDATED"
@@ -845,7 +834,6 @@ class TalosExecution:
         assert result.terms is not None
         key = order["trade"]
         row = self.db.trade(key)
-        trigger = Decimal(order["pending_trigger"])
         covered = result.terms[0] - sum(fill.quantity for fill in result.fills)
         retry_at = (
             None
@@ -859,15 +847,6 @@ class TalosExecution:
                 (retry_at, order["id"]),
             )
             if (
-                row["highest_milestone"] >= 2
-                and trigger > Decimal(row["option_t1"])
-                and trigger != result.terms[2]
-            ):
-                self.db.write(
-                    "UPDATE trades SET atr_active=0,locked_option_sl=NULL,protection_mode='T1_FLOOR' WHERE id=?",
-                    (key,),
-                )
-            elif (
                 row["exit_kind"] == "T1"
                 and not row["exit_attempt"]
                 and order["pending_quantity"] < result.terms[0]
@@ -934,7 +913,7 @@ class TalosExecution:
             ):
                 self.engine.reconcile_wakeup.set()
                 return False
-            if generation is not None and current["close_all"] != row["close_all"]:
+            if current["close_all"] != row["close_all"]:
                 self.engine.reconcile_wakeup.set()
                 return False
             if not self.allowed(current):
@@ -1152,19 +1131,7 @@ class TalosExecution:
         self.engine.wakeup.set()
         return "manual SL queued"
 
-    def observe_runner(self, security: str, quote: Quote) -> None:
-        """Keep eligible peaks even while the previous broker amendment is pending."""
-        for r in self.db.all(
-            """SELECT * FROM trades WHERE security=? AND parity=1 AND source<>?
-            AND mode='LIVE' AND state='OPEN' AND t1_handled=1 AND close_all=0
-            AND CAST(runner_peak AS REAL)<?""",
-            (security, JITU, float(quote.bid)),
-        ):
-            self.runner_floor(self.db.trade(r["id"]), Decimal(r["tick"]), quote)
-
-    def runner_floor(
-        self, row: sqlite3.Row, tick: Decimal, quote: Quote | None = None
-    ) -> tuple[Decimal, bool]:
+    def runner_floor(self, row: sqlite3.Row, tick: Decimal) -> tuple[Decimal, bool]:
         key = row["id"]
         fills = self.db.all(
             "SELECT f.quantity,f.price FROM fills f JOIN orders o ON o.id=f.order_id WHERE o.trade=? AND o.side='BUY'",
@@ -1190,22 +1157,6 @@ class TalosExecution:
                 Decimal(row["trail_floor"] or 0),
                 runner_lock(entry, Decimal(row["option_t1"]), tick),
             )
-            peak = Decimal(row["runner_peak"] or 0)
-            if quote and quote.bid_qty >= row["remaining"] and quote.bid > peak:
-                peak = quote.bid
-                floor = stepped_floor(entry, peak, floor, tick)
-                if peak >= Decimal(row["option_t2"]):
-                    floor = max(floor, Decimal(row["option_t1"]))
-                with self.db.db:
-                    self.db.write(
-                        "UPDATE trades SET runner_peak=?,trail_floor=?,highest_milestone=max(highest_milestone,?) WHERE id=?",
-                        (
-                            str(peak),
-                            str(floor),
-                            2 if peak >= Decimal(row["option_t2"]) else 1,
-                            key,
-                        ),
-                    )
             return floor, True
         return round_tick(entry, tick), False
 
@@ -1307,22 +1258,23 @@ class TalosExecution:
                 milestone = 2
             elif quote.bid >= Decimal(row["option_t1"]):
                 milestone = max(milestone, 1)
-        if milestone != row["highest_milestone"]:
+        if (
+            (milestone > row["highest_milestone"] or milestone == 2)
+            and not row["close_all"]
+            and row["source"] != JITU
+        ):
             with self.db.db:
-                self.db.write(
-                    "UPDATE trades SET highest_milestone=? WHERE id=?", (milestone, key)
-                )
+                self.target(key, milestone)
+            row = self.db.trade(key)
 
         lots = max(1, remaining // row["lot"])
         if not buy_open and not row["exit_kind"] and not row["exit_block"]:
-            if row["close_all"] or (
-                milestone and not row["t1_handled"] and (lots > 1 or not row["hold_t1"])
-            ):
+            if row["close_all"] or (milestone and not row["t1_handled"]):
                 kind = "FULL" if row["close_all"] else "T1_FULL" if lots <= 1 else "T1"
                 units = (
                     remaining
                     if kind != "T1"
-                    else max(1, round(lots * 0.5)) * row["lot"]
+                    else max(1, round(lots * T1_FRACTION)) * row["lot"]
                 )
                 with self.db.db:
                     self.db.write(
@@ -1358,23 +1310,9 @@ class TalosExecution:
             else current
         )
         profit_lock = None
-        hold = bool(row["hold_t1"] and lots == 1)
-        runner = not buy_open and (row["t1_handled"] or hold)
-        if milestone and runner and row["source"] != JITU:
-            floor, locked = self.runner_floor(row, tick, quote)
-            if locked and milestone >= 2:
-                floor = max(floor, Decimal(row["option_t1"]))
-            if (
-                locked
-                and stop
-                and current
-                >= runner_lock(
-                    Decimal(str(row["avg_buy"])), Decimal(row["option_t1"]), tick
-                )
-                and floor < current + RUNNER_STEP
-                and not (milestone >= 2 and current < Decimal(row["option_t1"]))
-            ):
-                floor = current
+        runner = not buy_open and row["t1_handled"]
+        if milestone and runner and row["source"] != JITU and not row["close_all"]:
+            floor, locked = self.runner_floor(row, tick)
             if locked and (floor > current or (stop is None and floor == current)):
                 if quote is None or quote.ltp is None:
                     floor = current
@@ -1383,15 +1321,10 @@ class TalosExecution:
                 else:
                     profit_lock = floor
             desired = max(desired, floor)
-        if milestone >= 2 and runner and row["source"] != JITU:
-            desired = max(desired, round_tick(Decimal(row["option_t1"]), tick))
-        atr = round_tick(Decimal(row["locked_option_sl"] or 0), tick)
-        original_one_hold = bool(row["hold_t1"] and row["initial_lots"] == 1)
-        if row["atr_active"] and (
-            (milestone < 2 and not original_one_hold)
-            or (milestone >= 2 and runner and atr > Decimal(row["option_t1"]))
-        ):
-            desired = max(desired, atr)
+        if row["atr_active"] and not row["close_all"]:
+            desired = max(
+                desired, round_tick(Decimal(row["locked_option_sl"] or 0), tick)
+            )
         if row["manual_stop"] and quote and quote.ltp:
             manual = round_tick(Decimal(row["manual_stop"]), tick)
             if current < manual < round_tick(quote.ltp, tick):
@@ -1411,10 +1344,6 @@ class TalosExecution:
                 await self.cancel(row, stop, "SL_CANCEL_FAILED_EXIT_ABORTED")
             else:
                 await self.amend(row, stop, remaining, desired, profit_lock=profit_lock)
-        elif hold and milestone and not row["t1_handled"] and not buy_open:
-            with self.db.db:
-                self.db.write("UPDATE trades SET t1_handled=1 WHERE id=?", (key,))
-            self.engine.reconcile_wakeup.set()
 
     async def arm(
         self,

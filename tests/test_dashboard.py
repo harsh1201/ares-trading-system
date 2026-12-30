@@ -217,7 +217,7 @@ def test_talos_dashboard_confirmed_and_pending(tmp_path: Path, monkeypatch) -> N
         assert not app.exception and app.number_input[0].disabled
         body = " ".join(item.proto.body for item in app.get("html"))
         assert "Dynamic · 4.0% risk" in body and "BE confirmed" in body
-        assert "₹125.00 / ₹123.00" in body and "T2 / T1 floor confirmed" in body
+        assert "₹125.00 / ₹123.00" in body and "T2 exit pending" in body
         assert "50/50 at option T1 and T2" not in body
         with ledger.db:
             ledger.write(
@@ -231,9 +231,7 @@ def test_talos_dashboard_confirmed_and_pending(tmp_path: Path, monkeypatch) -> N
         assert rerun is not None
         rerun()
         body = " ".join(output)
-        assert (
-            "PUT uncertain · 65 @ 128 / 126" in body and "T2 / T1 floor pending" in body
-        )
+        assert "PUT uncertain · 65 @ 128 / 126" in body and "T2 exit pending" in body
         ledger.status("heartbeat", utc())
         ledger.status("reconciliation_verified_at", "2000-01-01T00:00:00+00:00")
         with ledger.db:
@@ -244,7 +242,7 @@ def test_talos_dashboard_confirmed_and_pending(tmp_path: Path, monkeypatch) -> N
         output.clear()
         rerun()
         body = " ".join(output)
-        assert "BE unconfirmed" in body and "T2 / T1 floor pending" in body
+        assert "BE unconfirmed" in body and "T2 exit pending" in body
     finally:
         ledger.db.close()
 
