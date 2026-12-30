@@ -396,3 +396,35 @@ def test_declined_send_fence_does_not_charge_a_slot(monkeypatch) -> None:
             await adapter.http.aclose()
 
     asyncio.run(run())
+
+
+def test_execution_log_retains_session_across_size_and_restart(tmp_path, monkeypatch):
+    import logging
+    import time
+
+    from ares import runtime_log
+
+    monkeypatch.setattr(runtime_log, "ROOT", tmp_path)
+    logger = logging.Logger("capture-test")
+    monkeypatch.setattr(runtime_log, "LOGGER", logger)
+    path = tmp_path / "logs/execution.jsonl"
+    for event in ("startup", "close"):
+        runtime_log.configure()
+        handler = logger.handlers[0]
+        try:
+            logger.info(event)
+            if event == "startup":
+                for _ in range(9):
+                    logger.info("x" * 1_000_000)
+            else:
+                # Advance the clock to the next UTC rollover without sleeping.
+                rollover = handler.rolloverAt
+                monkeypatch.setattr(time, "time", lambda: rollover)
+                logger.info("next-session")
+        finally:
+            handler.close()
+            logger.removeHandler(handler)
+    (archive,) = path.parent.glob("execution.jsonl.*")
+    evidence = archive.read_text()
+    assert evidence.startswith("startup") and evidence.endswith("close\n")
+    assert path.read_text().strip() == "next-session"

@@ -464,6 +464,7 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "phase1-same-contract",
         "phase1-buy-ack-timeout",
         "urgent-stop-scope",
+        "recovery-prepared-buy",
         "phase1-late-stop-fill",
         "phase2-adaptive-stop",
         "phase2-stop-fill-during-verification",
@@ -629,8 +630,33 @@ def test_native_talos_lifecycle(
                     await task
                 assert engine.live_entry_block() == "broker account unavailable"
                 fail_positions = delay_positions = False
-                await engine.reconcile_once()
+                await pump(1)
+                assert engine.account_fresh() and not engine.live_ready()
+                assert "two consecutive" in engine.ingest(
+                    replay_message(FIXTURES[0], 1, now)
+                )
+                fail_positions = True
+                await pump(1)
+                fail_positions = False
+                await pump(1)
+                assert not engine.live_ready()
+                # A stale first success cannot be paired with a fresh second one.
+                engine._first_healthy_ns -= 60_000_000_000
+                await pump(1)
+                assert not engine.live_ready()
+                await pump(1)
                 assert engine.live_ready() and not remote.mutations
+                assert not ledger.setting("buy_recovery")
+                # An independent request can fail while the account is still fresh.
+                fail_positions = True
+                with pytest.raises(BrokerError):
+                    await adapter.account_positions(intraday_only=True)
+                assert engine.account_fresh() and not engine.live_ready()
+                fail_positions = False
+                await pump(1)
+                assert not engine.live_ready()
+                await pump(1)
+                assert engine.live_ready()
                 return
             if broker_case == "telegram-time-only":
                 text = fixture("4067.txt").strip()
@@ -761,6 +787,17 @@ def test_native_talos_lifecycle(
             if broker_case == "filled-stop-reported-as-limit":
                 entry_text = entry_text.replace("LAB-472", "3315")
             assert engine.ingest(replay_message(entry_text, 1, now)) == "entry prepared"
+            if broker_case == "recovery-prepared-buy":
+                fail_positions = True
+                await pump(1)
+                fail_positions = False
+                await pump(1)
+                await engine.dispatch_once()
+                assert engine.account_fresh() and not remote.mutations
+                await pump(1)
+                assert len(remote.orders) == 1
+                assert remote.orders["1"]["transactionType"] == "BUY"
+                return
             if broker_case.startswith("providerpause"):
                 if broker_case == "providerpause-prepared":
                     ledger.status("span_enabled", "off")
@@ -800,6 +837,7 @@ def test_native_talos_lifecycle(
                 assert len(remote.orders) == 1
                 delay_positions = fail_positions = False
                 await pump(1)
+                assert engine.buy_recovery_block()
                 assert not lose_stop_ack
                 await pump(3)
                 assert len(remote.mutations) == 2

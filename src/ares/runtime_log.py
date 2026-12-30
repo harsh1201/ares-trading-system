@@ -5,7 +5,7 @@ import logging
 import os
 import subprocess
 from functools import cache
-from logging.handlers import RotatingFileHandler
+from logging.handlers import TimedRotatingFileHandler
 
 from ares.config import ROOT
 from ares.ledger import utc
@@ -37,9 +37,10 @@ def configure() -> None:
     directory = ROOT / "logs"
     directory.mkdir(exist_ok=True)
     LOGGER.addHandler(
-        RotatingFileHandler(
+        TimedRotatingFileHandler(
             directory / "execution.jsonl",
-            maxBytes=2_000_000,
+            when="midnight",
+            utc=True,  # 05:30 IST, before the next scheduled start.
             backupCount=3,
             encoding="utf-8",
             delay=True,

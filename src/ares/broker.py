@@ -91,6 +91,7 @@ class Dhan:
             if native_pacing
             else None
         )
+        self.last_failure_ns = 0
         self.scope_reads = 0
         self.next_request = 0.0
         self.next_account_read = 0.0
@@ -228,6 +229,10 @@ class Dhan:
                 )
             raise BrokerError("Dhan transport or response failure") from None
         finally:
+            # Also catch failures outside the regular reconciliation loop, such
+            # as a lost submission response or a concurrent order-access check.
+            if transport_error or status in (408, 429) or (status and status >= 500):
+                self.last_failure_ns = perf_counter_ns()
             if waiter:
                 duration_ms = (
                     (response_at if response_at is not None else loop.time()) - started

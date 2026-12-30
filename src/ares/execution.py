@@ -138,6 +138,9 @@ class Engine:
         self.mode = Mode.SHADOW
         self.paused = ledger.setting("paused") == "true"
         self.ready_ns = 0
+        self._buy_recovery = ledger.setting("buy_recovery") == "pending"
+        self._first_healthy_ns = 0
+        self._checked_failure_ns = 0
         self.last_primary_ns = 0
         self.telegram_ready = False
         self.market_connected = False
@@ -750,7 +753,7 @@ class Engine:
         if not self.market_connected:
             return "market stream unavailable; entry blocked"
         if self.normal_native and self.mode == Mode.LIVE:
-            return ""
+            return self.buy_recovery_block()
         for row in self.ledger.all(
             """SELECT security,exit_block FROM ownership
                WHERE mode='SHADOW' AND option_sl IS NOT NULL AND remaining>0"""
@@ -1046,6 +1049,8 @@ class Engine:
                 if status and status != "verified"
                 else "account reconciliation required"
             )
+        if recovery_block := self.buy_recovery_block():
+            return recovery_block
         if self.native and self.ledger.one(
             f"""SELECT 1 FROM trades WHERE mode='LIVE' AND state IN {ACTIVE}
                 AND (day<? OR (close_all=1 AND state IN ('ENTRY','EXIT'))) LIMIT 1""",
@@ -1129,11 +1134,43 @@ class Engine:
             and self.trusted(msg)
         )
 
-    def account_fresh(self) -> bool:
+    def buy_recovery_block(self) -> str:
+        if self.native and (
+            self._buy_recovery
+            or self.native.dhan.last_failure_ns != self._checked_failure_ns
+        ):
+            return "broker recovery requires two consecutive fresh reconciliations"
+        return ""
+
+    def record_buy_recovery(self, started_ns: int, status: str) -> None:
+        """Only BUYs need a second check. Never delay protection or exits."""
+        if not self.native:
+            return
+        failure = self.native.dhan.last_failure_ns
+        if failure != self._checked_failure_ns:
+            self._checked_failure_ns = failure
+            self._first_healthy_ns = 0
+        elif not self._buy_recovery and status != "broker account unavailable":
+            return
+        if not self._buy_recovery:
+            self.ledger.status("buy_recovery", "pending")
+            self._buy_recovery = True
+        if status != "verified" or failure >= started_ns or not self.account_fresh():
+            self._first_healthy_ns = 0
+        elif not self._fresh_reconciliation(self._first_healthy_ns):
+            self._first_healthy_ns = self.ready_ns
+        else:
+            self.ledger.status("buy_recovery", "")
+            self._buy_recovery = False
+            self._first_healthy_ns = 0
+
+    def _fresh_reconciliation(self, stamp: int) -> bool:
         return bool(
-            self.ready_ns
-            and elapsed_ms(self.ready_ns) <= self.settings.reconcile_interval * 2500
+            stamp and elapsed_ms(stamp) <= self.settings.reconcile_interval * 2500
         )
+
+    def account_fresh(self) -> bool:
+        return self._fresh_reconciliation(self.ready_ns)
 
     def control(self) -> None:
         db = self.ledger
@@ -2478,6 +2515,7 @@ class Engine:
         if not self.broker:
             return
         db = self.ledger
+        started_ns = perf_counter_ns()
         previous = db.setting("reconciliation")
         if self.native and (
             not self.talos
@@ -2879,6 +2917,7 @@ class Engine:
                         "Native cancel uncertain; read-only reconciliation pending",
                     )
         current = db.setting("reconciliation")
+        self.record_buy_recovery(started_ns, current)
         await self.advance_talos(current == "verified", exit_scope)
         if current != previous:
             lifecycle(

@@ -58,7 +58,12 @@ An explicit `native_startup_live` request holds entry admission until LIVE is el
 
 ## Runtime evidence
 
-The connected collector writes sanitized, rotating JSON lines to `logs/execution.jsonl`. The dashboard diagnostics show the process revision and session, independent Telegram push and history evidence, the order-update stream, last broker reconciliation and dispatcher progress, and unresolved exits. Protection-gap duration is measured from observed broker evidence and cannot establish the exact exchange-side gap.
+The connected collector writes sanitized JSON lines to `logs/execution.jsonl`. Logs rotate on the first event after 00:00 UTC (05:30 IST), before scheduled trading. Three dated archives are retained alongside the current file. Intraday size no longer triggers rotation.
+
+After a Dhan transport failure, HTTP 408/429/5xx or unavailable account reconciliation, new LIVE BUYs require two consecutive verified reconciliations within the existing freshness window. A failed cycle or stale first result resets the sequence. The pending recovery flag survives restart, but a previous process’s first success does not count. This extra check applies to entries only. Existing positions retain their original protection and exit checks.
+
+For uncovered TALOS exposure without working or uncertain LIVE orders, the collector overlaps the positions, regular orders and Super Order reads under the same request-start limits and execution lock. All three checks and the ownership comparison must succeed. An ambiguous submission is reconciled by its original correlation ID before any further action.
+The dashboard diagnostics show the process revision and session, independent Telegram push and history evidence, the order-update stream, last broker reconciliation and dispatcher progress, and unresolved exits. Protection-gap duration is measured from observed broker evidence and cannot establish the exact exchange-side gap.
 
 The native collector records usable Full-feed books for owned LIVE intents and positions and the NIFTY ticks it already receives. Capture files are append-only JSONL under `data/private/market-capture/YYYY-MM-DD` using the IST session date. Each row carries UTC and monotonic receipt time and a run ID. Option book rows link to native ledger trade IDs and give the top bid and ask, their available sizes and LTP. An exit at the best bid is only supported to the displayed quantity. Feed gaps, stale or unusable books, sequence drops and unclean restarts are recorded. A missing-quote interval is closed by the next usable observation or scope change. A process killed while recording can lose the last queued observations and leave a torn final line.
 
