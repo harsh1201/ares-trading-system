@@ -2691,6 +2691,39 @@ class Engine:
                     )
                     broker_orders = set(working_book)
                     parents = await self.native.active_parents(recovery=True)
+                elif (
+                    recovery
+                    and not problem
+                    and db.one(
+                        """SELECT 1 FROM ownership t WHERE t.mode='LIVE' AND t.parity=1
+                       AND t.remaining>0 AND NOT EXISTS (
+                           SELECT 1 FROM orders o JOIN trades tr ON tr.id=o.trade
+                           WHERE tr.mode='LIVE' AND o.status IN ('SENDING','OPEN','UNCERTAIN')
+                       ) LIMIT 1"""
+                    )
+                ):
+                    # A filled position without working orders needs urgent protection.
+                    # Keep the native lock, pacing and all three ownership checks.
+                    try:
+                        async with asyncio.TaskGroup() as scope_reads:
+                            positions = scope_reads.create_task(
+                                dhan.account_positions(
+                                    intraday_only=True, recovery=True
+                                )
+                            )
+                            orders = scope_reads.create_task(
+                                dhan.account_orders(intraday_only=True, recovery=True)
+                            )
+                            linked_parents = scope_reads.create_task(
+                                self.native.active_parents(recovery=True)
+                            )
+                    except* BrokerError as errors:
+                        raise BrokerError(
+                            "urgent protection scope unavailable"
+                        ) from errors
+                    broker_net = positions.result()
+                    broker_orders = orders.result()
+                    parents = linked_parents.result()
                 else:
                     broker_net, broker_orders = await dhan.account(
                         intraday_only=True, recovery=recovery

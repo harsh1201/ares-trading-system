@@ -463,6 +463,7 @@ def test_t2_parser(status: str, suffix: str) -> None:
         "phase1-crash-after-cancel",
         "phase1-same-contract",
         "phase1-buy-ack-timeout",
+        "urgent-stop-scope",
         "phase1-late-stop-fill",
         "phase2-adaptive-stop",
         "phase2-stop-fill-during-verification",
@@ -538,6 +539,8 @@ def test_native_talos_lifecycle(
         delay_positions = False
         delay_stop_detail = False
         fail_positions = False
+        scope_started = asyncio.Event()
+        lose_stop_ack = broker_case == "urgent-stop-scope"
         lose_buy_ack = broker_case == "phase1-buy-ack-timeout"
 
         async def transport(request: httpx.Request) -> httpx.Response:
@@ -547,7 +550,9 @@ def test_native_talos_lifecycle(
                     await release.wait()
                 if fail_positions:
                     raise httpx.ReadTimeout("fixture timeout", request=request)
-            nonlocal lose_buy_ack
+            nonlocal lose_buy_ack, lose_stop_ack
+            if delay_positions and request.url.path.endswith("/super/orders"):
+                scope_started.set()
             response = remote(request)
             if (
                 delay_stop_detail
@@ -557,12 +562,22 @@ def test_native_talos_lifecycle(
             ):
                 waiting.set()
                 await asyncio.wait_for(release.wait(), 2)
+            if lose_stop_ack and request.method == "POST" and "2" in remote.orders:
+                lose_stop_ack = False
+                raise httpx.ReadTimeout("lost stop acknowledgement", request=request)
             if lose_buy_ack and request.method == "POST":
                 lose_buy_ack = False
                 raise httpx.ReadTimeout("lost BUY acknowledgement", request=request)
             return response
 
-        adapter = Dhan("9901", "mock-only", 1000, httpx.MockTransport(transport))
+        adapter = Dhan(
+            "9901",
+            "mock-only",
+            1000,
+            httpx.MockTransport(transport),
+            account_read_rps=4 if broker_case == "urgent-stop-scope" else None,
+            native_pacing=broker_case == "urgent-stop-scope",
+        )
         ledger = Ledger(tmp_path / "talos.sqlite3")
         engine = Engine(
             settings,
@@ -765,6 +780,36 @@ def test_native_talos_lifecycle(
                 return
             await pump(1)
             assert remote.orders["1"]["transactionType"] == "BUY"
+            if broker_case == "urgent-stop-scope":
+                # Delay positions after a durable BUY. No protective order may be
+                # sent until all required reads succeed, even on a concurrent wake.
+                delay_positions = fail_positions = True
+                cycle = asyncio.create_task(engine.reconcile_once())
+                try:
+                    await asyncio.wait_for(waiting.wait(), 2)
+                    await asyncio.wait_for(scope_started.wait(), 3)
+                    assert len(remote.orders) == 1
+                    wake = asyncio.create_task(engine.dispatch_once())
+                    await asyncio.sleep(0)
+                    assert not wake.done()
+                finally:
+                    release.set()
+                    await cycle
+                await wake
+                assert ledger.setting("reconciliation") == "broker account unavailable"
+                assert len(remote.orders) == 1
+                delay_positions = fail_positions = False
+                await pump(1)
+                assert not lose_stop_ack
+                await pump(3)
+                assert len(remote.mutations) == 2
+                assert remote.orders["2"]["orderType"] == "STOP_LOSS"
+                assert remote.orders["2"]["quantity"] == remote.net == 195
+                assert any(
+                    path == "orders/external/" + remote.orders["2"]["correlationId"]
+                    for _, path, _ in remote.transcript
+                )
+                return
             if broker_case == "capital-budget":
                 await pump(5)
                 quantity = remote.orders["1"]["quantity"]
