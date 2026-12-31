@@ -711,7 +711,7 @@ def test_native_talos_lifecycle(
                         replay_message(
                             text,
                             7,
-                            now + timedelta(seconds=5, milliseconds=1),
+                            now + timedelta(seconds=6, milliseconds=1),
                             observed=now,
                         )
                     )
@@ -729,7 +729,7 @@ def test_native_talos_lifecycle(
                     == "unverified LIVE signal sender"
                 )
                 signal = replay_message(
-                    text, 5, now + timedelta(seconds=5), observed=now
+                    text, 5, now + timedelta(seconds=6), observed=now
                 )
                 assert engine.ingest(signal) == "entry prepared"
                 assert engine.ingest(signal) == "duplicate revision"

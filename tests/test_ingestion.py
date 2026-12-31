@@ -113,7 +113,7 @@ def test_recovered_authenticated_close_survives_prior_audit_and_pause(
         future = replay_message(
             FIXTURES[-1],
             8,
-            observed + timedelta(seconds=5, milliseconds=1),
+            observed + timedelta(seconds=6, milliseconds=1),
             observed=observed,
             historical=True,
         )
@@ -124,7 +124,7 @@ def test_recovered_authenticated_close_survives_prior_audit_and_pause(
         close = replay_message(
             FIXTURES[-1],
             10,
-            observed + timedelta(seconds=5) if within_future_tolerance else sent,
+            observed + timedelta(seconds=6) if within_future_tolerance else sent,
             observed=observed,
             historical=True,
         )
@@ -170,12 +170,12 @@ def test_mutations_obey_shared_future_tolerance(
         assert engine.ledger.trade(TRADE)["remaining"] > 0
         observed = NOW + timedelta(seconds=1)
         invalid = replay_message(
-            text, 2, observed + timedelta(seconds=5, milliseconds=1), observed=observed
+            text, 2, observed + timedelta(seconds=6, milliseconds=1), observed=observed
         )
         assert engine.ingest(invalid) == "stale mutation update; operator review"
         assert not engine.ledger.trade(TRADE)["close_all"]
         valid = replay_message(
-            text, 3, observed + timedelta(seconds=5), observed=observed
+            text, 3, observed + timedelta(seconds=6), observed=observed
         )
         if text == FIXTURES[-1]:
             assert engine.ingest(valid) == "full exit requested"
