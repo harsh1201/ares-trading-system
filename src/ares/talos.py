@@ -10,7 +10,7 @@ from time import perf_counter_ns
 from typing import TYPE_CHECKING, Any
 
 from ares.broker import TERMINAL, BrokerError, DefinitiveRejection
-from ares.config import Settings
+from ares.config import Settings, valid_span_capital
 from ares.ledger import MAX_ORDER_UNITS, PENDING
 from ares.models import (
     IST,
@@ -988,6 +988,14 @@ class TalosExecution:
             return
         stop, tick = Decimal(row["option_sl"]), Decimal(row["tick"])
         t1 = Decimal(row["option_t1"] or 0)
+        if (
+            row["source"] != JITU
+            and row["sizing"]
+            and not valid_span_capital(row["sizing"])
+        ):
+            self.retire_buy(key, prepared)
+            self.note(key, "INVALID_DEDICATED_FUNDS_ALLOCATION")
+            return
         if quote.ltp <= stop:
             self.retire_buy(key, prepared)
             self.note(key, "PRICE_BELOW_SL")

@@ -17,6 +17,16 @@ DEFAULT_FIXED_LOTS = 1
 DEFAULT_JITU_LOTS = 1
 ROOT = Path(__file__).resolve().parents[2]
 PRIVATE = ROOT / "data/private"
+MIN_SPAN_CAPITAL = Decimal("25000")
+MAX_SPAN_CAPITAL = Decimal("200000")
+
+
+def valid_span_capital(value: str | int | Decimal) -> bool:
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return False
+    return amount.is_finite() and MIN_SPAN_CAPITAL <= amount <= MAX_SPAN_CAPITAL
 
 
 @dataclass(frozen=True)

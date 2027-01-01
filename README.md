@@ -183,7 +183,7 @@ Ambiguous instructions stay in the audit trail.
 
 ### Provider sizing and reporting
 
-Each row applies a signed change to its own entry permissions and size. Spanquant defaults to two fixed lots and Jitu to one SHADOW lot. Fixed lots uses the contract lot size. Dedicated funds allocates rupees across a provider’s open positions and reserved BUY quantities. Switching to funds removes the old fixed ceiling. Legacy Spanquant overrides are retired on the first provider change. Existing positions keep their quantities.
+Each row applies a signed change to its own entry permissions and size. Spanquant defaults to two fixed lots and Jitu to one SHADOW lot. Fixed lots uses the contract lot size. Spanquant Dedicated funds is adjustable from ₹25,000 to ₹200,000 in the dashboard; its rupee cap is shared across that provider’s open positions and reserved BUY quantities, then further capped by available Dhan funds and existing risk controls. Jitu sizing remains independent. On a verified flat shutdown, loopback dashboard sizing edits save directly for the next collector start; entry permissions remain unavailable while the collector is offline. Switching to funds removes the old fixed ceiling. Legacy Spanquant overrides are retired on the first provider change. Existing positions keep their quantities.
 
 LIVE admission checks fresh executable depth, broker funds, the configured risk allowance and lot cap. A priced reservation covers the maximum chase cost. Unsettled LIVE BUYs block new dispatch across the account. SHADOW uses simulated capital and available book depth, with no claim on broker cash. Neither sizing mode grants Jitu LIVE authority. The separate NIFTY gate still caps a future authorized order at one lot.
 

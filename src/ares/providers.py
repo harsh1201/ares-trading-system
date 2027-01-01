@@ -1,5 +1,6 @@
 """Provider identity and isolated, journal-only Jitu simulation. No broker interface."""
 
+import json
 import re
 import tomllib
 from dataclasses import dataclass
@@ -9,7 +10,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ares import models
-from ares.config import DEFAULT_JITU_LOTS, ROOT, Settings
+from ares.config import (
+    DEFAULT_JITU_LOTS,
+    ROOT,
+    Settings,
+    valid_span_capital,
+)
 from ares.instruments import Instruments
 from ares.ledger import MAX_ORDER_UNITS, Ledger
 from ares.market_data import Quotes
@@ -97,6 +103,23 @@ def classify(text: str) -> str:
     return "information"
 
 
+def offline_shutdown_flat(path: Path, profile: str) -> bool:
+    """Require installed launcher evidence before editing sizing with no collector."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(record, dict)
+        and record.get("Profile") == profile
+        and record.get("Phase") == "shutdown"
+        and record.get("NativeFlat") is True
+        and record.get("ShadowFlat") is True
+        and isinstance(record.get("FlatStamp"), str)
+        and bool(record["FlatStamp"])
+    )
+
+
 PRICE = r"(\d{1,6}(?:\.\d{1,2})?)"
 PLAN = re.compile(
     rf"(?:F&O INTRADAY )?BUY (?:(NIFTY|SENSEX) )?(CE|PE) (\d{{4,6}})(?: EXPIRY:? (\d{{4}}-\d{{2}}-\d{{2}}))?(?: ENTRY:? {PRICE})?(?: TARGET:? {PRICE})?(?: (?:STOP LOSS|SL):? {PRICE})?( (?:RATIONALE: )?REJECTION| WAIT)?"
@@ -154,7 +177,11 @@ def configure(db: Ledger, action: str) -> str:
         or len(value) > 9
     ):
         return "invalid provider settings"
-    if not 1 <= int(value) <= (100 if style == "fixed" else 999999999):
+    if style == "fixed" and not 1 <= int(value) <= 100:
+        return "invalid provider size"
+    if key == "span" and style == "capital" and not valid_span_capital(value):
+        return "Spanquant dedicated funds must be between ₹25,000 and ₹2,00,000"
+    if key == "jitu" and style == "capital" and not 1 <= int(value) <= 999999999:
         return "invalid provider size"
     with db.db:
         if key == "span":

@@ -1,6 +1,7 @@
 """Replay and mocked-broker tests for execution and durable ownership."""
 
 import asyncio
+import json
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import datetime, time
@@ -14,6 +15,7 @@ from ares.broker import TERMINAL, BrokerError
 from ares.execution import Engine
 from ares.ledger import Ledger, enqueue_command
 from ares.models import IST, Fill, Mode, Quote, Side, Snapshot, Ticket
+from ares.providers import configure, offline_shutdown_flat
 from ares.replay import (
     ENTRY,
     EXIT,
@@ -152,6 +154,64 @@ def test_duplicate_edit_delete_and_historical(engine: Engine) -> None:
     updated = replace(message(2, fixture(ENTRY)), operation="edit", revision="edit2")
     assert engine.ingest(updated) == "mutation already applied for message"
     assert trade(engine, 2)["bought"] == 25
+
+
+def test_invalid_persisted_span_allocation_blocks_entry(engine: Engine) -> None:
+    engine.ledger.status("span_style", "capital")
+    engine.ledger.status("span_capital", "200001")
+    assert (
+        engine.ingest(message(1, fixture(ENTRY)))
+        == "Spanquant dedicated funds must be between ₹25,000 and ₹2,00,000"
+    )
+    assert not engine.ledger.active()
+
+
+@pytest.mark.parametrize("capital", ["25000", "200000"])
+def test_span_allocation_accepts_inclusive_bounds(engine: Engine, capital: str) -> None:
+    assert configure(engine.ledger, f"provider:span:on:capital:{capital}") == "applied"
+    assert engine.ledger.setting("span_capital") == capital
+
+
+@pytest.mark.parametrize("capital", ["24999", "200001"])
+def test_span_allocation_rejects_out_of_bounds_without_changing_mode(
+    engine: Engine, capital: str
+) -> None:
+    configure(engine.ledger, "provider:span:on:fixed:2")
+    result = configure(engine.ledger, f"provider:span:on:capital:{capital}")
+    assert result.startswith("Spanquant dedicated funds")
+    assert engine.ledger.setting("span_style") == "fixed"
+    assert engine.ledger.setting("span_fixed") == "2"
+
+
+def test_span_allocation_rejects_nonnumeric_value(engine: Engine) -> None:
+    assert (
+        configure(engine.ledger, "provider:span:on:capital:NaN")
+        == "invalid provider settings"
+    )
+
+
+def test_offline_sizing_requires_verified_flat_shutdown(tmp_path: Path) -> None:
+    state = tmp_path / "connected-session.json"
+    proof = {
+        "Profile": "native",
+        "Phase": "shutdown",
+        "NativeFlat": True,
+        "ShadowFlat": True,
+        "FlatStamp": "verified-flat-stamp",
+    }
+    state.write_text(json.dumps(proof), encoding="utf-8")
+    assert offline_shutdown_flat(state, "native")
+    assert not offline_shutdown_flat(state, "shadow")
+    for key, invalid in (
+        ("Phase", "recovery"),
+        ("NativeFlat", False),
+        ("ShadowFlat", False),
+        ("FlatStamp", ""),
+    ):
+        state.write_text(json.dumps({**proof, key: invalid}), encoding="utf-8")
+        assert not offline_shutdown_flat(state, "native")
+    state.write_text("{}", encoding="utf-8")
+    assert not offline_shutdown_flat(state, "native")
 
 
 def test_two_signals_same_contract_remain_independent(engine: Engine) -> None:

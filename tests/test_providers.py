@@ -956,7 +956,7 @@ def test_independent_allocations_same_tick(engine):
 @pytest.mark.parametrize("state", ["PREPARED", "SENDING", "OPEN", "UNCERTAIN"])
 def test_reservation_partial_fill_restart(engine, tmp_path, state):
     db = engine.ledger
-    configure(db, "provider:span:on:capital:20000")
+    configure(db, "provider:span:on:capital:25000")
     configure(db, "provider:jitu:on:capital:30000")
     with db.db:
         db.write("""INSERT INTO trades(id,source,message,strategy,bias,day,security,expiry,lot,tick,mode,product,requested,buffer_ticks,fee,opened_at,entry_ceiling)
@@ -965,17 +965,17 @@ def test_reservation_partial_fill_restart(engine, tmp_path, state):
             "INSERT INTO orders(id,trade,side,quantity,status,created_at) VALUES('one','first','BUY',130,?,'2026-12-29')",
             (state,),
         )
-    assert db.available_allocation("span", "LIVE") == 6720
+    assert db.available_allocation("span", "LIVE") == 11720
     assert db.available_allocation("jitu", "LIVE") == 30000
-    assert db.available_allocation("span", "LIVE", "first") == 20000
+    assert db.available_allocation("span", "LIVE", "first") == 25000
     with db.db:
         db.write("INSERT INTO fills VALUES('one','a',65,'100','2026-12-29')")
-    assert db.available_allocation("span", "LIVE") == 6850
+    assert db.available_allocation("span", "LIVE") == 11850
     recovered = Ledger(tmp_path / "fixture.db")
     try:
-        assert recovered.available_allocation("span", "LIVE") == 6850
+        assert recovered.available_allocation("span", "LIVE") == 11850
         with recovered.db:
             recovered.write("UPDATE orders SET status='CANCELLED' WHERE id='one'")
-        assert db.available_allocation("span", "LIVE") == 13480
+        assert db.available_allocation("span", "LIVE") == 18480
     finally:
         recovered.db.close()

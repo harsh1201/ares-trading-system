@@ -17,20 +17,25 @@ from ares import models
 from ares.config import (
     DEFAULT_FIXED_LOTS,
     DEFAULT_JITU_LOTS,
+    MAX_SPAN_CAPITAL,
+    MIN_SPAN_CAPITAL,
     ROOT,
     Policy,
     Settings,
     load_secrets,
     load_settings,
+    valid_span_capital,
 )
 from ares.instruments import Instruments
 from ares.ledger import (
     PENDING,
+    Ledger,
     connect_db,
     enqueue_command,
     lot_override,
 )
 from ares.models import IST, JITU, JITU_NAME, SPAN_NAME, Contract
+from ares.providers import configure, offline_shutdown_flat
 from ares.statistics import distribution
 from ares.talos import round_tick, runner_lock
 
@@ -1648,8 +1653,12 @@ def provider_controls(
     span_pnl: float,
     jitu_pnl: float,
     span_mode: str,
+    offline_sizing_safe: bool,
 ) -> None:
-    disabled = not (online and secret and routine_controls_local())
+    local = routine_controls_local()
+    online_control = online and bool(secret) and local
+    sizing_disabled = not local or not (online_control or offline_sizing_safe)
+    entries_disabled = not online_control
     for provider, label, pnl in (
         ("span", SPAN_NAME, span_pnl),
         ("jitu", JITU_NAME, jitu_pnl),
@@ -1701,39 +1710,85 @@ def provider_controls(
                         "Entries",
                         value=state == "on",
                         key=prefix + "enabled",
-                        disabled=disabled,
+                        disabled=entries_disabled,
                     )
                     choice = st.selectbox(
                         label + " sizing",
                         ["Fixed lots", "Dedicated funds"],
                         index=int(style == "capital"),
                         key=prefix + "s",
-                        disabled=disabled,
+                        disabled=sizing_disabled,
                     )
                     capital = choice == "Dedicated funds"
                     new = "capital" if capital else "fixed"
-                    amount = st.number_input(
-                        "Allocated capital (₹)" if capital else "Lots",
-                        1,
-                        999999999 if capital else 100,
-                        int(status.get(provider + "_capital", "1"))
-                        if capital
-                        else default,
-                        key=prefix + new,
-                        disabled=disabled,
-                        step=1,
-                    )
-                    changed = (new, amount, enabled) != (style, current, state == "on")
-                    if changed:
-                        st.caption("Set · " + summary.split(" · ")[1])
-                    if st.button(
-                        "Apply", key=prefix + "apply", disabled=disabled or not changed
-                    ):
-                        queue_control(
-                            path,
-                            f"provider:{provider}:{'on' if enabled else 'off'}:{new}:{amount}",
-                            secret,
+                    if capital and provider == "span":
+                        saved_capital = status.get(
+                            "span_capital", str(int(MIN_SPAN_CAPITAL))
                         )
+                        try:
+                            saved_value = int(saved_capital)
+                        except ValueError:
+                            saved_value = int(MIN_SPAN_CAPITAL)
+                        amount = st.slider(
+                            "Dedicated capital (₹) · min ₹25,000 · max ₹2,00,000",
+                            min_value=int(MIN_SPAN_CAPITAL),
+                            max_value=int(MAX_SPAN_CAPITAL),
+                            value=min(
+                                max(saved_value, int(MIN_SPAN_CAPITAL)),
+                                int(MAX_SPAN_CAPITAL),
+                            ),
+                            step=1000,
+                            key=prefix + new,
+                            disabled=sizing_disabled,
+                            format="₹%d",
+                        )
+                        if not valid_span_capital(saved_capital):
+                            st.warning(
+                                "Saved allocation is outside the allowed range. Apply a valid allocation before new entries."
+                            )
+                        if offline_sizing_safe:
+                            st.caption(
+                                "Offline sizing changes save now and apply to future entries after the next collector start."
+                            )
+                    else:
+                        amount = st.number_input(
+                            "Allocated capital (₹)" if capital else "Lots",
+                            1,
+                            999999999 if capital else 100,
+                            int(status.get(provider + "_capital", "1"))
+                            if capital
+                            else default,
+                            key=prefix + new,
+                            disabled=sizing_disabled,
+                            step=1,
+                        )
+                    requested_state = enabled if online_control else state
+                    changed = (new, amount, requested_state) != (
+                        style,
+                        current,
+                        state == "on",
+                    )
+                    if changed:
+                        st.caption("Current · " + summary.split(" · ")[1])
+                    if st.button(
+                        "Apply",
+                        key=prefix + "apply",
+                        disabled=sizing_disabled or not changed,
+                    ):
+                        action = f"provider:{provider}:{requested_state}:{new}:{amount}"
+                        if online_control:
+                            queue_control(path, action, secret)
+                        else:
+                            db = Ledger(path)
+                            try:
+                                result = configure(db, action)
+                            finally:
+                                db.db.close()
+                            if result == "applied":
+                                st.toast("Sizing saved for the next collector start.")
+                                st.rerun()
+                            else:
+                                st.error(result)
             with performance:
                 caption = (
                     "LIVE gross"
@@ -2358,6 +2413,11 @@ def monitor() -> None:
                 ),
                 sum(f["gross"] for f in simulation_rows(db, window)),
                 performance_mode,
+                not online
+                and offline_shutdown_flat(
+                    path.parent / "connected-session.json",
+                    "native" if native_view else "shadow",
+                ),
             )
             history = trade_rows(
                 db, status, marks, index, closed_window=window, mode=performance_mode

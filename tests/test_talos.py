@@ -792,7 +792,7 @@ def test_native_talos_lifecycle(
             if broker_case == "capital-budget":
                 from ares.providers import configure
 
-                configure(ledger, "provider:span:on:capital:50000")
+                configure(ledger, "provider:span:on:capital:200000")
             entry_text = FIXTURES[0]
             if broker_case in RUNNER_LOCK_CASES:
                 entry_text = entry_text.replace("119.60", "111.90")
@@ -863,11 +863,11 @@ def test_native_talos_lifecycle(
             if broker_case == "capital-budget":
                 await pump(5)
                 quantity = remote.orders["1"]["quantity"]
-                assert quantity > 0 and quantity % 65 == 0
+                assert quantity > 65 and quantity % 65 == 0
                 assert remote.orders["2"]["quantity"] == quantity
                 trade = ledger.one("select * from ownership")
                 free = ledger.available_allocation("span", "LIVE")
-                assert free == D(50000) - quantity * D(str(trade["avg_buy"])) - D(
+                assert free == D(200000) - quantity * D(str(trade["avg_buy"])) - D(
                     trade["fee"]
                 )
                 assert (
@@ -883,7 +883,7 @@ def test_native_talos_lifecycle(
                         for t in ledger.all("select * from ownership")
                         if t["remaining"]
                     )
-                    <= 50000
+                    <= 200000
                 )
                 assert ledger.available_allocation("span", "LIVE") <= free
                 return

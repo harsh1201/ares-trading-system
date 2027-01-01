@@ -13,7 +13,7 @@ from pathlib import Path
 from time import perf_counter_ns, time
 
 from ares.broker import TERMINAL, BrokerError, LiveBroker, Shadow
-from ares.config import DEFAULT_FIXED_LOTS, Settings
+from ares.config import DEFAULT_FIXED_LOTS, Settings, valid_span_capital
 from ares.instruments import Instruments
 from ares.jitu_live import JituLive
 from ares.ledger import (
@@ -57,6 +57,7 @@ from ares.talos import (
     MAX_CANCEL_ATTEMPTS,
     ExitScope,
     TalosExecution,
+    entry_ceiling,
 )
 from ares.trading_calendar import expiry_eligible, trading_open
 
@@ -414,6 +415,12 @@ class Engine:
             reason = "edited or stale entry"
         elif self.paused or db.setting("span_enabled", "on") != "on":
             reason = "new entries paused"
+        elif (
+            msg.source != JITU
+            and db.setting("span_style", "fixed") == "capital"
+            and not valid_span_capital(db.setting("span_capital", "0"))
+        ):
+            reason = "Spanquant dedicated funds must be between ₹25,000 and ₹2,00,000"
         elif self.mode == Mode.LIVE and (
             blocked := self.native_session_input_block(now)
         ):
@@ -570,6 +577,32 @@ class Engine:
             return "provider ownership conflict", None, None, validated
         style = db.setting("span_style", "fixed")
         quantity = lots * contract.lot
+        if style == "capital" and normal_live and self.talos:
+            assert event.option_entry is not None
+            assert event.option_stop is not None
+            assert event.option_targets is not None
+            ceiling = entry_ceiling(
+                event.option_entry,
+                event.option_stop,
+                event.option_targets[0],
+                contract.tick,
+                self.settings,
+            )
+            budget = max(
+                Decimal(0),
+                db.available_allocation("span", "LIVE") - policy.estimated_fee,
+            )
+            affordable_lots = int(budget // (ceiling * contract.lot))
+            quantity = (
+                min(affordable_lots, MAX_ORDER_UNITS // contract.lot) * contract.lot
+            )
+            if quantity <= 0:
+                return (
+                    "dedicated funds cannot afford one lot at the entry ceiling",
+                    None,
+                    None,
+                    validated,
+                )
         if (
             style == "capital"
             and self.mode == Mode.LIVE
